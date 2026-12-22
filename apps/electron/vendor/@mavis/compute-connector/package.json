@@ -1,0 +1,15 @@
+{
+  "name": "@mavis/compute-connector",
+  "version": "0.1.0",
+  "description": "Host-neutral Compute Connector aligned with sandbox-control and compute_gateway WSS protocol.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "ws": "^8.20.0"
+  }
+}

@@ -21,4 +21,24 @@ export function parseUserMessageId(value) {
 export function isUserMessageId(value) {
     return parseUserMessageId(value) !== undefined;
 }
+export function isSpecialDisplayMessageRow(message) {
+    return ((typeof message.kind === 'string' && message.kind.length > 0) ||
+        (typeof message.displayKind === 'string' && message.displayKind.length > 0) ||
+        message.delivered_as !== undefined);
+}
+export function isSettledCompactionDisplayRow(message) {
+    return (message.kind === 'compaction' &&
+        message.delivered_as === undefined &&
+        message.source !== 'optimistic' &&
+        message.source !== 'streaming' &&
+        message.source !== 'error');
+}
+export function isInvalidForkAssistantDisplayRow(message) {
+    return (message.source === 'optimistic' ||
+        message.source === 'error' ||
+        message.source === 'turn-preparation' ||
+        message.finish_reason === 'error' ||
+        message.finishReason === 'error' ||
+        (typeof message.preparation_error === 'object' && message.preparation_error !== null));
+}
 //# sourceMappingURL=user-message-id.js.map

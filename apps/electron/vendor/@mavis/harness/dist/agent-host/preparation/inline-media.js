@@ -1,5 +1,31 @@
-import { findDegenerateImageReason, findProviderVideoProblem, } from '@mavis/agent-core/pi-turn-runner';
+import { findDegenerateImageReason, findProviderVideoProblem, hasExternalRequestMediaRefs, } from '@mavis/agent-core/pi-turn-runner';
 import { encodeAttachmentImage, imageDecodeLimits, isImageDecodeDeferral, maxMultimodalAttachments, nativeMultimodalKindForMime, recordImageDecodeSkipped, selectMultimodalAttachments, } from '@mavis/agent-tools/multimodal-attachments';
+function effectiveInlineRequestBodyBytes(capabilityLimit, resolvedHostLimit) {
+    if (typeof resolvedHostLimit !== 'number' || resolvedHostLimit <= 0)
+        return capabilityLimit;
+    let parsed = Number.NaN;
+    if (typeof capabilityLimit === 'number') {
+        parsed = capabilityLimit;
+    }
+    else if (typeof capabilityLimit === 'string' && capabilityLimit.trim()) {
+        parsed = Number(capabilityLimit);
+    }
+    if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.min(parsed, resolvedHostLimit);
+    }
+    return resolvedHostLimit;
+}
+export function resolveInlineMediaCapabilities(capabilities, llm) {
+    if (!capabilities)
+        return undefined;
+    if (hasExternalRequestMediaRefs(llm?.model)) {
+        return { ...capabilities, externalizesRequestMedia: true };
+    }
+    const maxBody = effectiveInlineRequestBodyBytes(capabilities.max_request_body_bytes, llm?.maxRequestBodyBytes);
+    return maxBody === capabilities.max_request_body_bytes
+        ? capabilities
+        : { ...capabilities, max_request_body_bytes: maxBody };
+}
 /** Images of one input decoded at once; the process-wide decode gate bounds all inputs together. */
 const IMAGE_DECODE_BATCH = 2;
 /**
@@ -29,8 +55,11 @@ const IMAGE_DECODE_BATCH = 2;
  * to the outbound guard.
  */
 export async function prepareLocalInlineMedia(candidates, capabilities, encoding, fs) {
-    const encoded = await encodeInlineImages(candidates, capabilities, encoding, fs);
-    const selected = selectMultimodalAttachments(encoded.filter((candidate) => candidate.rejectedReason === undefined), capabilities);
+    const effectiveCapabilities = capabilities?.externalizesRequestMedia === true
+        ? { ...capabilities, max_request_body_bytes: undefined }
+        : capabilities;
+    const encoded = await encodeInlineImages(candidates, effectiveCapabilities, encoding, fs);
+    const selected = selectMultimodalAttachments(encoded.filter((candidate) => candidate.rejectedReason === undefined), effectiveCapabilities);
     // A video is checked only once selected, so a file over the size limits is
     // never read; a rejected one still counts toward the count and body limits
     // it was selected under.

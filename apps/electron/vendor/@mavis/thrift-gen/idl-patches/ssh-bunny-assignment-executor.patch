@@ -1,0 +1,223 @@
+diff --git a/matrix/api_common/assignment_executor.thrift b/matrix/api_common/assignment_executor.thrift
+new file mode 100644
+index 000000000..c829a12d1
+--- /dev/null
++++ b/matrix/api_common/assignment_executor.thrift
+@@ -0,0 +1,161 @@
++include "../../weaver/base_rpc.thrift"
++include "./session.thrift"
++
++// 远端任务执行端契约（SSH Bunny）：本机 Bunny 协调端通过 Peer 通道在开发机上执行外部任务、
++// 续派/关闭任务、读取执行视图以及拉取/确认发件箱事件。
++namespace go matrix.api_common
++namespace js matrix.api_common
++
++struct AssignmentCoordinator {
++    // 本机首次使用时生成的 UUID（assignment_peer_meta），用作发件箱分区键。
++    1: required string coordinator_id,
++    2: required string device_name,
++    // 派单的 Bunny 会话（只在本机存在）。
++    3: required string session_id,
++    4: required string agent_name,
++    5: required string agent_display_name,
++}
++
++// 执行提醒需要的事项信息；远端读不到本机事项，由本机下发快照。
++struct AssignmentReminderSnapshot {
++    1: required string title,
++    2: required list<string> done_when,
++    3: optional string user_words,
++    4: optional string workline_name,
++    5: optional string review_of_title,
++    6: optional string overall_goal,
++    7: optional string conventions,
++    8: optional string context_excerpt,
++    9: optional list<string> global_constraints,
++}
++
++struct ExecuteAssignmentReq {
++    // 本机生成的 mvs_<uuid>，兼作幂等键。
++    1: required string session_id (api.body="session_id"),
++    2: required AssignmentCoordinator coordinator (api.body="coordinator"),
++    // 开发机上的 POSIX 项目路径。
++    3: required string project_dir (api.body="project_dir"),
++    // current | new-worktree
++    4: optional string run_location (api.body="run_location"),
++    5: required string title (api.body="title"),
++    // 本机拼好的首条消息。
++    6: required string content (api.body="content"),
++    7: required AssignmentReminderSnapshot reminder (api.body="reminder"),
++    8: optional string agent_name (api.body="agent_name"),
++    9: optional session.ModelSelectionInput model (api.body="model"),
++    10: optional string permission_mode (api.body="permission_mode"),
++    // 已上传到开发机或已在开发机上的附件/目录路径。
++    11: optional list<string> attachment_paths (api.body="attachment_paths"),
++    12: optional list<string> skills (api.body="skills"),
++    // 复用同一仓库下已存在的远端 Git 工作树目录。
++    13: optional string reuse_workspace_dir (api.body="reuse_workspace_dir"),
++    255: optional base_rpc.BaseReq base_req (api.none="")
++}
++
++struct ExecuteAssignmentResp {
++    1: required string session_id,
++    2: required string workspace_dir,
++    3: required string run_location,
++    4: required bool reused,
++    5: required string executor_id,
++    255: optional base_rpc.BaseResp base_resp
++}
++
++struct ContinueAssignmentReq {
++    1: required string session_id (api.body="session_id"),
++    2: required string content (api.body="content"),
++    // steer | queue
++    3: required string delivery (api.body="delivery"),
++    4: required string idempotency_key (api.body="idempotency_key"),
++    5: optional list<string> attachment_paths (api.body="attachment_paths"),
++    // 续派时顺带刷新最新事项简报与全局约束快照。
++    6: optional AssignmentReminderSnapshot reminder (api.body="reminder"),
++    255: optional base_rpc.BaseReq base_req (api.none="")
++}
++
++struct ContinueAssignmentResp {
++    // started | steered | queued | duplicate
++    1: required string mode,
++    2: optional string turn_id,
++    255: optional base_rpc.BaseResp base_resp
++}
++
++struct CloseAssignmentReq {
++    1: required string session_id (api.body="session_id"),
++    // completed | cancelled | taken_over
++    2: required string state (api.body="state"),
++    3: required bool interrupt (api.body="interrupt"),
++    255: optional base_rpc.BaseReq base_req (api.none="")
++}
++
++struct CloseAssignmentResp {
++    1: required bool closed,
++    2: required bool interrupted,
++    255: optional base_rpc.BaseResp base_resp
++}
++
++struct AssignmentExecutorEvent {
++    1: required i64 seq,
++    2: required string session_id,
++    3: optional string turn_id,
++    4: required string kind,
++    5: required i64 at_ms,
++    6: required string payload_json,
++}
++
++struct PullAssignmentEventsReq {
++    1: required string coordinator_id (api.body="coordinator_id"),
++    2: required i64 after_seq (api.body="after_seq"),
++    3: required i32 limit (api.body="limit"),
++    255: optional base_rpc.BaseReq base_req (api.none="")
++}
++
++struct PullAssignmentEventsResp {
++    1: required list<AssignmentExecutorEvent> events,
++    2: required bool gap,
++    3: required i64 last_seq,
++    4: required string executor_id,
++    255: optional base_rpc.BaseResp base_resp
++}
++
++struct AckAssignmentEventsReq {
++    1: required string coordinator_id (api.body="coordinator_id"),
++    2: required i64 up_to_seq (api.body="up_to_seq"),
++    255: optional base_rpc.BaseReq base_req (api.none="")
++}
++
++struct AckAssignmentEventsResp {
++    1: required bool ok,
++    255: optional base_rpc.BaseResp base_resp
++}
++
++struct AssignmentExecutionView {
++    1: required string session_id,
++    2: required string session_status,
++    3: required bool archived,
++    4: required string title,
++    5: required string workspace_dir,
++    6: required string state,
++    7: required i32 pending_permission_count,
++    8: required i32 pending_question_count,
++    9: optional string waiting_detail,
++    10: optional i64 turn_started_at,
++    11: optional i64 turn_ended_at,
++    12: optional string error,
++    13: required bool running_background_task,
++    14: required bool closed,
++    15: optional string git_branch,
++    16: optional i32 git_ahead_count,
++    17: optional i32 git_dirty_count,
++}
++
++struct GetAssignmentExecutionReq {
++    1: required list<string> session_ids (api.body="session_ids"),
++    255: optional base_rpc.BaseReq base_req (api.none="")
++}
++
++struct GetAssignmentExecutionResp {
++    1: required list<AssignmentExecutionView> executions,
++    2: required string executor_id,
++    255: optional base_rpc.BaseResp base_resp
++}
+diff --git a/matrix/api_common/bunny.thrift b/matrix/api_common/bunny.thrift
+index 202256ffe..0c70afd18 100644
+--- a/matrix/api_common/bunny.thrift
++++ b/matrix/api_common/bunny.thrift
+@@ -126,6 +126,18 @@ struct SessionAssignmentStateView {
+     14: optional i32 artifact_count,
+     // 这一轮已完成，回传还没送到 Bunny；Bunny 收到、或任务已被标记完成/取消后不填。
+     15: optional bool report_pending,
++    // 远端执行位置（ssh-project:<uuid>）；本机任务省略。
++    16: optional string executor_runtime_id,
++    // 远端 SSH 开发机别名；本机任务省略。
++    17: optional string host,
++    // 远端派单状态（queued | dispatching | dispatched | dispatch_failed | close_pending）；本机任务省略。
++    18: optional string dispatch_state,
++    // 远端连接细粒度状态（connected | connecting | reconnecting | disconnected | outdated | upgrading | identity_changed）；本机任务省略。
++    19: optional string connection_state,
++    // 远端工作树当前分支与提交/改动统计；无 Git 工作树或本机任务省略。
++    20: optional string git_branch,
++    21: optional i32 git_ahead_count,
++    22: optional i32 git_dirty_count,
+ }
+ 
+ // kind: read | edit | command | test | search | web | tool | text
+diff --git a/matrix/desktop_service/desktop_service.thrift b/matrix/desktop_service/desktop_service.thrift
+index 02fbb747a..694d8ffd0 100644
+--- a/matrix/desktop_service/desktop_service.thrift
++++ b/matrix/desktop_service/desktop_service.thrift
+@@ -34,6 +34,7 @@ include "../api_common/system_prompt_override.thrift"
+ include "../api_common/sandbox.thrift"
+ include "../api_common/agent_shell.thrift"
+ include "../api_common/bunny.thrift"
++include "../api_common/assignment_executor.thrift"
+ include "../api_common/work_share.thrift"
+ include "../api_common/miniapp_launchpad.thrift"
+ include "../api_common/task_suggestion.thrift"
+@@ -427,6 +428,20 @@ service DesktopService {
+     // Bunny 主对话的逐条已读状态：按（账号，主对话）读取和保存。
+     bunny.GetBunnyReadStateResp GetBunnyReadState(1: bunny.GetBunnyReadStateReq req) (api.get="/minimax-desktop/api/v1/bunny/read-state", api.domain="bunny")
+     bunny.SaveBunnyReadStateResp SaveBunnyReadState(1: bunny.SaveBunnyReadStateReq req) (api.post="/minimax-desktop/api/v1/bunny/read-state/save", api.domain="bunny")
++
++    // 远端任务执行端（SSH Bunny）：开发机执行外部任务、续派/关闭、查询执行状态及发件箱事件拉取/确认。
++    assignment_executor.ExecuteAssignmentResp ExecuteAssignment(1: assignment_executor.ExecuteAssignmentReq req)
++        (api.post="/minimax-desktop/api/v1/assignment-executor/execute", api.domain="assignment_executor")
++    assignment_executor.ContinueAssignmentResp ContinueAssignment(1: assignment_executor.ContinueAssignmentReq req)
++        (api.post="/minimax-desktop/api/v1/assignment-executor/continue", api.domain="assignment_executor")
++    assignment_executor.CloseAssignmentResp CloseAssignment(1: assignment_executor.CloseAssignmentReq req)
++        (api.post="/minimax-desktop/api/v1/assignment-executor/close", api.domain="assignment_executor")
++    assignment_executor.PullAssignmentEventsResp PullAssignmentEvents(1: assignment_executor.PullAssignmentEventsReq req)
++        (api.post="/minimax-desktop/api/v1/assignment-executor/events/pull", api.domain="assignment_executor")
++    assignment_executor.AckAssignmentEventsResp AckAssignmentEvents(1: assignment_executor.AckAssignmentEventsReq req)
++        (api.post="/minimax-desktop/api/v1/assignment-executor/events/ack", api.domain="assignment_executor")
++    assignment_executor.GetAssignmentExecutionResp GetAssignmentExecution(1: assignment_executor.GetAssignmentExecutionReq req)
++        (api.post="/minimax-desktop/api/v1/assignment-executor/execution", api.domain="assignment_executor")
+     agent.ListAgentsResp ListAgents(1: agent.ListAgentsReq req) (api.get="/minimax-desktop/api/v1/agent", api.domain="agent")
+     agent.CreateAgentResp CreateAgent(1: agent.CreateAgentReq req) (api.post="/minimax-desktop/api/v1/agent", api.domain="agent")
+     agent.GetAgentResp GetAgent(1: agent.GetAgentReq req) (api.post="/minimax-desktop/api/v1/agent/get", api.domain="agent")

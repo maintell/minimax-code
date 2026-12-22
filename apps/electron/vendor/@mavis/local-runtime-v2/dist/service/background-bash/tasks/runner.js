@@ -8,7 +8,7 @@ import { resolveV2SessionArtifactPathsSync } from '../../../infra/legacy-db/v2-s
 import { isSubagentConcurrencyLimitRejection, localTaskAdmissionFailure, logTaskAdmissionRejectedAfterPrecheck, precheckTaskConcurrency, readTaskOccupancy, runInjectedConversationTaskTurn, } from '../shared-task/injected-conversation-task-turn.js';
 import { requireTaskConversation } from '../shared-task/local-task-host.js';
 import { normalizeLocalTaskInput, taskModelSelectionFor } from '../shared-task/local-task-input.js';
-import { resolveLocalTaskAgentTarget, TaskDispatchNotAllowedError, taskSessionOwner, } from '../shared-task/local-task-subagents.js';
+import { resolveLocalTaskAgentTarget, TaskDispatchNotAllowedError, taskSessionOwner, taskTargetPresentation, } from '../shared-task/local-task-subagents.js';
 import { admitBackgroundTask } from './lifecycle.js';
 export async function startBackgroundLocalTask(input) {
     if (input.signal?.aborted)
@@ -58,7 +58,7 @@ async function prepareAdmittedTask(input, admission, shutdownSignal) {
             result: {
                 status: 'failed',
                 ...precheckFailure,
-                ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+                ...taskTargetPresentation(target),
             },
         };
     }
@@ -166,7 +166,7 @@ async function failAdmittedTaskSetup(input) {
     });
     return {
         status: 'failed',
-        ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+        ...taskTargetPresentation(target),
         taskId,
         ...(childSession ? { subSessionId: childSession.sessionId } : {}),
         subTurnId: turnId,
@@ -235,7 +235,7 @@ async function startTaskTurn(setup, admission) {
     const concurrency = await readTaskOccupancy(input.host.runtimeConversation, input.parentSession.sessionId);
     return {
         status: 'started',
-        ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+        ...taskTargetPresentation(target),
         taskId,
         subSessionId: startedChildSession.sessionId,
         subTurnId: turnId,
@@ -287,7 +287,7 @@ async function failTaskAdmission(setup, error) {
     });
     return {
         status: 'failed',
-        ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+        ...taskTargetPresentation(target),
         taskId,
         subSessionId: childSession.sessionId,
         subTurnId: turnId,
@@ -313,7 +313,7 @@ async function cancelAdmittedTaskSetup(input) {
     });
     return {
         status: 'failed',
-        ...(input.target.agentDisplayName ? { agentDisplayName: input.target.agentDisplayName } : {}),
+        ...taskTargetPresentation(input.target),
         taskId: input.taskId,
         subTurnId: input.turnId,
         ...(input.childSession ? { subSessionId: input.childSession.sessionId } : {}),

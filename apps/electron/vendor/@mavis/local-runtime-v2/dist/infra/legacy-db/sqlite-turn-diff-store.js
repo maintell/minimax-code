@@ -2,6 +2,12 @@ import { withLocalRuntimeDb } from './db.js';
 import {} from './database-contracts.js';
 import { deleteTerminalTurnToolRows, pruneExpiredTurnDiffs, } from './turn-diff-retention.js';
 import { cloneJson, numericOrZero, parseJson } from './sqlite-persistence-values.js';
+const DIFF_FILE_PATHS_QUERY_CHUNK_SIZE = 200;
+const MAX_CACHED_TURN_DIFF_FILE_PATHS = 10_000;
+// Shared across every SqliteLocalTurnDiffStore bound to the same dataDir
+// (e.g. host-stores writer and session-capabilities input-navigation reader),
+// and automatically released when closeLocalRuntimeDb drops the DatabaseLike.
+const turnDiffFilePathsCacheByDb = new WeakMap();
 export class SqliteLocalTurnDiffStore {
     dataDir;
     constructor(dataDir) {
@@ -182,6 +188,7 @@ export class SqliteLocalTurnDiffStore {
           raw_diff = excluded.raw_diff,
           reverted_at_ms = excluded.reverted_at_ms
       `).run(record.changeSetId, record.sessionId, record.agentName ?? null, record.turnId, record.assistantMessageId ?? null, record.workspaceDir, record.capturedAtMs, updatedAtMs, record.status, JSON.stringify(cloneJson(record.fileChanges)), JSON.stringify(cloneJson(record.undo ?? [])), record.undoable ? 1 : 0, record.rawDiff ?? null, record.revertedAt ?? null);
+            updateCachedFilePathsFromRecord(db, record);
         });
     }
     async getByTurn(sessionId, turnId) {
@@ -233,26 +240,49 @@ export class SqliteLocalTurnDiffStore {
         }));
     }
     /** Navigation only needs paths; keep patches and undo contents inside SQLite. */
-    async listFilePathsBySession(sessionId) {
-        return this.withDb((db) => db
-            .prepare(`
-            SELECT assistant_message_id,
-              (
-                SELECT json_group_array(json_extract(item.value, '$.file'))
-                FROM json_each(
-                  CASE WHEN json_valid(file_changes_json) THEN file_changes_json ELSE '[]' END
-                ) AS item
-                WHERE item.type = 'object' AND json_type(item.value, '$.file') = 'text'
-              ) AS file_paths_json
-            FROM local_runtime_turn_diffs
-            WHERE session_id = ? AND session_id != ''
-              AND change_set_id != '' AND turn_id != '' AND workspace_dir != ''
-            ORDER BY captured_at_ms ASC, change_set_id ASC
-          `)
-            .all(sessionId).map((row) => ({
-            ...(row.assistant_message_id ? { assistantMessageId: row.assistant_message_id } : {}),
-            filePaths: JSON.parse(row.file_paths_json),
-        })));
+    async listFilePathsBySession(sessionId, assistantMessageIds) {
+        if (!sessionId)
+            return [];
+        const scopedIds = assistantMessageIds === undefined
+            ? undefined
+            : [...new Set(assistantMessageIds.filter((id) => id.length > 0))];
+        if (scopedIds !== undefined && scopedIds.length === 0)
+            return [];
+        return this.withDb((db) => {
+            const headers = readTurnDiffHeaderRows(db, sessionId, scopedIds);
+            if (headers.length === 0)
+                return [];
+            const resolved = new Map();
+            const missingHeaders = [];
+            for (const header of headers) {
+                const cached = getCachedFilePaths(db, sessionId, header);
+                if (cached) {
+                    resolved.set(header.change_set_id, cached);
+                }
+                else {
+                    missingHeaders.push(header);
+                }
+            }
+            if (missingHeaders.length > 0) {
+                const loadedByChangeSetId = readTurnDiffFilePathsByChangeSetIds(db, sessionId, missingHeaders.map((header) => header.change_set_id));
+                for (const header of missingHeaders) {
+                    const filePaths = loadedByChangeSetId.get(header.change_set_id) ?? [];
+                    resolved.set(header.change_set_id, filePaths);
+                    setCachedFilePaths(db, sessionId, header.turn_id, {
+                        changeSetId: header.change_set_id,
+                        capturedAtMs: numericOrZero(header.captured_at_ms),
+                        ...(header.assistant_message_id
+                            ? { assistantMessageId: header.assistant_message_id }
+                            : {}),
+                        filePaths,
+                    });
+                }
+            }
+            return headers.map((header) => ({
+                ...(header.assistant_message_id ? { assistantMessageId: header.assistant_message_id } : {}),
+                filePaths: [...(resolved.get(header.change_set_id) ?? [])],
+            }));
+        });
     }
     async updateStatus(sessionId, changeSetId, status, revertedAt) {
         return this.withDb((db) => {
@@ -326,6 +356,12 @@ export class SqliteLocalTurnDiffStore {
                 db.transaction(remove)();
             else
                 remove();
+            const cache = turnDiffFilePathsCacheByDb.get(db);
+            if (cache) {
+                for (const turnId of turnIds) {
+                    cache.delete(turnDiffCacheKey(sessionId, turnId));
+                }
+            }
         });
     }
     async deleteSession(sessionId) {
@@ -333,11 +369,137 @@ export class SqliteLocalTurnDiffStore {
             db.prepare('DELETE FROM local_runtime_turn_diffs WHERE session_id = ?').run(sessionId);
             db.prepare('DELETE FROM local_runtime_turn_diff_journal WHERE session_id = ?').run(sessionId);
             db.prepare('DELETE FROM local_runtime_turn_diff_rewind_operations WHERE session_id = ?').run(sessionId);
+            const cache = turnDiffFilePathsCacheByDb.get(db);
+            if (cache) {
+                const prefix = `${sessionId}\0`;
+                for (const key of cache.keys()) {
+                    if (key.startsWith(prefix))
+                        cache.delete(key);
+                }
+            }
         });
     }
     withDb(fn) {
         return withLocalRuntimeDb(this.dataDir, fn);
     }
+}
+function getTurnDiffFilePathsCache(db) {
+    let cache = turnDiffFilePathsCacheByDb.get(db);
+    if (!cache) {
+        cache = new Map();
+        turnDiffFilePathsCacheByDb.set(db, cache);
+    }
+    return cache;
+}
+function getCachedFilePaths(db, sessionId, header) {
+    const cache = turnDiffFilePathsCacheByDb.get(db);
+    if (!cache)
+        return undefined;
+    const key = turnDiffCacheKey(sessionId, header.turn_id);
+    const cached = cache.get(key);
+    if (!cached ||
+        cached.changeSetId !== header.change_set_id ||
+        cached.capturedAtMs !== numericOrZero(header.captured_at_ms) ||
+        cached.assistantMessageId !== (header.assistant_message_id || undefined)) {
+        return undefined;
+    }
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached.filePaths;
+}
+function setCachedFilePaths(db, sessionId, turnId, entry) {
+    const cache = getTurnDiffFilePathsCache(db);
+    const key = turnDiffCacheKey(sessionId, turnId);
+    cache.delete(key);
+    cache.set(key, entry);
+    while (cache.size > MAX_CACHED_TURN_DIFF_FILE_PATHS) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined)
+            break;
+        cache.delete(oldestKey);
+    }
+}
+function updateCachedFilePathsFromRecord(db, record) {
+    if (!record.sessionId || !record.turnId)
+        return;
+    if (!record.changeSetId || !record.workspaceDir) {
+        turnDiffFilePathsCacheByDb.get(db)?.delete(turnDiffCacheKey(record.sessionId, record.turnId));
+        return;
+    }
+    const filePaths = Array.isArray(record.fileChanges)
+        ? record.fileChanges.flatMap((change) => change && typeof change === 'object' && typeof change.file === 'string'
+            ? [change.file]
+            : [])
+        : [];
+    setCachedFilePaths(db, record.sessionId, record.turnId, {
+        changeSetId: record.changeSetId,
+        capturedAtMs: numericOrZero(record.capturedAtMs),
+        ...(record.assistantMessageId ? { assistantMessageId: record.assistantMessageId } : {}),
+        filePaths,
+    });
+}
+function turnDiffCacheKey(sessionId, turnId) {
+    return `${sessionId}\0${turnId}`;
+}
+function readTurnDiffHeaderRows(db, sessionId, assistantMessageIds) {
+    // Read only scalar columns positioned before file_changes_json so SQLite never
+    // traverses large patch/undo overflow pages during index and cache probes.
+    if (assistantMessageIds === undefined) {
+        return db
+            .prepare(`SELECT change_set_id, turn_id, assistant_message_id, captured_at_ms
+         FROM local_runtime_turn_diffs
+         WHERE session_id = ? AND session_id != ''
+           AND change_set_id != '' AND turn_id != '' AND workspace_dir != ''
+         ORDER BY captured_at_ms ASC, change_set_id ASC`)
+            .all(sessionId);
+    }
+    const rows = [];
+    for (let offset = 0; offset < assistantMessageIds.length; offset += DIFF_FILE_PATHS_QUERY_CHUNK_SIZE) {
+        const chunk = assistantMessageIds.slice(offset, offset + DIFF_FILE_PATHS_QUERY_CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const batch = db
+            .prepare(`SELECT change_set_id, turn_id, assistant_message_id, captured_at_ms
+         FROM local_runtime_turn_diffs INDEXED BY idx_local_runtime_turn_diffs_session_assistant
+         WHERE session_id = ? AND session_id != ''
+           AND assistant_message_id IN (${placeholders})
+           AND change_set_id != '' AND turn_id != '' AND workspace_dir != ''`)
+            .all(sessionId, ...chunk);
+        rows.push(...batch);
+    }
+    rows.sort((left, right) => {
+        const timeDiff = numericOrZero(left.captured_at_ms) - numericOrZero(right.captured_at_ms);
+        if (timeDiff !== 0)
+            return timeDiff;
+        if (left.change_set_id < right.change_set_id)
+            return -1;
+        if (left.change_set_id > right.change_set_id)
+            return 1;
+        return 0;
+    });
+    return rows;
+}
+function readTurnDiffFilePathsByChangeSetIds(db, sessionId, changeSetIds) {
+    const result = new Map();
+    for (let offset = 0; offset < changeSetIds.length; offset += DIFF_FILE_PATHS_QUERY_CHUNK_SIZE) {
+        const chunk = changeSetIds.slice(offset, offset + DIFF_FILE_PATHS_QUERY_CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = db
+            .prepare(`SELECT change_set_id,
+           (
+             SELECT json_group_array(json_extract(item.value, '$.file'))
+             FROM json_each(
+               CASE WHEN json_valid(file_changes_json) THEN file_changes_json ELSE '[]' END
+             ) AS item
+             WHERE item.type = 'object' AND json_type(item.value, '$.file') = 'text'
+           ) AS file_paths_json
+         FROM local_runtime_turn_diffs
+         WHERE session_id = ? AND change_set_id IN (${placeholders})`)
+            .all(sessionId, ...chunk);
+        for (const row of rows) {
+            result.set(row.change_set_id, JSON.parse(row.file_paths_json));
+        }
+    }
+    return result;
 }
 function normalizeTurnDiffToolStatus(status) {
     return status === 'completed' ||

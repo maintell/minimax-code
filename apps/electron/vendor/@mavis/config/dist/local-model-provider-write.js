@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 import yaml from 'js-yaml';
 import lockfile from 'proper-lockfile';
 import { isAdvisorContextWindow, isModelKey } from './advisor-config.js';
-import { getConfig, getConfigPath, resetConfig } from './config.js';
+import { getConfig, getConfigPath, getRuntimeBuildEnv, getRuntimePresetKey, isManagedRuntime, resetConfig, } from './config.js';
+import { managedPresetDiskUpdate } from './managed-preset-urls.js';
 import { minimaxApiModels } from './byok-config.js';
 import { serializeConfigPreservingComments } from './comment-preserving-config-write.js';
 import { CUSTOM_PROVIDER_ID_PREFIX, MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID, deliveredDefaultModelId, } from './model-availability.js';
@@ -38,9 +39,20 @@ export async function replaceLocalManagedMinimaxProvider(provider) {
     }
     assertSafeConfigRecord(provider);
     return withLockedConfig(async (raw) => {
+        const snapshot = structuredClone(provider);
+        const options = snapshot.options;
+        // TUI skips read-time URL sync, and another client can read the file as soon as it is published.
+        if (isManagedRuntime() &&
+            getRuntimeBuildEnv() === 'prod' &&
+            isPlainRecord(options) &&
+            typeof options.baseURL === 'string') {
+            const diskURL = managedPresetDiskUpdate(getRuntimePresetKey(), options.baseURL);
+            if (diskURL)
+                options.baseURL = diskURL;
+        }
         raw.provider = {
             ...(isPlainRecord(raw.provider) ? raw.provider : {}),
-            [MANAGED_MINIMAX_PROVIDER_ID]: structuredClone(provider),
+            [MANAGED_MINIMAX_PROVIDER_ID]: snapshot,
         };
         const replacedDefaults = replaceRetiredDefaultModels(raw, provider);
         return { write: true, value: replacedDefaults };

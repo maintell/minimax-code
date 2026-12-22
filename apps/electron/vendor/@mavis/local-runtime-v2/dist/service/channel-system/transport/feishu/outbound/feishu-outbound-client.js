@@ -1,7 +1,7 @@
 import { LocalChannelClientUnavailableError, } from '../../../ingress/runner.js';
 import { prepareChannelOutboundMessage } from '../../../delivery/outbound-message.js';
 import { resolveFeishuCardBotName } from '../cards/feishu-card-header.js';
-import { isUsableFeishuBinding } from '../feishu-adapter-utils.js';
+import { isUsableFeishuBinding, sameWsCredentials, } from '../feishu-adapter-utils.js';
 import { FeishuSender } from './feishu-sender.js';
 import { buildFeishuReplyDeliveryDeps, buildFeishuReplyDeliveryInput, deliverFeishuReply, } from './feishu-reply-delivery.js';
 import { buildNotifyCards } from '../cards/feishu-notify-card.js';
@@ -210,17 +210,16 @@ export class LocalFeishuChannelClient {
         await withNotifyTimeout(sender.sendMedia(input.receiveId, input.ref, input.receiveIdType), NOTIFY_MEDIA_TIMEOUT_MS, 'feishu media');
     }
     ensureSender(record) {
-        if (this.sender &&
-            this.senderFor?.appId === record.appId &&
-            this.senderFor.appSecret === record.appSecret) {
+        if (this.sender && sameWsCredentials(this.senderFor, record)) {
             return this.sender;
         }
         this.sender?.invalidateToken();
         this.sender = new FeishuSender(record.appId, record.appSecret, {
             ...this.senderOptions,
+            ...(record.brand ? { brand: record.brand } : {}),
             clientName: this.id,
         });
-        this.senderFor = { appId: record.appId, appSecret: record.appSecret };
+        this.senderFor = { appId: record.appId, appSecret: record.appSecret, brand: record.brand };
         return this.sender;
     }
 }

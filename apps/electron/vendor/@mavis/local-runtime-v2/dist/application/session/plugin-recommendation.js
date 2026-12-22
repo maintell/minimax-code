@@ -5,6 +5,7 @@ import { createInternalTurnId } from '@mavis/shared/turn-identity';
 import { InstalledPluginSource, PluginInstallationPolicy, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
+import { createPeerRuntimeRegistry, } from '../../service/peer-runtime/index.js';
 import { pluginPreparationToolInput, readPluginPreparation, } from '../../service/questionnaire/index.js';
 import { ownsDesktopConversationCapabilities } from '../agent/runtime-browser-use-composition.js';
 import { createPluginMarketplaceSearch, } from './plugin-marketplace-search.js';
@@ -43,6 +44,11 @@ const SearchSchema = Type.Object({
         description: 'One service or brand name, or a concise capability phrase. Preserve a user-named target; search distinct needs separately. Search one query at a time and read the result before trying another term.',
     }),
     cursor: Type.Optional(Type.String({ maxLength: 16, description: 'next_cursor from the previous page.' })),
+    target_runtime_id: Type.Optional(Type.String({
+        minLength: 1,
+        maxLength: 160,
+        description: 'Optional SSH project runtime_id (e.g. ssh-project:<uuid>) when checking plugin state on a target SSH dev machine; omit for this machine.',
+    })),
 }, { additionalProperties: false });
 const RequestSchema = Type.Object({
     plugin_name: Type.String({
@@ -63,6 +69,11 @@ const RequestSchema = Type.Object({
     user_requested: Type.Optional(Type.Boolean({
         description: "Only for retrying a declined plugin when the user's latest message explicitly asks for it. Omit otherwise. Never overrides recommendable: false.",
     })),
+    target_runtime_id: Type.Optional(Type.String({
+        minLength: 1,
+        maxLength: 160,
+        description: 'Optional SSH project runtime_id (e.g. ssh-project:<uuid>) so the setup card installs and enables this plugin directly on that SSH dev machine.',
+    })),
 }, { additionalProperties: false });
 const ROUTING_PROMPT = [
     'Plugin discovery: when the user asks whether a service, app, or Mini App is available, wants to use a named capability, asks for plugin recommendations, or a task needs an integration the current tools cannot provide, check existing capabilities first and then call search_plugins with the service, brand, or capability name before saying it is unavailable, asking the user for credentials or tokens, or asking the user to run commands themselves.',
@@ -81,6 +92,9 @@ const SEARCH_ONLY_ROUTING_PROMPT = [
 const CARDS_OFF_GUIDANCE_NOTE = 'Note: plugin recommendation cards are turned off in the user settings, so request_plugin is unavailable; apply the rules below to search and wording only.';
 function createPluginRecommendation(input) {
     const nowMs = input.nowMs ?? Date.now;
+    const peerRegistry = input.peerRuntimeHost
+        ? createPeerRuntimeRegistry(input.peerRuntimeHost)
+        : undefined;
     const searchMarketplace = createPluginMarketplaceSearch((request) => input.plugins.listMarketplacePlugins(request), nowMs);
     const conversationChecks = new WeakMap();
     const exposesDiscovery = (context) => {
@@ -98,11 +112,31 @@ function createPluginRecommendation(input) {
     };
     const recommendationEnabled = () => input.config().pluginRecommendation?.enabled !== false;
     const dismissedPlugins = () => new Set(input.config().pluginRecommendation?.dismissedPlugins ?? []);
-    async function officialDetail(pluginName) {
-        const response = await input.plugins.getMarketplacePlugin({
-            pluginName,
-            source: InstalledPluginSource.OFFICIAL,
-        });
+    async function resolveRemoteHostLabel(targetRuntimeId) {
+        const trimmed = targetRuntimeId?.trim();
+        if (!trimmed || trimmed === 'local')
+            return undefined;
+        if (!peerRegistry) {
+            throw new Error('SSH target_runtime_id is only supported on the Desktop app.');
+        }
+        const runtimes = await peerRegistry.list();
+        const match = runtimes.find((rt) => rt.runtimeId === trimmed);
+        if (!match) {
+            throw new Error(`Unknown SSH target_runtime_id: ${trimmed}`);
+        }
+        return match.hostDisplayName ?? match.host;
+    }
+    async function officialDetail(pluginName, targetRuntimeId) {
+        const trimmedTarget = targetRuntimeId?.trim();
+        const response = trimmedTarget && trimmedTarget !== 'local' && peerRegistry
+            ? await (await peerRegistry.client(trimmedTarget, { connectIfEnabled: true })).getMarketplacePlugin({
+                pluginName,
+                source: InstalledPluginSource.OFFICIAL,
+            })
+            : await input.plugins.getMarketplacePlugin({
+                pluginName,
+                source: InstalledPluginSource.OFFICIAL,
+            });
         if (!response.plugin || response.plugin.summary.name !== pluginName) {
             throw new Error(`Official plugin "${pluginName}" was not found. Use a plugin_name returned by search_plugins.`);
         }
@@ -125,6 +159,7 @@ function createPluginRecommendation(input) {
         plugins: input.plugins,
         questionnaires: input.questionnaires,
         officialDetail,
+        resolveRemoteHostLabel,
         sessionStates,
         dismissedPlugins,
         recommendationEnabled,
@@ -215,17 +250,19 @@ function createPluginPreparationHandler(input, officialDetail) {
                 throw new Error('Plugin preparation identity is missing.');
             if (!isReadyReply(reply))
                 throw new Error('Plugin preparation accepts only a ready reply.');
-            const detail = await officialDetail(preparation.pluginName);
+            const detail = await officialDetail(preparation.pluginName, preparation.targetRuntimeId);
             validateRequiredApps(detail, preparation.requiredApps);
             if (getPluginPreparationReadiness(detail, preparation.requiredApps) !== 'ready') {
                 throw new Error('Plugin preparation is incomplete. Finish setup on the card and retry.');
             }
-            const capabilities = await input.plugins.getPluginCapabilityReadiness(preparation.pluginName);
-            if (capabilities.status === 'failed') {
-                throw new Error(`Plugin capabilities failed to load (${capabilities.failedServers.join(', ')}). Retry from the card.`);
-            }
-            if (capabilities.status === 'loading') {
-                throw new Error('Plugin capabilities are still loading. Retry shortly.');
+            if (!preparation.targetRuntimeId || preparation.targetRuntimeId === 'local') {
+                const capabilities = await input.plugins.getPluginCapabilityReadiness(preparation.pluginName);
+                if (capabilities.status === 'failed') {
+                    throw new Error(`Plugin capabilities failed to load (${capabilities.failedServers.join(', ')}). Retry from the card.`);
+                }
+                if (capabilities.status === 'loading') {
+                    throw new Error('Plugin capabilities are still loading. Retry shortly.');
+                }
             }
         },
         route: async ({ record, action }) => action.kind === 'dismiss'
@@ -290,6 +327,10 @@ function notOfferedResult(pluginName, notOffered) {
         details: { card_offered: false, not_offered_reason: notOffered.reason },
     };
 }
+function suggestionKey(pluginName, targetRuntimeId) {
+    const target = targetRuntimeId?.trim();
+    return target && target !== 'local' ? `${target}:${pluginName}` : pluginName;
+}
 function createSearchTool(deps) {
     return defineRuntimeTool({
         name: SEARCH_TOOL,
@@ -301,16 +342,20 @@ function createSearchTool(deps) {
                 throw new Error('A non-empty search query is required.');
             }
             const query = args.query.trim();
+            const targetRuntimeId = args.target_runtime_id?.trim();
             const page = await deps.searchMarketplace(query, args.cursor, signal);
             const states = await deps.sessionStates(context.sessionId);
             const dismissed = deps.dismissedPlugins();
             // A hit delisted after the catalog was cached is dropped, not fatal.
             const settled = await Promise.allSettled(page.plugins.map(async (summary) => {
-                const detail = await deps.officialDetail(summary.name);
+                const detail = await deps.officialDetail(summary.name, targetRuntimeId);
                 return {
                     plugin_name: summary.name,
                     display_name: summary.displayName ?? summary.name,
                     ...(summary.description ? { description: summary.description } : {}),
+                    ...(targetRuntimeId && targetRuntimeId !== 'local'
+                        ? { target_runtime_id: targetRuntimeId }
+                        : {}),
                     installed: detail.summary.installExists,
                     enabled: detail.summary.enabled,
                     readiness: getPluginPreparationReadiness(detail),
@@ -320,7 +365,7 @@ function createSearchTool(deps) {
                         status: app.status ?? 'unknown',
                     })),
                     recommendable: isRecommendable(detail.summary, dismissed, deps.recommendationEnabled()),
-                    suggestion_state: states.get(summary.name)?.state ?? 'none',
+                    suggestion_state: states.get(suggestionKey(summary.name, targetRuntimeId))?.state ?? 'none',
                 };
             }));
             const plugins = settled.flatMap((entry) => entry.status === 'fulfilled' ? [entry.value] : []);
@@ -367,7 +412,8 @@ function summarizePreparations(records, now) {
         const preparation = readPluginPreparation(record);
         if (!preparation)
             continue;
-        const entry = states.get(preparation.pluginName) ?? {
+        const key = suggestionKey(preparation.pluginName, preparation.targetRuntimeId);
+        const entry = states.get(key) ?? {
             state: 'none',
             requestId: record.requestId,
             turnIds: [],
@@ -380,7 +426,7 @@ function summarizePreparations(records, now) {
             entry.state = state;
             entry.requestId = record.requestId;
         }
-        states.set(preparation.pluginName, entry);
+        states.set(key, entry);
     }
     return states;
 }
@@ -460,6 +506,42 @@ function backgroundTurnResult(args) {
         instruction: BACKGROUND_CARD_INSTRUCTION,
     });
 }
+async function beginPluginPreparationCard(deps, context, displayTitle, preparation) {
+    const created = await deps.questionnaires.createService().beginOwned({
+        sessionId: context.sessionId,
+        runId: context.turnId,
+        ...(context.assistantMessageId ? { messageId: context.assistantMessageId } : {}),
+        ...(context.toolCallId ? { callId: context.toolCallId } : {}),
+        mode: 'plugin-preparation',
+        modePayload: { pluginPreparation: preparation },
+        toolInput: pluginPreparationToolInput({
+            title: displayTitle,
+            question: preparation.reason,
+        }),
+    });
+    return {
+        ...jsonResult(REQUEST_TOOL, {
+            status: 'pending',
+            request_id: created.requestId,
+            plugin_name: preparation.pluginName,
+            instruction: 'The card was added to this reply and renders below your reply text; it already explains the options. You may say that a card was offered in this reply, plus one plain sentence about what needs setup (for example "查询股东结构需要先安装并连接企查查。"). Do not place it elsewhere (such as an earlier reply or above), tell the user what to click or name buttons, mention plugin_name/readiness/recommendable or IDs, or imply the plugin is already prepared or connected. If the user named this service as the data source, do not start substitute research (web search, web fetch, or other tools) on your own: say in plain words what the plugin would provide, offer the public-source alternative in one sentence, and stop that part; continue only work that does not depend on that service. Otherwise continue independent work. Do not repeat this card later.',
+        }),
+        details: { request_id: created.requestId, waiting_for_user: false },
+    };
+}
+function parseRequestPluginArgs(args) {
+    if (!Value.Check(RequestSchema, args) || !args.reason.trim()) {
+        throw new Error('Invalid plugin request: plugin_name and reason are required.');
+    }
+    const rawTarget = args.target_runtime_id?.trim();
+    return {
+        pluginName: args.plugin_name.trim(),
+        reason: args.reason.trim(),
+        targetRuntimeId: rawTarget && rawTarget !== 'local' ? rawTarget : undefined,
+        requiredApps: args.required_apps?.map((provider) => provider.trim()),
+        userRequested: args.user_requested === true,
+    };
+}
 function createRequestPluginTool(deps, assembly) {
     return defineRuntimeTool({
         name: REQUEST_TOOL,
@@ -469,22 +551,19 @@ function createRequestPluginTool(deps, assembly) {
         execute: async (context, args, signal) => {
             if (isBackgroundCoordinatorTurn(assembly))
                 return backgroundTurnResult(args);
-            if (!Value.Check(RequestSchema, args) || !args.reason.trim()) {
-                throw new Error('Invalid plugin request: plugin_name and reason are required.');
-            }
-            const pluginName = args.plugin_name.trim();
-            // 1. Official identity and App providers.
-            const detail = await deps.officialDetail(pluginName);
-            const requiredApps = args.required_apps?.map((provider) => provider.trim());
+            const { pluginName, reason, targetRuntimeId, requiredApps, userRequested } = parseRequestPluginArgs(args);
+            const targetHostLabel = await deps.resolveRemoteHostLabel(targetRuntimeId);
+            // 1. Official identity and App providers on the target runtime.
+            const detail = await deps.officialDetail(pluginName, targetRuntimeId);
             validateRequiredApps(detail, requiredApps);
             // 2–5. Recommendable, pending reuse, declined, per-reply limit.
             const states = await deps.sessionStates(context.sessionId);
-            const current = states.get(pluginName);
+            const current = states.get(suggestionKey(pluginName, targetRuntimeId));
             const early = admissionResult({
                 summary: detail.summary,
                 dismissed: deps.dismissedPlugins(),
                 current,
-                userRequested: args.user_requested === true,
+                userRequested,
                 turnCards: countTurnCards(states, context.turnId),
                 switchEnabled: deps.recommendationEnabled(),
                 pluginName,
@@ -496,32 +575,13 @@ function createRequestPluginTool(deps, assembly) {
                 return readyPluginResult(deps, assembly, pluginName);
             }
             signal?.throwIfAborted();
-            const preparation = {
+            return beginPluginPreparationCard(deps, context, detail.summary.displayName ?? pluginName, {
                 pluginName,
-                reason: args.reason.trim(),
+                reason,
                 ...(requiredApps ? { requiredApps } : {}),
-            };
-            const created = await deps.questionnaires.createService().beginOwned({
-                sessionId: context.sessionId,
-                runId: context.turnId,
-                ...(context.assistantMessageId ? { messageId: context.assistantMessageId } : {}),
-                ...(context.toolCallId ? { callId: context.toolCallId } : {}),
-                mode: 'plugin-preparation',
-                modePayload: { pluginPreparation: preparation },
-                toolInput: pluginPreparationToolInput({
-                    title: detail.summary.displayName ?? pluginName,
-                    question: preparation.reason,
-                }),
+                ...(targetRuntimeId ? { targetRuntimeId } : {}),
+                ...(targetHostLabel ? { targetHostLabel } : {}),
             });
-            return {
-                ...jsonResult(REQUEST_TOOL, {
-                    status: 'pending',
-                    request_id: created.requestId,
-                    plugin_name: pluginName,
-                    instruction: 'The card was added to this reply and renders below your reply text; it already explains the options. You may say that a card was offered in this reply, plus one plain sentence about what needs setup (for example "查询股东结构需要先安装并连接企查查。"). Do not place it elsewhere (such as an earlier reply or above), tell the user what to click or name buttons, mention plugin_name/readiness/recommendable or IDs, or imply the plugin is already prepared or connected. If the user named this service as the data source, do not start substitute research (web search, web fetch, or other tools) on your own: say in plain words what the plugin would provide, offer the public-source alternative in one sentence, and stop that part; continue only work that does not depend on that service. Otherwise continue independent work. Do not repeat this card later.',
-                }),
-                details: { request_id: created.requestId, waiting_for_user: false },
-            };
         },
     });
 }

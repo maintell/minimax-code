@@ -67,6 +67,16 @@ export function initializeComputerUseProductCapabilities(input) {
                             ? 'enabled'
                             : 'disabled';
                     },
+                    readComputerUseSelection: async ({ sessionId }) => {
+                        const scope = input.selectionScope?.();
+                        if (!scope)
+                            return false;
+                        const selected = await resolveComputerUseSelection(preferences, { sessionId }, scope);
+                        const current = input.selectionScope?.();
+                        return (selected &&
+                            current?.principalId === scope.principalId &&
+                            current?.deployment === scope.deployment);
+                    },
                     persistComputerUseSelection: async ({ sessionId }) => {
                         const scope = input.selectionScope?.();
                         if (!scope)

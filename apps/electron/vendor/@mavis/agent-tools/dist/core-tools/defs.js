@@ -29,6 +29,10 @@ export const LocalReadToolDef = {
         limit: Type.Optional(Type.Number({
             description: 'Maximum number of text lines to read.',
         })),
+        pdf_offset: Type.Optional(Type.Integer({
+            minimum: 1,
+            description: 'Only for resuming a partial PDF page. Copy pdf_offset and pages exactly from the preceding PDF result.',
+        })),
         pages: Type.Optional(Type.String({
             description: 'Page range for PDF files (e.g., "1-5", "3", "10-20"). Only applicable to PDF files. Maximum 20 pages per request. Text offsets and limits are ignored for PDFs.',
         })),

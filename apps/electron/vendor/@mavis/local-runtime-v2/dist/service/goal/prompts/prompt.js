@@ -12,7 +12,7 @@ const GOAL_PROMPT_KEYS = {
 export async function prepareGoalPrompt(goal, kind, options) {
     if (!options.promptSnapshots) {
         return {
-            content: withUndeliveredKickoffContext(goal, kind, renderBuiltinGoalPrompt(goal, kind)),
+            content: withUndeliveredKickoffContext(goal, kind, renderBuiltinGoalPrompt(goal, kind, options.nudgeFacts)),
         };
     }
     const resolved = await readPromptBundleScopeWithBuiltinFallback(options.promptSnapshots, [
@@ -25,7 +25,7 @@ export async function prepareGoalPrompt(goal, kind, options) {
         },
         { key: GOAL_PROMPT_KEYS.terminalAudit, builtin: DEFAULT_GOAL_TERMINAL_AUDIT_TEMPLATE },
     ]);
-    const content = withUndeliveredKickoffContext(goal, kind, renderGoalPrompt(goal, kind, resolved.templates), resolved.templates.get(GOAL_PROMPT_KEYS.continuation));
+    const content = withUndeliveredKickoffContext(goal, kind, renderGoalPrompt(goal, kind, resolved.templates, options.nudgeFacts), resolved.templates.get(GOAL_PROMPT_KEYS.continuation));
     if (!resolved.promptRead || !options.internalTurnPromptReads)
         return { content };
     const requestedTurnId = `turn_goal_${randomUUID()}`;
@@ -56,27 +56,27 @@ function withUndeliveredKickoffContext(goal, kind, content, continuationTemplate
     }
     return `${renderKickoffPrompt(goal, continuationTemplate)}\n\n${content}`;
 }
-function renderGoalPrompt(goal, kind, templates) {
+function renderGoalPrompt(goal, kind, templates, nudgeFacts) {
     const continuation = templates.get(GOAL_PROMPT_KEYS.continuation) ?? DEFAULT_GOAL_CONTINUATION_TEMPLATE;
-    return GOAL_PROMPT_RENDERERS[kind](goal, continuation, templates);
+    return GOAL_PROMPT_RENDERERS[kind](goal, continuation, templates, nudgeFacts);
 }
 const GOAL_PROMPT_RENDERERS = {
     kickoff: (goal, continuation) => renderKickoffPrompt(goal, continuation),
     continuation: (goal, continuation) => renderContinuationPrompt(goal, continuation),
-    nudge: (goal, continuation) => renderNudgePrompt(goal, continuation),
+    nudge: (goal, continuation, _templates, nudgeFacts) => renderNudgePrompt(goal, continuation, nudgeFacts),
     recovery: (goal, continuation, templates) => renderRecoveryPrompt(goal, continuation, templates.get(GOAL_PROMPT_KEYS.recovery) ?? DEFAULT_GOAL_RECOVERY_TEMPLATE),
     'terminal-audit': (goal, continuation, templates) => renderTerminalAuditPrompt(goal, continuation, templates.get(GOAL_PROMPT_KEYS.terminalAudit) ?? DEFAULT_GOAL_TERMINAL_AUDIT_TEMPLATE),
     'recovery-terminal-audit': (goal, continuation, templates) => renderRecoveryTerminalAuditPrompt(goal, continuation, templates.get(GOAL_PROMPT_KEYS.recoveryTerminalAudit) ??
         DEFAULT_GOAL_RECOVERY_TERMINAL_AUDIT_TEMPLATE),
     'objective-updated': (goal, _continuation, templates) => renderObjectiveUpdatedPrompt(goal, templates.get(GOAL_PROMPT_KEYS.objectiveUpdated) ?? DEFAULT_OBJECTIVE_UPDATED_TEMPLATE),
 };
-function renderBuiltinGoalPrompt(goal, kind) {
+function renderBuiltinGoalPrompt(goal, kind, nudgeFacts) {
     if (kind === 'kickoff')
         return renderKickoffPrompt(goal);
     if (kind === 'continuation')
         return renderContinuationPrompt(goal);
     if (kind === 'nudge')
-        return renderNudgePrompt(goal);
+        return renderNudgePrompt(goal, undefined, nudgeFacts);
     if (kind === 'recovery')
         return renderRecoveryPrompt(goal);
     if (kind === 'terminal-audit')

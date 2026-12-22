@@ -16,11 +16,11 @@ import { PAGE_URLS, isDev, IPC_CHANNELS } from "../config";
 import { waitForServer } from "../utils";
 import logger from "../utils/logger";
 import { createDesktopRendererWindow } from "./desktopRendererWindow";
-import { getTitleBarStyle, getBackgroundColor, ARCHON_MACOS_TRAFFIC_LIGHT_POSITION, DEFAULT_SECURE_WEB_PREFERENCES, shouldDenyWindowOpen } from "./utils";
+import { getTitleBarStyle, ARCHON_MACOS_TRAFFIC_LIGHT_POSITION, getBackgroundColor, DEFAULT_SECURE_WEB_PREFERENCES, shouldDenyWindowOpen } from "./utils";
 import { getMainWindow } from "./mainWindow";
 import { markSessionWindow } from "./sessionWindowIdentity";
 import { SessionWindowRegistry } from "./sessionWindowRegistry";
-import { WINDOWS_TITLEBAR_HEIGHT, installWindowsTitlebar } from "./windows-titlebar";
+import { installWindowsTitlebar } from "./windows-titlebar";
 export { parseSessionWindowTarget } from "./sessionWindowRegistry";
 
 const DEFAULT_WIDTH = 920;
@@ -39,6 +39,8 @@ export function buildSessionWindowUrl(target) {
     const url = new URL(PAGE_URLS.ARCHON_CHAT);
     url.searchParams.set('source', target.source);
     url.searchParams.set('sessionId', target.sessionId);
+    if (target.bunnyMain)
+        url.searchParams.set('bunnyMain', '1');
     return url.toString();
 }
 function resolveInitialBounds() {
@@ -68,12 +70,9 @@ async function createSessionBrowserWindow(target) {
         resizable: true,
         title: 'MiniMax Code',
         autoHideMenuBar: !isMac,
-        // Same integrated chrome as the main window: Windows draws its caption
-        // buttons over a renderer title bar whose colors follow the theme.
+        // Same integrated chrome as the main window: the renderer draws its own
+        // in-flow title bar and window controls on Windows.
         titleBarStyle: isWindows ? 'hidden' : getTitleBarStyle(process.platform),
-        ...(isWindows
-            ? { titleBarOverlay: { height: WINDOWS_TITLEBAR_HEIGHT, color: getBackgroundColor() } }
-            : {}),
         trafficLightPosition: isMac ? ARCHON_MACOS_TRAFFIC_LIGHT_POSITION : undefined,
         backgroundColor: getBackgroundColor(),
         webPreferences: {
@@ -130,6 +129,22 @@ async function createSessionBrowserWindow(target) {
     for (const event of ['focus', 'blur', 'show', 'hide', 'minimize', 'restore', 'closed']) {
         window.on(event, schedulePresenceBroadcast);
     }
+    window.on('maximize', () => {
+        if (!window.isDestroyed())
+            window.webContents.send(IPC_CHANNELS.WINDOW_MAXIMIZED_CHANGED, true);
+    });
+    window.on('unmaximize', () => {
+        if (!window.isDestroyed())
+            window.webContents.send(IPC_CHANNELS.WINDOW_MAXIMIZED_CHANGED, false);
+    });
+    window.on('enter-full-screen', () => {
+        if (!window.isDestroyed())
+            window.webContents.send(IPC_CHANNELS.WINDOW_FULL_SCREEN_CHANGED, true);
+    });
+    window.on('leave-full-screen', () => {
+        if (!window.isDestroyed())
+            window.webContents.send(IPC_CHANNELS.WINDOW_FULL_SCREEN_CHANGED, false);
+    });
     await window.loadURL(url).catch((error) => {
         // did-fail-load owns retry/logging; a rejected load must not leak the window.
         logger.warn(`[SessionWindow] loadURL rejected: ${String(error)}`);

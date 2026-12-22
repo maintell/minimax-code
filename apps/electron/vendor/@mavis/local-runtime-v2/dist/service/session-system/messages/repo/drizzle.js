@@ -69,6 +69,19 @@ class DrizzleMessageRepository {
         const row = query.get({ sessionId, msgId });
         return row ? decodeDisplayMessage(row) : undefined;
     }
+    async hasCommittedUserText(sessionId, text) {
+        if (!text)
+            return false;
+        this.ensureReady(sessionId);
+        // Match the literal tag in SQLite so old references also work without decoding the transcript.
+        return !!this.options.db
+            .select({ id: messageRows.id })
+            .from(messageRows)
+            .where(and(eq(messageRows.sessionId, sessionId), eq(messageRows.role, 'user'), inArray(messageRows.source, ['api', 'conversation-mutation']), sql `coalesce(json_extract(${messageRows.dataJson}, '$.kind'), '') NOT IN (${INPUT_REJECTED_DISPLAY_KIND}, ${UNDELIVERED_USER_MESSAGE_KIND})`, sql `length(${messageRows.turnId}) > 0`, sql `json_extract(${messageRows.dataJson}, '$.msg_type') = ${MsgType.AgentContent}`, sql `json_type(${messageRows.dataJson}, '$.msg_content') = 'text'`, sql `instr(json_extract(${messageRows.dataJson}, '$.msg_content'), ${text}) > 0`))
+            .orderBy(desc(messageRows.id))
+            .limit(1)
+            .get();
+    }
     async list(sessionId, options = {}) {
         this.ensureReady(sessionId);
         const anchorId = options.before ? this.messageRowId(sessionId, options.before) : undefined;

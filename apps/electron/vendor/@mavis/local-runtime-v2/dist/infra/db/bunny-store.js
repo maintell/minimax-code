@@ -5,6 +5,8 @@ export const BUNNY_STORE_CREATED_AT_KEY = 'storeCreatedAtMs';
 export const BUNNY_INITIALIZED_AT_KEY = 'bunny.initializedAtMs';
 /** @internal Exported only for focused tests. */
 export const BUNNY_PERMISSION_MODE_KEY = 'bunny.permissionMode';
+/** @internal Exported only for focused tests. Marks a stored `follow` as the user's own choice. */
+export const BUNNY_PERMISSION_MODE_EXPLICIT_KEY = 'bunny.permissionModeExplicit';
 /** @internal Exported only for focused tests. */
 export const BUNNY_TASK_MODEL_KEY = 'bunny.taskModel';
 /** 向用户介绍过的能力及其时间，Bunny 重置时一起清掉。 */

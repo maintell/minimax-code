@@ -1,4 +1,5 @@
 import { parseAskUserConfig, resolveAskUserPolicyContext, resolveAskUserResponseMode, resolveEffectiveAskUserPolicy, } from '@mavis/config';
+import { parseBunnyAssignmentPurpose } from '@mavis/shared/bunny-assignment-purpose';
 import { logger } from '../../../infra/logging/logger.js';
 import { GOAL_SKIP_AUTO_SELECT_MS, } from '../../../infra/legacy-db/questionnaire-action-contracts.js';
 /**
@@ -22,6 +23,12 @@ import { GOAL_SKIP_AUTO_SELECT_MS, } from '../../../infra/legacy-db/questionnair
  * comes from the v2 Goal owner via `isGoalActive`, the same row the reminder
  * reads; a failed read counts as "not in Goal", matching the reminder.
  */
+function resolveEffectiveResponseMode(input, context, effectivePolicy) {
+    if (input.coordinator && !input.toolInput.browserHandoffId) {
+        return { responseMode: 'async', autoSelectAfterMs: undefined };
+    }
+    return resolvePolicyResponseMode(context, effectivePolicy, input.toolInput.async);
+}
 export async function decideQuestionnaireResponseMode(deps, input) {
     const mode = input.toolInput.mode ?? 'questionnaire';
     const skip = (reason) => {
@@ -35,10 +42,11 @@ export async function decideQuestionnaireResponseMode(deps, input) {
     if (mode !== 'questionnaire')
         return skip('not_questionnaire_mode');
     const goalActive = input.planActive ? false : await isGoalActive(deps, input.sessionId);
+    const coordinator = await isCoordinatorMainConversation(deps, input.sessionId, input.agentName);
     const context = resolveAskUserPolicyContext({ planActive: input.planActive, goalActive });
     const config = parseAskUserConfig({ askUser: readAskUserConfig(deps, input.sessionId) });
     const effectivePolicy = resolveEffectiveAskUserPolicy(config, context);
-    const { responseMode, autoSelectAfterMs } = resolvePolicyResponseMode(context, effectivePolicy, input.toolInput.async);
+    const { responseMode, autoSelectAfterMs } = resolveEffectiveResponseMode({ coordinator, toolInput: input.toolInput }, context, effectivePolicy);
     const requestedMode = input.toolInput.async === true ? 'async' : 'sync';
     const policyOverridden = requestedMode !== responseMode;
     // Omitted and `false` both run sync, so `requestedAsync` records both as
@@ -105,6 +113,50 @@ async function isGoalActive(deps, sessionId) {
     }
     catch (error) {
         logger.warn({ sessionId, reason: 'goal_read_failed', err: error }, 'ask_user goal lookup failed; treating the call as outside Goal');
+        return false;
+    }
+}
+function isDelegatedOrScheduledPurpose(purpose) {
+    if (!purpose)
+        return false;
+    if (parseBunnyAssignmentPurpose(purpose) !== undefined)
+        return true;
+    return /^(?:local-task:|local-background-task:|team-plan:|cron:)/u.test(purpose);
+}
+function isNonRootOrDelegatedSession(session) {
+    if (session.archived === true)
+        return true;
+    if (session.sessionType !== undefined && session.sessionType !== 'root')
+        return true;
+    if (session.parentSessionId || session.sessionKind === 'task')
+        return true;
+    return isDelegatedOrScheduledPurpose(session.purpose);
+}
+async function isCoordinatorMainConversation(deps, sessionId, agentName) {
+    if (!(await isCoordinator(deps, agentName, sessionId)))
+        return false;
+    try {
+        const session = await deps.getSessionById?.(sessionId);
+        if (!session)
+            return true;
+        if (isNonRootOrDelegatedSession(session))
+            return false;
+        if (session.agentName &&
+            session.agentName !== agentName &&
+            !(await isCoordinator(deps, session.agentName, sessionId))) {
+            return false;
+        }
+        return true;
+    }
+    catch {
+        return true;
+    }
+}
+async function isCoordinator(deps, agentName, sessionId) {
+    try {
+        return (await deps.isCoordinatorAgent?.(agentName, sessionId)) === true;
+    }
+    catch {
         return false;
     }
 }

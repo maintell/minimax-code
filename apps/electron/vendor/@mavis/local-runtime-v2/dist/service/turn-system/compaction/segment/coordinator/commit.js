@@ -92,7 +92,9 @@ export class SegmentCommits {
     async prepareCommit(input) {
         const { sessionId, generated, route, snapshot } = input;
         const budget = this.core.budget(route, snapshot);
-        const before = this.core.footprint(route.model, input.active.map((record) => record.message), snapshot);
+        const before = input.activeBefore ??
+            this.core.activeFootprint(route.model, input.active.map((record) => record.message), input.activeSnapshot ?? snapshot, sessionId);
+        const currentTokens = before.trigger.inputTokens;
         const build = (nowMs) => buildCommitCandidate({
             ports: this.core.ports,
             sessionId,
@@ -100,13 +102,12 @@ export class SegmentCommits {
             active: input.active,
             budget,
             counter: this.core.counter,
-            tokensBefore: before.inputTokens,
+            tokensBefore: currentTokens,
             nowMs,
             formatTime: (ms) => this.core.formatTime(ms),
             ...(input.turnId === undefined ? {} : { runningTurnId: input.turnId }),
         });
         const nowMs = this.core.now();
-        const currentTokens = input.currentTokens ?? before.inputTokens;
         let candidate = await build(nowMs);
         let growth = input.external ? 0 : externalGrowth(candidate, generated, budget.shares);
         // Checked as it will be committed: with the header grown by the delta not written yet.
@@ -161,7 +162,7 @@ export class SegmentCommits {
                     summary: candidate.prefix.header.summary,
                     messages: candidate.messages,
                     messagesBefore: input.active.length,
-                    before,
+                    before: before.local,
                     after,
                     segment: {
                         sourceIndexes: candidate.sourceIndexes,

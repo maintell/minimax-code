@@ -4,6 +4,9 @@ import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logge
 import { prepareChannelOutboundMessage } from '../../delivery/outbound-message.js';
 import { isChannelEnglishLocale } from '../../delivery/receipt-locale.js';
 import { parseLocalChannelSlashCommand } from '../../ingress/channel-inbound-utils.js';
+import { NOTIFY_CONTENT_TIMEOUT_MS, NOTIFY_MEDIA_TIMEOUT_MS, withNotifyTimeout, } from '../../notify/notify-failure.js';
+import { assembleWeChatNotify } from '../../notify/notify-format.js';
+import { ImNotifyPartialContentError, } from '../../notify/notify-sender.js';
 import { QQ_ATTACHMENT_LIMIT_MB, downloadQQAttachments, } from './qq-inbound-attachments.js';
 import { isQQPermissionCommand, makeQQPermission, parseQQPermission } from './qq-permission.js';
 import { QQQuestionnaire } from './qq-questionnaire.js';
@@ -399,6 +402,64 @@ export class QQAdapter {
             providerId = await this.peer.send(this.replyTarget(ctx), part, index === parts.length - 1 ? keyboard : undefined);
         }
         return providerId;
+    }
+    // ── Proactive notification edge (notify/notify-sender.ts) ─────────────────
+    /** QQ addresses the paired account directly, so the gate judges that chat. */
+    async deliveryChatId() {
+        return undefined;
+    }
+    /** A proactive push needs no inbound context, only a live binding. */
+    hasPrivateContext() {
+        return !this.closed;
+    }
+    async botName() {
+        return undefined;
+    }
+    /** QQ notifications never go to a group. */
+    async groupName() {
+        return undefined;
+    }
+    /**
+     * The paired account is the only identity QQ records — it writes no owner
+     * store row — so it answers for an ordinary Agent and for Bunny alike.
+     */
+    async verifiedCreator() {
+        if (this.closed)
+            return undefined;
+        return { receiveId: this.binding.ownerOpenId, receiveIdType: 'chat_id' };
+    }
+    async sendNotifyContent(input) {
+        if (this.closed)
+            throw new Error('QQ binding has been removed.');
+        if (input.content.type !== 'text') {
+            throw new Error(`QQ notifications require text content, got ${input.content.type}`);
+        }
+        if (input.receiveId !== this.binding.ownerOpenId) {
+            throw new Error('QQ notifications only go to the paired account.');
+        }
+        const parts = splitText(assembleWeChatNotify(input.content.text ?? '', input.footer));
+        let sentChunks = 0;
+        for (const part of parts) {
+            try {
+                await withNotifyTimeout(this.peer.sendProactive(input.receiveId, part), NOTIFY_CONTENT_TIMEOUT_MS, 'QQ notify content');
+            }
+            catch (error) {
+                if (sentChunks === 0)
+                    throw error;
+                // The platform error stays reachable through `cause`, so the notify
+                // layer can still classify a timeout or a QQ business code.
+                throw new ImNotifyPartialContentError(sentChunks, error instanceof Error ? error.message : String(error), error);
+            }
+            sentChunks += 1;
+        }
+    }
+    async sendNotifyMedia(input) {
+        if (this.closed)
+            throw new Error('QQ binding has been removed.');
+        if (input.receiveId !== this.binding.ownerOpenId) {
+            throw new Error('QQ notifications only go to the paired account.');
+        }
+        await withNotifyTimeout(this.peer.sendProactiveAttachment(input.receiveId, input.ref), NOTIFY_MEDIA_TIMEOUT_MS, 'QQ notify media');
     }
 }
 function classifyQQControlCommand(text) {

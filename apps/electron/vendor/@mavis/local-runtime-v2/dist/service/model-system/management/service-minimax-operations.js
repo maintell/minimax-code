@@ -2,7 +2,6 @@ import { probeProviderCredential } from '@mavis/config';
 import { maskSecret } from '../secret.js';
 import { MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID } from '../identity.js';
 import { cacheStatusView, minimaxApiModels, } from '../catalog/list-models.js';
-import { modelCacheStatusFor } from '../catalog/model-cache.js';
 import { buildMinimaxProviderView } from '../catalog/provider-views.js';
 import { ModelProviderServiceContext } from './service-context.js';
 import { LocalModelProviderError } from '../contracts.js';
@@ -18,10 +17,11 @@ export function getMinimaxApiKeyStatus(context) {
         return { hasApiKey: false };
     const cache = context.deps.cache.load();
     const target = context.resolveTestTarget(MINIMAX_API_PROVIDER_ID, undefined);
+    const providerStatus = cache.provider_status[MINIMAX_API_PROVIDER_ID];
     return {
         hasApiKey: true,
         maskedApiKey: maskSecret(apiKey),
-        cachedStatus: cacheStatusView(modelCacheStatusFor(cache, MINIMAX_API_PROVIDER_ID, target.target.modelId, target.fingerprint)),
+        cachedStatus: cacheStatusView(providerStatus?.config_fingerprint === target.fingerprint ? providerStatus : undefined),
     };
 }
 export function getMinimaxModelSource(context) {

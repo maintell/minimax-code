@@ -17,6 +17,7 @@ export const bunnySpaces = sqliteTable('local_runtime_task_spaces', {
     projects: text('projects_json', { mode: 'json' }).$type().notNull().default([]),
     createdAtMs: integer('created_at_ms').notNull(),
     updatedAtMs: integer('updated_at_ms').notNull(),
+    deletedAtMs: integer('deleted_at_ms'),
 });
 /** 会话归属哪个空间。会话在大库，所以这里不设指向会话的外键，读取时按大库过滤。 */
 export const bunnySpaceSessions = sqliteTable('local_runtime_task_space_sessions', {
@@ -36,6 +37,7 @@ export const bunnySettings = sqliteTable('bunny_settings', {
     key: text('key').primaryKey().notNull(),
     valueJson: text('value_json').notNull(),
 });
+export const BUNNY_ASSIGNMENT_TASK_TABLE_NAME = 'local_runtime_assignment_tasks';
 /**
  * One delegated piece of work and the only source of its delegation state.
  *
@@ -47,7 +49,7 @@ export const bunnySettings = sqliteTable('bunny_settings', {
  * today, but the columns keep assigner identity and depth so other assigners
  * would add rows rather than change the shape.
  */
-export const bunnyAssignmentTasks = sqliteTable('local_runtime_assignment_tasks', {
+export const bunnyAssignmentTasks = sqliteTable(BUNNY_ASSIGNMENT_TASK_TABLE_NAME, {
     taskId: text('task_id').primaryKey().notNull(),
     /** 会话在大库，这里不设外键；会话删除时由删除流程清理（C1），启动时清理孤儿（C13）。 */
     sessionId: text('session_id').notNull(),
@@ -83,6 +85,15 @@ export const bunnyAssignmentTasks = sqliteTable('local_runtime_assignment_tasks'
     reviewReportKey: text('review_report_key'),
     reviewSummary: text('review_summary'),
     lastReportedKey: text('last_reported_key'),
+    /** Where the task runs: 'local' on this machine or 'ssh-project:<uuid>' on an SSH host. */
+    executorRuntimeId: text('executor_runtime_id').notNull().default('local'),
+    /** Stable executor_id reported by the SSH host executing this task; null for local tasks. */
+    executorId: text('executor_id'),
+    /** Remote dispatch phase: null for local tasks; queued|dispatching|dispatched|dispatch_failed|close_pending. */
+    dispatchState: text('dispatch_state'),
+    /** Last AssignmentExecutionView snapshot fetched from the SSH executor. */
+    executorViewJson: text('executor_view_json'),
+    pendingRemoteDispatchJson: text('pending_remote_dispatch_json'),
     /** Optimistic concurrency token; every named write increments it. */
     revision: integer('revision').notNull().default(0),
     createdAtMs: integer('created_at_ms').notNull(),
@@ -176,7 +187,7 @@ export const bunnyWorkingStateEntries = sqliteTable('local_runtime_working_state
     index('idx_working_state_entries_status_updated').on(table.status, table.updatedAtMs),
     index('idx_working_state_entries_source').on(table.sourceMessageId, table.kind),
     check('working_state_entries_kind', sql `${table.kind} IN ('correction', 'constraint', 'open_question', 'context_gap')`),
-    check('working_state_entries_scope', sql `${table.scope} = 'global' OR (${table.kind} = 'context_gap' AND ${table.scope} LIKE 'space:_%')`),
+    check('working_state_entries_scope', sql `${table.scope} = 'global' OR ${table.scope} LIKE 'space:_%'`),
     check('working_state_entries_status', sql `${table.status} IN ('active', 'superseded', 'done')`),
     check('working_state_entries_close_reason', sql `${table.closeReason} IS NULL OR ${table.closeReason} IN ('done', 'answered', 'withdrawn', 'expired')`),
     check('working_state_entries_author', sql `${table.author} IN ('front', 'compactor', 'user')`),
@@ -379,10 +390,77 @@ export const bunnyOutboxCursors = sqliteTable('local_runtime_bunny_outbox_cursor
     throughSeq: integer('through_seq').notNull(),
     updatedAtMs: integer('updated_at_ms').notNull(),
 });
+/** Coordinator-side event pull cursor per remote executor_id. */
+export const assignmentPeerCursors = sqliteTable('assignment_peer_cursors', {
+    executorId: text('executor_id').primaryKey().notNull(),
+    afterSeq: integer('after_seq').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+});
+/** Coordinator-side dedupe log for pulled remote executor events (retained 30 days). */
+export const assignmentPeerSeen = sqliteTable('assignment_peer_seen', {
+    dedupeKey: text('dedupe_key').primaryKey().notNull(),
+    atMs: integer('at_ms').notNull(),
+});
+/** Shared peer identity & watermark metadata (coordinator_id, executor_id, outbox watermarks). */
+export const assignmentPeerMeta = sqliteTable('assignment_peer_meta', {
+    key: text('key').primaryKey().notNull(),
+    value: text('value').notNull(),
+});
+/** Executor-side external task records (isolated from this machine's own Bunny assignment ledger). */
+export const assignmentExecutorTasks = sqliteTable('assignment_executor_tasks', {
+    sessionId: text('session_id').primaryKey().notNull(),
+    coordinatorId: text('coordinator_id').notNull(),
+    coordinatorJson: text('coordinator_json').notNull(),
+    projectDir: text('project_dir').notNull(),
+    workspaceDir: text('workspace_dir').notNull(),
+    runLocation: text('run_location').notNull(),
+    permissionMode: text('permission_mode'),
+    reminderJson: text('reminder_json').notNull(),
+    skillsJson: text('skills_json').notNull(),
+    state: text('state').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+    closedAtMs: integer('closed_at_ms'),
+});
+/** Executor-side reliable outbox partitioned by coordinator_id. */
+export const assignmentExecutorOutbox = sqliteTable('assignment_executor_outbox', {
+    seq: integer('seq').primaryKey({ autoIncrement: true }),
+    coordinatorId: text('coordinator_id').notNull(),
+    sessionId: text('session_id').notNull(),
+    turnId: text('turn_id'),
+    kind: text('kind').notNull(),
+    payloadJson: text('payload_json').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+}, (table) => [
+    index('idx_assignment_executor_outbox_coordinator').on(table.coordinatorId, table.seq),
+]);
+/**
+ * Per-item append-only action ledger (`local_runtime_task_space_ledger`). Written synchronously
+ * and deterministically on every substantive item change; read only by Bunny tools and tests.
+ */
+export const bunnySpaceLedger = sqliteTable('local_runtime_task_space_ledger', {
+    seq: integer('seq').primaryKey({ autoIncrement: true }),
+    spaceId: text('space_id').notNull(),
+    action: text('action').notNull(),
+    actor: text('actor').notNull(),
+    payload: text('payload_json', { mode: 'json' }).$type().notNull(),
+    dedupeKey: text('dedupe_key'),
+    createdAtMs: integer('created_at_ms').notNull(),
+}, (table) => [
+    index('idx_task_space_ledger_space').on(table.spaceId, table.seq),
+    uniqueIndex('idx_task_space_ledger_dedupe')
+        .on(table.dedupeKey)
+        .where(sql `${table.dedupeKey} IS NOT NULL`),
+    check('task_space_ledger_identity', sql `length(trim(${table.spaceId})) > 0 AND length(trim(${table.action})) > 0
+        AND (${table.dedupeKey} IS NULL OR length(trim(${table.dedupeKey})) > 0)`),
+    check('task_space_ledger_actor', sql `${table.actor} IN ('user', 'bunny', 'system')`),
+    check('task_space_ledger_payload', sql `json_valid(${table.payload}) AND json_type(${table.payload}) = 'object'`),
+    check('task_space_ledger_timestamp', sql `${table.createdAtMs} >= 0`),
+]);
 const BUNNY_STORE_TABLES = [
     bunnyTaskTelemetry,
     bunnySpaces,
     bunnySpaceSessions,
+    bunnySpaceLedger,
     bunnyMemoryCursors,
     bunnySettings,
     bunnyAssignmentTasks,
@@ -398,6 +476,11 @@ const BUNNY_STORE_TABLES = [
     bunnyInbox,
     bunnyOutbox,
     bunnyOutboxCursors,
+    assignmentPeerCursors,
+    assignmentPeerSeen,
+    assignmentPeerMeta,
+    assignmentExecutorTasks,
+    assignmentExecutorOutbox,
 ];
 /** 启动时的轻量 schema 检查用：每张表应有的列。 */
 export const BUNNY_STORE_TABLE_METADATA = BUNNY_STORE_TABLES.map((table) => {
@@ -422,5 +505,6 @@ export const BUNNY_STEP_SNAPSHOT_TABLE_NAMES = [
 export const BUNNY_STEP_HIGH_WATER_TABLE_NAMES = [
     bunnyAssignmentTaskEvents,
     bunnyWorkingStateEvents,
+    bunnySpaceLedger,
 ].map((table) => getTableConfig(table).name);
 //# sourceMappingURL=bunny-store.js.map

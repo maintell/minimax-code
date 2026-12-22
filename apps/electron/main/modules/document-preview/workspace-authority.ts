@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { realpathSync, lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { realpath, lstat, stat } from "node:fs/promises";
 import path from "node:path";
 const DELIVERED_FILE_PAGE_SIZE = 100;
@@ -63,7 +63,7 @@ export async function issueTrustedWorkspaceCapability(workspaceDir) {
 /** Main-only exact-file grant for an OS selection; never call with renderer paths. */
 export function issueSelectedFileCapability(filePath) {
     try {
-        if (!path.isAbsolute(filePath))
+        if (!path.isAbsolute(filePath) || !lstatSync(filePath).isFile())
             return null;
         const canonicalPath = realpathSync(filePath);
         const info = lstatSync(canonicalPath, { bigint: true });
@@ -325,7 +325,7 @@ export function createMainOwnedWorkspaceAuthority(options = {}) {
         lookup_failed: 'deliverable_lookup_failed',
         budget_exhausted: 'deliverable_lookup_budget_exhausted',
     };
-    const resolveTrustedWorkspace = async ({ senderId, claimedWorkspaceDir, claimedFilePath, sessionId, onDenied, }) => {
+    const resolveTrustedWorkspace = async ({ senderId, claimedWorkspaceDir, claimedFilePath, sessionId, authorizeUserReference, onDenied, }) => {
         const deny = (detail) => {
             try {
                 onDenied?.(detail);
@@ -388,7 +388,14 @@ export function createMainOwnedWorkspaceAuthority(options = {}) {
             const delivered = await isSessionDeliveredFile(sessionId, requestedPath);
             if (!current(ticket))
                 return deny('stale_request');
-            const lookup = delivered === true ? 'exact' : delivered === false ? 'not_found' : delivered;
+            let lookup = delivered === true ? 'exact' : delivered === false ? 'not_found' : delivered;
+            if (lookup === 'not_found' && authorizeUserReference) {
+                const identity = await authorizeUserReference(sessionId, requestedPath).catch(() => null);
+                if (!current(ticket))
+                    return deny('stale_request');
+                if (identity)
+                    lookup = { identity };
+            }
             if (lookup !== 'exact' && typeof lookup !== 'object')
                 return deny(deliveredDenial[lookup]);
             const fileClaimPath = path.join(claimed.canonicalPath, claimedFilePath);

@@ -536,11 +536,51 @@ function toAgentInput(claim, item) {
             ? item.immediateSendBatch.members.flatMap((member) => member.message.attachments)
             : claim.message.attachments).map(toAttachment),
         ...computerUseInput(claim, item),
+        ...genUiInput(claim, item),
         ...(origin ? { origin } : {}),
         ...(claim.message.computerUse ? { computerUse: claim.message.computerUse } : {}),
         ...(channelContext ? { channelContext } : {}),
         ...(claim.message.quotedMessage ? { quotedMessage: claim.message.quotedMessage } : {}),
         ...(model ? { model } : {}),
+    };
+}
+function appendGenUiStates(target, states) {
+    if (!Array.isArray(states) || states.length === 0)
+        return;
+    // 单个成员内已按最近更新优先排列；反序插入再整体反转，保证较晚成员与较新卡片排在前面。
+    for (let index = states.length - 1; index >= 0; index -= 1) {
+        const state = states[index];
+        if (!state)
+            continue;
+        target.delete(state.widgetId);
+        target.set(state.widgetId, structuredClone(state));
+    }
+}
+/**
+ * 合并发送的一批里按 widgetId 聚合所有成员的 GenUI 状态：
+ * 不同卡片的新变更全部保留，同一卡片取较晚成员的最新值，按最近更新优先排列；publish 取最后一条。
+ */
+function genUiInput(claim, item) {
+    const members = item.immediateSendBatch?.members.map((member) => member.message) ?? [
+        claim.message,
+    ];
+    const mergedStates = new Map();
+    let publish;
+    for (const message of members) {
+        const genUi = message.genUi;
+        appendGenUiStates(mergedStates, genUi?.states);
+        if (genUi?.publish) {
+            publish = structuredClone(genUi.publish);
+        }
+    }
+    const states = [...mergedStates.values()].reverse();
+    if (states.length === 0 && !publish)
+        return {};
+    return {
+        genUi: {
+            ...(states.length > 0 ? { states } : {}),
+            ...(publish ? { publish } : {}),
+        },
     };
 }
 function computerUseInput(claim, item) {

@@ -1,5 +1,5 @@
 import { modifierBit } from './browser-action-helpers.js';
-import { browserKeyDescriptor, browserPhysicalKeyDescriptor, browserPrintableKeyDescriptor, browserShiftedKey, } from './browser-keyboard.js';
+import { browserKeyDescriptor, browserKeyPressEvents, browserPhysicalKeyDescriptor, browserPrintableKeyDescriptor, browserShiftedKey, } from './browser-keyboard.js';
 import { BrowserScriptOperationError } from './browser-script-worker.js';
 import { inputCoordinate } from './browser-state.js';
 import { withTimeout } from './operation-timeout.js';
@@ -8,6 +8,8 @@ export const BROWSER_INPUT_RELEASE_BUDGET_MS = 2_000;
 /** Characters one keyboard.type / insertText call may send. */
 export const BROWSER_INPUT_MAX_TYPE_CHARS = 2_000;
 const MAX_HELD_KEYS = 16;
+const CONTROL_MODIFIER = 2;
+const META_MODIFIER = 4;
 const SHIFT_MODIFIER = 8;
 /**
  * Keyboard and mouse as one device a caller holds keys and buttons on: the
@@ -240,6 +242,14 @@ export class BrowserHeldInput {
         const ownModifier = modifierBit(descriptor.key);
         const downModifiers = this.modifierBits | extraMask | ownModifier;
         const upModifiers = this.modifierBits | extraMask;
+        if (descriptor.code === 'KeyA' &&
+            (upModifiers === CONTROL_MODIFIER || upModifiers === META_MODIFIER)) {
+            const selectAll = browserKeyPressEvents(key, upModifiers);
+            this.keyEventCount += 2;
+            await this.send('Input.dispatchKeyEvent', selectAll.keyDown);
+            await this.send('Input.dispatchKeyEvent', selectAll.keyUp);
+            return;
+        }
         await this.dispatchKey('keyDown', descriptor, false, downModifiers);
         await this.dispatchKey('keyUp', descriptor, false, upModifiers);
     }

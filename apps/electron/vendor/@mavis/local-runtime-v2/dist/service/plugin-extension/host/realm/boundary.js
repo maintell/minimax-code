@@ -44,11 +44,12 @@ const INTRINSICS_SCRIPT = new vm.Script(`(() => {
  * A vm context with a null-prototype global, no string or wasm code generation, and `globals`
  * installed through the boundary.
  */
-export function createHardenedContext(name, globals) {
+export function createHardenedContext(name, globals, options = {}) {
     const sandbox = Object.create(null);
     const context = vm.createContext(sandbox, {
         name,
         codeGeneration: { strings: false, wasm: false },
+        ...options,
     });
     const boundary = new RealmBoundary(INTRINSICS_SCRIPT.runInContext(context));
     for (const [key, value] of Object.entries(globals))

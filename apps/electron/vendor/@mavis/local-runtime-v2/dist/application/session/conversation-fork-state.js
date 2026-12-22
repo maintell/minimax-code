@@ -32,6 +32,7 @@ export function createForkState(owners) {
                 targetSessionId,
                 ...(throughAssistantMessageId ? { throughAssistantMessageId } : {}),
             });
+            await owners.genUi?.copyForFork({ sourceSessionId, targetSessionId });
         },
         compensate: async ({ targetSessionId }) => {
             await Promise.all([
@@ -39,6 +40,7 @@ export function createForkState(owners) {
                 owners.questionnaires.deleteSession(targetSessionId),
                 owners.permissions.deleteSession(targetSessionId),
                 owners.ptcStore?.deleteSession(targetSessionId) ?? Promise.resolve(),
+                owners.genUi?.deleteSession(targetSessionId) ?? Promise.resolve(),
             ]);
         },
     };

@@ -8,7 +8,7 @@ export function composePptApplication(options, preview, composition, nowMs) {
             pptPreview: new PptPreviewApplication(preview, new PptEditProposalApplication({
                 sessions: composition.sessionSystem.repositories.sessions,
                 complete: createProductionModelTextCompletion({ agents: composition.product.agents, preparation: composition.preparation }, nowMs),
-            })),
+            }), composition.sessionSystem.repositories.messages),
         }
         : {};
 }

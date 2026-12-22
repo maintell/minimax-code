@@ -11,7 +11,7 @@ import { enrichFeishuSenderName } from './outbound/feishu-sender-name.js';
 import { buildFeishuReplyDeliveryDeps, buildFeishuReplyDeliveryInput, deliverFeishuReply, resolveFeishuThreadReply, settleUnansweredFeishuCard, } from './outbound/feishu-reply-delivery.js';
 import { markFeishuReactionExecuting, } from './outbound/feishu-reactions.js';
 import { makeFeishuWsAttachmentDownloader, startFeishuEventDispatcher, } from './feishu-ws.js';
-import { errorMessage, isUsableFeishuBinding, sameWsCredentials, validateFeishuBindCredentials, pickString, } from './feishu-adapter-utils.js';
+import { errorMessage, feishuOpenApiOrigin, isUsableFeishuBinding, normalizeFeishuBrand, sameWsCredentials, validateFeishuBindCredentials, pickString, } from './feishu-adapter-utils.js';
 import { applyFeishuQuestionnaireState, } from './cards/feishu-questionnaire-state.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { buildFeishuSdkLoggerBridge, clearFeishuWsError, describeFeishuWsStatus, transitionFeishuWsStatus, } from './feishu-sdk-logger.js';
@@ -140,6 +140,7 @@ export class FeishuPlatformAdapter {
         const verificationToken = pick(['verificationToken', 'verification_token', 'token']);
         const encryptKey = pick(['encryptKey', 'encrypt_key', 'encryptToken', 'encrypt_token']);
         const botName = pick(['botName', 'bot_name']);
+        const brand = normalizeFeishuBrand(pick(['brand', 'domain']));
         const record = await this.store.bind({
             agentName,
             appId,
@@ -147,6 +148,7 @@ export class FeishuPlatformAdapter {
             ...(verificationToken ? { verificationToken } : {}),
             ...(encryptKey ? { encryptKey } : {}),
             ...(botName ? { botName } : {}),
+            ...(brand ? { brand } : {}),
             mode,
         });
         // Plan §5.2: a staged / non-winner primary-family record starts nothing.
@@ -770,17 +772,21 @@ export class FeishuPlatformAdapter {
         if (!isUsableFeishuBinding(record)) {
             throw new Error('feishu binding is not configured');
         }
-        const sig = this.senderForCredentials;
-        if (this.sender && sig && sig.appId === record.appId && sig.appSecret === record.appSecret) {
+        if (this.sender && sameWsCredentials(this.senderForCredentials, record)) {
             return this.sender;
         }
         if (this.sender)
             this.sender.invalidateToken();
         this.sender = new FeishuSender(record.appId, record.appSecret, {
             ...this.senderOptions,
+            ...(record.brand ? { brand: record.brand } : {}),
             clientName: this.clientName,
         });
-        this.senderForCredentials = { appId: record.appId, appSecret: record.appSecret };
+        this.senderForCredentials = {
+            appId: record.appId,
+            appSecret: record.appSecret,
+            brand: record.brand,
+        };
         return this.sender;
     }
     async ensureWsClient(record, attempt) {
@@ -818,10 +824,18 @@ export class FeishuPlatformAdapter {
                 this.transitionWs('connecting', 'start_requested');
             }
         }
-        this.wsForCredentials = { appId: record.appId, appSecret: record.appSecret };
+        this.wsForCredentials = {
+            appId: record.appId,
+            appSecret: record.appSecret,
+            brand: record.brand,
+        };
     }
     async createCredentialBoundWsClient(record, generation, factory) {
-        const client = await factory({ appId: record.appId, appSecret: record.appSecret });
+        const client = await factory({
+            appId: record.appId,
+            appSecret: record.appSecret,
+            ...(record.brand ? { domain: feishuOpenApiOrigin(record.brand) } : {}),
+        });
         const current = await this.store.get(this.agentName);
         if (generation !== this.wsGeneration ||
             !isUsableFeishuBinding(current) ||

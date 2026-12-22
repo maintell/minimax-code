@@ -5,6 +5,13 @@
  */
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
+/**
+ * Default local cache lifetime of an uploaded `mm_file://` file_id.
+ * MiniMax Open Platform keeps uploaded files for 7 days; reuse them for 7 days
+ * minus one hour so a cached reference is never sent after the server-side
+ * record expires.
+ */
+export const DEFAULT_FILE_API_TTL_SEC = 7 * 24 * 60 * 60 - 60 * 60;
 const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
 const SMALL_MEDIA_MAX_ADAPTIVE_TIMEOUT_MS = 90_000;
 const MAX_ADAPTIVE_UPLOAD_TIMEOUT_MS = 10 * 60_000;
@@ -36,7 +43,9 @@ export function buildMessagesFileApiPatcher(options) {
         options,
         fetchImpl: options.fetchImpl ?? fetch,
         nowMs: options.nowMs ?? Date.now,
-        ttlSec: Number.isFinite(options.ttlSec) && options.ttlSec >= 0 ? options.ttlSec : 43_200,
+        ttlSec: Number.isFinite(options.ttlSec) && options.ttlSec >= 0
+            ? options.ttlSec
+            : DEFAULT_FILE_API_TTL_SEC,
         explicitUploadTimeoutMs,
         maxConcurrency: Math.max(1, Math.floor(positiveFiniteNumber(options.maxConcurrency) ?? DEFAULT_MAX_CONCURRENCY)),
         explicitMaxPassDurationMs: positiveFiniteNumber(options.maxPassDurationMs),

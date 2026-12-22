@@ -19,6 +19,8 @@ const PTC_DIRECT_ONLY_TOOL_NAMES = new Set([
     'request_feature_enable',
     // Creates an inline card anchored to the assistant reply; never from inside run_code.
     'request_plugin',
+    // GenUI: the card streams from the call's own arguments, so it stays top-level.
+    'show_widget',
     'EnterPlanMode',
     'ExitPlanMode',
     'create_goal',

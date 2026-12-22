@@ -11,7 +11,7 @@
  * registry.appendFor() after creation.
  */
 import { boundMap } from './evolution.js';
-import { buildAgentContextBlock, buildDynamicAgentContextBlock, buildStaticAgentContextBlock, buildSlimAgentContextBlock, buildPeersUpdateBlock, buildCliSunsetMemoryNoticeBlock, buildMemorySkillReminder, buildProactiveMemoryBlock, buildMemoryTopicsBlock, buildPersonaMissingBlock, buildBootstrapBlock, buildTeamMemoryBlock, buildEvolutionReminderBlock, buildRelevantMemoryBlock, buildUserMemoryUpdateBlock, buildAgentMemoryUpdateBlock, buildMemorySummaryUpdateBlock, buildDailyMemoryUpdateBlock, buildIdentityUpdateBlock, buildConfigUpdateBlock, buildInboundMetaBlock, buildActivePlanReminderBlock, buildSkillEvolutionChannelsBlock, buildAsyncAuditBlock, buildMediaOutputReminderBlock, buildTaskCompletionReminderBlock, buildBoardNudgeBlock, buildWorktreeReminderBlock, buildSecretEnvBlock, } from './blocks.js';
+import { buildAgentContextBlock, buildDynamicAgentContextBlock, buildStaticAgentContextBlock, buildSlimAgentContextBlock, buildPeersUpdateBlock, buildCliSunsetMemoryNoticeBlock, buildMemorySkillReminder, buildProactiveMemoryBlock, buildMemoryTopicsBlock, buildPersonaMissingBlock, buildBootstrapBlock, buildTeamMemoryBlock, buildEvolutionReminderBlock, buildRelevantMemoryBlock, buildUserMemoryUpdateBlock, buildAgentMemoryUpdateBlock, buildMemorySummaryUpdateBlock, buildDailyMemoryUpdateBlock, buildIdentityUpdateBlock, buildConfigUpdateBlock, buildInboundMetaBlock, buildActivePlanReminderBlock, buildSkillEvolutionChannelsBlock, buildMediaOutputReminderBlock, buildTaskCompletionReminderBlock, buildBoardNudgeBlock, buildWorktreeReminderBlock, buildSecretEnvBlock, } from './blocks.js';
 import { SystemReminderRegistry } from './registry.js';
 import { shouldInjectTodoCompletionReminder } from './todo-state.js';
 // ─── Threshold Constants ─────────────────────────────────────────────────────
@@ -67,7 +67,7 @@ export function findReminderPolicy(input, providerName) {
 export function effectiveInterval(level, override, defaultIntervals) {
     const src = override && override.length > 0 ? override : defaultIntervals;
     // src.length > 0 guaranteed: override branch checked; defaultIntervals branch
-    // is statically non-empty at every call site (ASYNC_AUDIT_DEFAULTS / etc).
+    // is statically non-empty at every call site (MEDIA_OUTPUT_DEFAULTS / etc).
     // tsconfig has noUncheckedIndexedAccess so widen via nullish-coalesce + last-elem fallback.
     const idx = Math.min(level, src.length - 1);
     const raw = src[idx] ?? src[src.length - 1] ?? 0;
@@ -476,51 +476,6 @@ export const skillEvolutionChannelsProvider = (input) => {
  * rename window — remove in a follow-up cleanup.
  */
 export const skillSignalReportingProvider = skillEvolutionChannelsProvider;
-const asyncAuditState = new Map();
-/** Default backoff schedule: 5, 10, 20 (cap). Apollo `intervals` overrides this. */
-const ASYNC_AUDIT_DEFAULTS = [5, 10, 20];
-export function _resetAsyncAuditStateForTests() {
-    asyncAuditState.clear();
-}
-/**
- * Inject <async-audit> reminder on a turn-based schedule with exponential backoff.
- *
- * - Always fires on turn 1 (session start)
- * - Then every 5 → 10 → 20 → 20... turns (default; Apollo `intervals` overrides)
- * - Resets when turnCount drops (compaction detected)
- * - Silent when the current host or Agent disables Cron.
- */
-export const asyncAuditProvider = (input) => {
-    if (input.mavisEnabled === false)
-        return undefined;
-    if (input.cronEnabled === false)
-        return undefined;
-    const turn = input.turnCount ?? 0;
-    if (turn < 1)
-        return undefined;
-    const sessionId = input.env?.sessionId ?? 'unknown';
-    const state = asyncAuditState.get(sessionId);
-    const policy = findReminderPolicy(input, 'asyncAuditProvider');
-    const overrideIntervals = policy?.frequency?.intervals;
-    if (turn <= 1 || !state) {
-        asyncAuditState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
-        return input.splitStatic ? undefined : buildAsyncAuditBlock();
-    }
-    // Compaction detected: turnCount dropped below last injection point → reset
-    if (turn < state.lastInjectedAt) {
-        asyncAuditState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
-        return input.splitStatic ? undefined : buildAsyncAuditBlock();
-    }
-    const interval = effectiveInterval(state.backoffLevel, overrideIntervals, ASYNC_AUDIT_DEFAULTS);
-    if (turn - state.lastInjectedAt >= interval) {
-        asyncAuditState.set(sessionId, {
-            lastInjectedAt: turn,
-            backoffLevel: state.backoffLevel + 1,
-        });
-        return buildAsyncAuditBlock();
-    }
-    return undefined;
-};
 const mediaOutputState = new Map();
 /** Default backoff schedule: 10, 20, 40 (cap). Apollo `intervals` overrides this. */
 const MEDIA_OUTPUT_DEFAULTS = [10, 20, 40];
@@ -667,11 +622,6 @@ export function buildStaticReminderBlocks(input, activeProviderNames) {
         (input.env?.agentRole === 'orchestrator' || input.creationSource === 'manual')) {
         blocks.push(buildMediaOutputReminderBlock({ scene: input.env?.scene }));
     }
-    if (activeProviderNames.has('asyncAuditProvider') &&
-        input.mavisEnabled !== false &&
-        input.cronEnabled !== false) {
-        blocks.push(buildAsyncAuditBlock());
-    }
     return blocks;
 }
 export function createDefaultRegistry(formatLocalDateTime) {
@@ -701,7 +651,6 @@ export function createDefaultRegistry(formatLocalDateTime) {
         .append('inboundMetaProvider', inboundMetaProvider)
         .append('skillEvolutionChannelsProvider', skillEvolutionChannelsProvider)
         .appendCritical('mediaOutputReminderProvider', mediaOutputReminderProvider)
-        .appendCritical('asyncAuditProvider', asyncAuditProvider)
         .append('secretEnvReminderProvider', secretEnvReminderProvider));
 }
 //# sourceMappingURL=providers.js.map

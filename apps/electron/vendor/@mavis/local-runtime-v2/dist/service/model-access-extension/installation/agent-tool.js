@@ -61,6 +61,10 @@ function readInput(value) {
 export function createModelAccessExtensionTool(host) {
     return defineRuntimeTool({
         name: MODEL_ACCESS_EXTENSION_TOOL_NAME,
+        // On demand like the other low-frequency built-ins: the model loads it with
+        // `tool_search` when the authoring skill sends it here, instead of paying for
+        // its description in every turn.
+        loading: 'on_demand',
         description: DESCRIPTION,
         executionMode: 'sequential',
         schema: Type.Object({

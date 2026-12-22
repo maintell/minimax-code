@@ -476,13 +476,35 @@ export class GoalContinuation {
     recordPromptSubmitted(goal, kind) {
         this.promptCoordinator.recordSubmitted(goal, kind);
     }
-    preparePrompt(goal, kind) {
+    async preparePrompt(goal, kind) {
         const promptSnapshots = this.deps.promptSnapshots?.();
         const internalTurnPromptReads = this.deps.internalTurnPromptReads?.();
+        const nudgeFacts = kind === 'nudge' ? await this.readNudgeRuntimeFacts(goal) : undefined;
         return prepareGoalPrompt(goal, kind, {
             ...(promptSnapshots ? { promptSnapshots } : {}),
             ...(internalTurnPromptReads ? { internalTurnPromptReads } : {}),
+            ...(nudgeFacts ? { nudgeFacts } : {}),
         });
+    }
+    async readNudgeRuntimeFacts(goal) {
+        const [contextWindow, finishedBackgroundTaskCount] = await Promise.all([
+            this.readContextWindowSafely(goal),
+            this.deps.gates.countFinishedBackgroundWork(goal.sessionId, goal.goalId),
+        ]);
+        if (!contextWindow && finishedBackgroundTaskCount <= 0)
+            return undefined;
+        return {
+            ...(contextWindow ? { contextWindow } : {}),
+            ...(finishedBackgroundTaskCount > 0 ? { finishedBackgroundTaskCount } : {}),
+        };
+    }
+    async readContextWindowSafely(goal) {
+        try {
+            return await this.deps.resolveContextWindow?.(goal);
+        }
+        catch {
+            return undefined;
+        }
     }
     async selectPromptText(goal) {
         const prepared = await this.selectPrompt(goal);

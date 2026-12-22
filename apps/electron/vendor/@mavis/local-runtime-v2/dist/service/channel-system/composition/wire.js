@@ -6,6 +6,7 @@
  * the v1 shell borrows its facade and never constructs a second transport set.
  */
 import { QQConnection } from '../transport/qq/qq-connection.js';
+import { FeishuPairingConnection } from '../transport/feishu/pairing/feishu-pairing.js';
 import { LocalChannelBridgeInfra } from '../ingress/channel-bridge-infra.js';
 import { LocalChannelRunner } from '../ingress/runner.js';
 import { isCoordinatorAgentName } from '../ingress/coordinator-inbound.js';
@@ -455,6 +456,32 @@ function buildChannelRunner(scope) {
         ...(input.metricsReporter ? { metrics: input.metricsReporter } : {}),
     });
 }
+/**
+ * Desktop AKSK pairing owner: verified credentials plus a one-time pairing
+ * code sent to the bot in a direct message, so a manual bind still lands on a
+ * proven owner. The temporary long connection lives only until that code
+ * arrives.
+ */
+function buildFeishuPairingConnection(connections, feishu, input) {
+    if (!connections || input.channelCapabilityPolicy === 'disabled')
+        return undefined;
+    return new FeishuPairingConnection({
+        connections,
+        feishu,
+        nowMs: input.nowMs,
+        ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+    });
+}
+/**
+ * The pairing socket outlives no startup step: stop it first so no late
+ * pairing code can bind a transport while the subsystem is draining.
+ */
+function withFeishuPairingShutdown(stopSteps, pairing) {
+    return async () => {
+        pairing?.shutdown();
+        await stopSteps();
+    };
+}
 export function wireChannelSubsystem(input) {
     const channelOwnerStore = resolveChannelOwnerStore(input.dataDir, input.nowMs, input.ownerStoreOverride);
     const channelAccessControlStore = resolveChannelAccessControlStore(input.dataDir, input.nowMs, input.accessControlStoreOverride, bindAccessControlAuditLogger(logger));
@@ -542,6 +569,7 @@ export function wireChannelSubsystem(input) {
             ...(input.questionnaireStatePort ? { questionnaireStatePort: input.questionnaireStatePort } : {}),
         })
         : undefined;
+    const feishuPairing = buildFeishuPairingConnection(connections, channelApis.feishu, input);
     const hasActiveBinding = channelRunner.hasActiveChannelBinding;
     channelRunner.hasActiveChannelBinding = async (ctx) => ctx.platform === 'qq'
         ? qqConnection?.checkPeer(ctx, 'inbound') === true
@@ -603,7 +631,7 @@ export function wireChannelSubsystem(input) {
         channelApis.wechatStore.setFamilyMutationHook(primaryFamilyReconciler.mutationHook('wechat'));
     };
     const primaryRootReconciler = buildPrimaryRootReconciler(input, primaryFamilyReconciler);
-    const { startChannelSubsystem, stopChannelStartup, channelRestoreReady } = buildChannelStartup({
+    const { startChannelSubsystem, stopChannelStartup: stopChannelStartupSteps, channelRestoreReady, } = buildChannelStartup({
         input,
         ...(qqConnection ? { qqConnection } : {}),
         channelApis,
@@ -617,6 +645,7 @@ export function wireChannelSubsystem(input) {
         startQuestionnaireStateSync,
         stopQuestionnaireStateSync,
     });
+    const stopChannelStartup = withFeishuPairingShutdown(stopChannelStartupSteps, feishuPairing);
     if (input.deferChannelStartup !== true) {
         detach((async () => {
             try {
@@ -638,6 +667,7 @@ export function wireChannelSubsystem(input) {
         telegramChannelApi: channelApis.telegram,
         wechatChannelApi: channelApis.wechat,
         ...(qqConnection ? { qqConnection } : {}),
+        ...(feishuPairing ? { feishuPairing } : {}),
         feishuCardActionHandler,
         startChannelSubsystem,
         stopChannelStartup,

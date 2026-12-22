@@ -13,4 +13,13 @@ export const SIDEBAR_SECTIONS_IMPORTED_PREFERENCE_KEY = 'sidebar-sections-import
 export const SIDEBAR_SECTION_NAME_MAX_LENGTH = 30;
 /** Block id of 置顶 inside `blockOrder`; section ids are `sec_*`, so it never collides. */
 export const SIDEBAR_PINNED_BLOCK_ID = 'pinned';
+/** Block id of the 项目 list inside `blockOrder`; section ids are `sec_*`, so it never collides. */
+export const SIDEBAR_PROJECTS_BLOCK_ID = 'projects';
+/** Block id of the separate 最近任务 block inside `blockOrder`. */
+export const SIDEBAR_RECENT_BLOCK_ID = 'recent';
+/** The sortable built-in blocks, in the order they take when nothing is recorded. */
+export const SIDEBAR_BUILTIN_BLOCK_IDS = [
+    SIDEBAR_PROJECTS_BLOCK_ID,
+    SIDEBAR_RECENT_BLOCK_ID,
+];
 //# sourceMappingURL=contracts.js.map

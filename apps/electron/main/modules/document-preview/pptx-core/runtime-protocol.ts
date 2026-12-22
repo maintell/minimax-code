@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, lstat, realpath } from "node:fs/promises";
 import path from "node:path";
-import { pptxCoreRuntimeTerminalResponseV1 } from "./protocol";
+import { PPTX_CORE_RUNTIME_CSP_V1, pptxCoreRuntimeTerminalResponseV1 } from "./protocol";
 const SELECTOR_SCHEMA = 'mavis.pptx_wasm_runtime_selector.v1';
 const MANIFEST_SCHEMA = 'mavis.pptx_wasm_runtime_manifest.v1';
 const HASH = /^[a-f0-9]{64}$/u;
@@ -21,12 +21,7 @@ function resolvePhysicalDir(layout, hash) {
     }
     throw new Error(`The PPTX runtime layout is invalid: ${String(layout)}`);
 }
-const runtimeCsp = [
-    "default-src 'none'",
-    "script-src 'self' 'wasm-unsafe-eval'",
-    "worker-src 'self'",
-    "connect-src 'self'",
-].join('; ');
+const runtimeCsp = PPTX_CORE_RUNTIME_CSP_V1;
 function jsonResponse(value, status = 200) {
     return new Response(JSON.stringify(value), {
         status,

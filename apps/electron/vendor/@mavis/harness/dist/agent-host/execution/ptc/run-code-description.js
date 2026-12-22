@@ -71,13 +71,16 @@ export function batchExampleParagraph(childTools) {
 /**
  * Advice, not a rule: source length is not budgeted, so nothing refuses a long
  * body. Chunking one shows progress earlier, and reading existing content from
- * a file avoids sending it again. Intentionally gated on `read` + `write` so
- * read-only subagents do not pay for file-writing literal guidance every Turn.
+ * a file avoids sending it again. The `inputs` half removes the escaping
+ * problem itself: text passed as `inputs.<key>` crosses the outer tool call as
+ * plain JSON and never becomes a JavaScript literal. Gated on `write` / `edit`
+ * / `bash` — the three children that take a body — so a read-only subagent
+ * does not pay for file-writing guidance every Turn.
  */
-const LONG_BODY_ADVICE = `For long documents, consider writing in chunks for earlier visible progress; read existing content from files instead of embedding it again. In JavaScript string literals, single-quoted and double-quoted strings cannot span lines, Python triple quotes do not exist, and template literals end at the first unescaped backtick and evaluate \${...}; when embedding file text with backticks or \${ in a regular template literal, escape them as \\\` and \\\${ (not in String.raw, which keeps backslashes) or join an array of JSON strings with "\\n".`;
+const LONG_BODY_ADVICE = `For multi-line file writes, edit snippets, or shell scripts, especially text containing quotes, backticks, \${...}, or backslashes, put the raw strings in run_code's top-level inputs object and read inputs.<key> in code (e.g. await tools.write({ path: "a.md", content: inputs.doc })) instead of escaping long literals inside code. For long documents, consider writing in chunks for earlier visible progress; read existing content from files instead of embedding it again. In JavaScript string literals, single-quoted and double-quoted strings cannot span lines, Python triple quotes do not exist, and template literals end at the first unescaped backtick and evaluate \${...} (not in String.raw, which keeps backslashes).`;
 export function longBodyAdviceParagraph(childTools) {
     const names = new Set(childTools.map((tool) => tool.def.name));
-    return names.has('read') && names.has('write') ? [LONG_BODY_ADVICE] : [];
+    return names.has('write') || names.has('edit') || names.has('bash') ? [LONG_BODY_ADVICE] : [];
 }
 /**
  * description stays required in the schema the model sees, so models keep
@@ -102,8 +105,26 @@ const DESCRIPTION_FALLBACKS = {
 function fillDescription(args) {
     if (!args || typeof args !== 'object' || Array.isArray(args))
         return args;
-    const reason = missingDescriptionReason(args.description);
-    return (reason ? { ...args, description: DESCRIPTION_FALLBACKS[reason] } : args);
+    const record = normalizeInputs(args);
+    const reason = missingDescriptionReason(record.description);
+    return (reason ? { ...record, description: DESCRIPTION_FALLBACKS[reason] } : record);
+}
+/**
+ * `inputs: null` and `inputs: undefined` are how a model writes "no inputs",
+ * exactly as `path: null` writes "no path". The key itself has to go, not just
+ * its value: Pi's `validateToolArguments` validates a `structuredClone` of
+ * the arguments, and TypeBox still refuses an object that keeps an own
+ * `inputs: undefined` property with "Expected object". The rest sibling below
+ * is what removes the own key. A wrong type (array, string, number, boolean)
+ * is left alone, so the schema refuses it and the model sees a type error.
+ */
+function normalizeInputs(record) {
+    if (!('inputs' in record))
+        return record;
+    const { inputs, ...rest } = record;
+    if (inputs === null || inputs === undefined)
+        return rest;
+    return record;
 }
 /**
  * run_code's prepareArguments: fills in a missing description, then expands a

@@ -110,6 +110,7 @@ export function createRuntimeSidebarToolsOwner(input) {
         agents: sidebarToolsAgents(input.agentService),
         projects: input.projects,
         archiveSession: (sessionId) => input.applications.session.lifecycle.archiveSessionById(sessionId),
+        ...(input.listBunnySshProjects ? { listBunnySshProjects: input.listBunnySshProjects } : {}),
         isSessionBusy: input.isSessionBusy,
     });
     input.bind?.(owner);

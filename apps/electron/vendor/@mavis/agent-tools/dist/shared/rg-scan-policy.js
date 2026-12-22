@@ -6,8 +6,14 @@
  * `rg-sensitive.ts` and are always appended after these patterns.
  */
 import { realpath } from './physical-fs.js';
-import { isAbsolute, relative, resolve } from 'node:path';
+import * as nodePath from 'node:path';
+import { posix, win32 } from 'node:path';
 import { braceExpand, makeRe, Minimatch } from 'minimatch';
+function pathImplFor(rootPath) {
+    return process.platform !== 'win32' && !posix.isAbsolute(rootPath) && win32.isAbsolute(rootPath)
+        ? win32
+        : nodePath;
+}
 export const DEFAULT_SCAN_DIRECTORY_NAMES = [
     '.worktrees',
     'node_modules',
@@ -114,10 +120,14 @@ export function isBroadFileScan(pattern) {
     });
 }
 export async function isNarrowSearchRoot(searchRoot, defaultRoot, canonicalize = realpath) {
-    const resolvedSearch = resolve(searchRoot);
-    const resolvedDefault = resolve(defaultRoot);
-    if (resolvedSearch === resolvedDefault)
+    const pathImpl = pathImplFor(defaultRoot);
+    const resolvedSearch = pathImpl.resolve(searchRoot);
+    const resolvedDefault = pathImpl.resolve(defaultRoot);
+    if (pathImpl === win32
+        ? resolvedSearch.toLowerCase() === resolvedDefault.toLowerCase()
+        : resolvedSearch === resolvedDefault) {
         return false;
+    }
     const canonicalOrResolved = async (resolved) => {
         try {
             return await canonicalize(resolved);
@@ -130,7 +140,9 @@ export async function isNarrowSearchRoot(searchRoot, defaultRoot, canonicalize =
         canonicalOrResolved(resolvedSearch),
         canonicalOrResolved(resolvedDefault),
     ]);
-    return resolve(searchCanonical) !== resolve(defaultCanonical);
+    const cmpA = pathImpl.resolve(searchCanonical);
+    const cmpB = pathImpl.resolve(defaultCanonical);
+    return pathImpl === win32 ? cmpA.toLowerCase() !== cmpB.toLowerCase() : cmpA !== cmpB;
 }
 /**
  * Returns the default-noise directory segments explicitly traversed by a
@@ -138,8 +150,9 @@ export async function isNarrowSearchRoot(searchRoot, defaultRoot, canonicalize =
  * nested `node_modules` exclusion active.
  */
 export function defaultScanNoiseDirectoriesInSearchRoot(searchRoot, defaultRoot) {
-    const rel = relative(resolve(defaultRoot), resolve(searchRoot));
-    if (rel === '' || isAbsolute(rel))
+    const pathImpl = pathImplFor(defaultRoot);
+    const rel = pathImpl.relative(pathImpl.resolve(defaultRoot), pathImpl.resolve(searchRoot));
+    if (rel === '' || pathImpl.isAbsolute(rel))
         return [];
     const segments = rel.split(/[\\/]+/);
     if (segments[0] === '..')
@@ -165,19 +178,20 @@ export function findGlobMagicIndex(pattern) {
     return Math.min(standardMagic, extglobMagic);
 }
 export function resolveGlobStaticSearchRoot(pattern, searchRoot) {
+    const pathImpl = pathImplFor(searchRoot);
     const normalized = pattern.replaceAll('\\', '/');
     const magicIndex = findGlobMagicIndex(normalized);
     const staticPart = magicIndex < 0 ? normalized : normalized.slice(0, magicIndex);
     const slash = staticPart.lastIndexOf('/');
     if (slash < 0)
-        return resolve(searchRoot);
+        return pathImpl.resolve(searchRoot);
     const prefix = staticPart.slice(0, slash);
     if (prefix.length === 0)
-        return resolve(searchRoot);
-    const candidate = resolve(searchRoot, prefix);
-    const rel = relative(resolve(searchRoot), candidate);
-    if (rel.startsWith('..') || isAbsolute(rel))
-        return resolve(searchRoot);
+        return pathImpl.resolve(searchRoot);
+    const candidate = pathImpl.resolve(searchRoot, prefix);
+    const rel = pathImpl.relative(pathImpl.resolve(searchRoot), candidate);
+    if (rel.startsWith('..') || pathImpl.isAbsolute(rel))
+        return pathImpl.resolve(searchRoot);
     return candidate;
 }
 export function defaultScanExcludeArgs(options = {}) {

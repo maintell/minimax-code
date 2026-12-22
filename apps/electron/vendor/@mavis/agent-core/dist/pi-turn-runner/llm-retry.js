@@ -297,7 +297,7 @@ admissionDeadlineAt) {
                     decision.kind === 'retry' &&
                     !owned &&
                     !isAbortFailure(failure)
-                    ? await checkDeviceConnectivity(recovery, model.baseUrl, preflight.failure.retryReason, options?.signal)
+                    ? await checkDeviceConnectivity(recovery, model.baseUrl, preflight.failure.retryReason, options?.signal, isByokProvider(model.provider) ? { byokProvider: true } : undefined)
                     : 'online';
                 if (recovery && connectivity !== 'online') {
                     if (networkWaitWindow.recordAndIsExpired(connectivity, failureAtMs, recovery)) {
@@ -1273,7 +1273,7 @@ function recoveringStream(first, firstFacts, recovery) {
             for (;;) {
                 const failureAtMs = nowMs();
                 const postCommitConnectivity = networkRecovery
-                    ? await checkDeviceConnectivity(networkRecovery, model.baseUrl, retryReason, signal)
+                    ? await checkDeviceConnectivity(networkRecovery, model.baseUrl, retryReason, signal, isByokProvider(model.provider) ? { byokProvider: true } : undefined)
                     : 'online';
                 if (networkRecovery && postCommitConnectivity !== 'online') {
                     // An offline or transport-congested device is waited out instead of

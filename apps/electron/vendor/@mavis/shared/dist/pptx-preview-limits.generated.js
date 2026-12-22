@@ -7,11 +7,23 @@ export function isPptxStoredMediaEntryV1(partUri, compressionMethod) {
     return compressionMethod === 0 && path.startsWith('ppt/media/') && dot > path.lastIndexOf('/') + 1 &&
         ['mp4', 'm4v', 'mov', 'webm', 'avi', 'wmv', 'mpg', 'mpeg', 'm4a', 'mp3', 'wav', 'ogg', 'oga', 'ogv', 'wma'].includes(path.slice(dot + 1));
 }
+export function pptxMediaEntryLimitV1(partUri, method, compressedSize, allowLargePng) {
+    const limits = PPTX_PREVIEW_LIMITS_V1;
+    if (isPptxStoredMediaEntryV1(partUri, method))
+        return limits.maxStoredMediaEntryBytes;
+    const path = partUri.toLowerCase();
+    if (allowLargePng && path.startsWith('ppt/media/') && path.lastIndexOf('/') === 9 &&
+        path.endsWith('.png') && path.length > 14) {
+        return Math.max(limits.maxEntryUncompressedBytes, Math.min(limits.maxPngEntryBytes, 2 * compressedSize));
+    }
+    return limits.maxEntryUncompressedBytes;
+}
 export const PPTX_PREVIEW_LIMITS_V1 = Object.freeze({
     maxInputBytes: 134217728,
     maxEntries: 4000,
     maxEntryUncompressedBytes: 33554432,
     maxStoredMediaEntryBytes: 67108864,
+    maxPngEntryBytes: 67108864,
     maxTotalUncompressedBytes: 268435456,
     maxMediaBytes: 201326592,
     maxConcurrentEntryReads: 8,

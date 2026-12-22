@@ -1,6 +1,6 @@
 import { messagesHaveSkillAvailabilityNotice } from '@mavis/agent-tools';
-import { resolveAdvisorReviewEverySteps } from '@mavis/config';
-import { readAdvisorSelection, } from '../../../model-system/index.js';
+import { resolveAdvisorReviewEverySteps, resolveAdvisorReviewIntervalMs, resolveAdvisorTimeoutMs, } from '@mavis/config';
+import { isApiKeyProvider, MIN_MODEL_CONTEXT_WINDOW, ModelContextWindowTooSmallError, parseProviderId, readAdvisorSelection, } from '../../../model-system/index.js';
 import { ADVISOR_TOOL_NAME, isLocalTurnBuiltinToolAllowed, readAgentProfile, } from '@mavis/harness';
 import { LocalAgentConfigBuilder, } from './local-agent-config-builder.js';
 import { sessionModelPinRequest, } from './session-model-selection.js';
@@ -70,6 +70,7 @@ export class LocalAgentPreparationService {
             skillCatalogHistoryHasNotice: () => messagesHaveSkillAvailabilityNotice(input.history.messages),
             // Only a real Turn may pin the Session's model; compaction and side builds never do.
             sessionModelPin: sessionModelPinRequest(input.history.messages),
+            enforceCustomModelContextFloor: true,
         });
     }
     prepareCompaction(input) {
@@ -106,11 +107,17 @@ export class LocalAgentPreparationService {
         const builtAgentConfig = built.agentConfig;
         const agentConfig = Object.freeze({ ...builtAgentConfig });
         const advisor = this.bindAdvisor(input, agentConfig);
-        const { llm, credential } = splitModelCredential(await this.resolveModel({
+        const resolvedModel = await this.resolveModel({
             sessionId: input.session.sessionId,
             turnId: input.turnId,
             agentConfig: builtAgentConfig,
-        }));
+        });
+        if (input.enforceCustomModelContextFloor) {
+            const runtimeConfig = this.options.configBuilder.readRuntimeConfig();
+            const resolvedPiModel = resolvedModel.model;
+            assertConversationModelContextWindow(isEditableCustomProviderModel(runtimeConfig, builtAgentConfig.model?.provider, resolvedPiModel?.baseUrl), resolvedPiModel?.contextWindow);
+        }
+        const { llm, credential } = splitModelCredential(resolvedModel);
         this.credentials.set(llm, credential);
         return {
             agentConfig,
@@ -146,9 +153,15 @@ export class LocalAgentPreparationService {
         this.reportAdvisorRead(input, read);
         if (!read.advisor)
             return undefined;
-        // Proactive mode: the runtime reviews every N steps and the main model gets no tool.
         const reviewEverySteps = resolveAdvisorReviewEverySteps(config);
-        return reviewEverySteps === undefined ? read.advisor : { ...read.advisor, reviewEverySteps };
+        const reviewIntervalMs = resolveAdvisorReviewIntervalMs(config);
+        const timeoutMs = resolveAdvisorTimeoutMs(config);
+        return {
+            ...read.advisor,
+            ...(reviewEverySteps === undefined ? {} : { reviewEverySteps }),
+            ...(reviewIntervalMs === undefined ? {} : { reviewIntervalMs }),
+            timeoutMs,
+        };
     }
     /** The stored selection was not used as written: say so, since the UI cannot see it. */
     reportAdvisorRead(input, read) {
@@ -164,6 +177,25 @@ export class LocalAgentPreparationService {
         this.options.logger?.warn(fields, read.failure
             ? '[advisor] the stored advisor model cannot be used; this Turn runs without the advisor'
             : '[advisor] the stored advisor settings no longer apply; this Turn uses the model defaults');
+    }
+}
+function isEditableCustomProviderModel(config, providerId, resolvedBaseUrl) {
+    const parsed = providerId ? parseProviderId(providerId) : undefined;
+    if (parsed?.source !== 'custom_provider')
+        return false;
+    if (resolvedBaseUrl === 'https://model-access.invalid')
+        return false;
+    const provider = config.custom_provider?.[parsed.providerKey];
+    return Boolean(provider && isApiKeyProvider(provider));
+}
+function assertConversationModelContextWindow(isCustomProvider, contextWindow) {
+    if (!isCustomProvider)
+        return;
+    if (typeof contextWindow === 'number' &&
+        Number.isFinite(contextWindow) &&
+        contextWindow > 0 &&
+        contextWindow < MIN_MODEL_CONTEXT_WINDOW) {
+        throw new ModelContextWindowTooSmallError(contextWindow);
     }
 }
 /** Keeps every credential field that the resolver set, including one set to `undefined`. */

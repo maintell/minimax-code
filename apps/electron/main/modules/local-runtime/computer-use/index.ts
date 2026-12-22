@@ -17,6 +17,7 @@ import { isDev } from "../../../config";
 import { getCategoryLogger } from "../../../utils/logger";
 const logger = getCategoryLogger('main', 'computer-use');
 import { setComputerUseActive } from "../../power";
+import { onComputerUseForegroundOverlayChanged, setComputerUseForegroundOverlayEnabled, isComputerUseForegroundOverlayEnabled } from "../../desktop-computer-use-overlay";
 import { readCuaDisplays } from "./cua-displays";
 import { CUA_LANGUAGE_ENV, cuaUtilityReadyTimeoutMs, resolveShadowDesktopSize } from "./shadow-desktop-policy";
 import { restoreShadowDesktopRegistry, announceShadowDesktopSetup } from "./shadow-desktop-setup";
@@ -83,7 +84,7 @@ if (process.platform === 'win32')
 const windowHandoff = new CuaWindowHandoff(async () => {
     const { getMainWindow } = await import('../../../windows/mainWindow');
     return getMainWindow();
-}, process.platform, (error) => logger.warn('computer_use_window_handoff_failed', { errorMessage: String(error) }));
+}, undefined, (error) => logger.warn('computer_use_window_handoff_failed', { errorMessage: String(error) }));
 const desktopOverlay = new CuaDesktopOverlay((turn) => windowHandoff.stop(turn, async () => {
     const { sessionId, turnId } = turn;
     const { handleLocalRuntimeRequest } = await import('..');
@@ -96,6 +97,12 @@ const desktopOverlay = new CuaDesktopOverlay((turn) => windowHandoff.stop(turn, 
     if (!response.ok || (await response.json()).success !== true)
         throw new Error('computer_conversation_abort_failed');
 }));
+onComputerUseForegroundOverlayChanged((enabled) => {
+    if (!enabled) {
+        windowHandoff.clear();
+        desktopOverlay.clear();
+    }
+});
 const drainingCuaChildren = new Set();
 let forceKilledCuaChildren = new WeakSet();
 export function resetComputerUseRuntimeForTests() {
@@ -105,6 +112,7 @@ export function resetComputerUseRuntimeForTests() {
     cuaStartPromise = null;
     cuaGeneration = 0;
     shadowTelemetrySink = undefined;
+    setComputerUseForegroundOverlayEnabled(true);
 }
 export function releaseComputerUseLease(sessionId) {
     cuaChild?.postMessage({ type: 'cua-release', ...(sessionId ? { sessionId } : {}) });
@@ -471,7 +479,7 @@ async function ensureCuaUtilityStarted(english) {
                     if (controlMessage.type === 'cua-operation-finished') {
                         desktopOverlay.finish(turn, controlMessage.requestId);
                     }
-                    else {
+                    else if (isComputerUseForegroundOverlayEnabled()) {
                         desktopOverlay.show(turn, controlMessage.requestId, parseCuaOverlayTarget(controlMessage.overlayTarget));
                         void windowHandoff.begin(turn);
                     }

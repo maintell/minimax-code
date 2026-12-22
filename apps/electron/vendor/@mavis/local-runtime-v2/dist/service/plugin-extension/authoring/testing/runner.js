@@ -1,4 +1,5 @@
 import { EXTENSION_TESTING_SPECIFIER } from '../../contracts.js';
+import { compiledExecutionKey } from '../../preview/activations.js';
 import { compileExtensionTest, MODULE_UNDER_TEST_SPECIFIER } from '../../workspace/compile.js';
 import { runTestFileInWorker, TEST_WORKER_LIMITS } from './file-supervisor.js';
 const TEST_FILE = /\.test\.(?:tsx|ts|jsx|js)$/u;
@@ -14,7 +15,13 @@ export async function runExtensionTests(input) {
         pluginId: artifact.pluginId,
         artifact: {
             digest: artifact.digest,
+            executionKey: compiledExecutionKey({
+                digest: artifact.digest,
+                compilerFingerprint: artifact.compilerFingerprint,
+                ...(artifact.surfaceBundle ? { surfaceBundleHash: artifact.surfaceBundle.hash } : {}),
+            }),
             code: artifact.compiled.code,
+            ...(artifact.surfaceBundle ? { surfaceBundle: artifact.surfaceBundle } : {}),
             hooks: artifact.scan.hooks.map(({ slot, matcher }) => matcher ? { slot, matcher } : { slot }),
             calls: artifact.scan.calls.map(({ domain, method, server }) => server === undefined ? { domain, method } : { domain, method, server }),
         },

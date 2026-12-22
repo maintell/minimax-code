@@ -1,4 +1,34 @@
 /**
+ * Which compiled code a revision runs: its source `digest`, the compiler that built it and its
+ * surface bundle. Two revisions with the same key run the same hooks and the same Islands; any
+ * other difference (a compiler or surface runtime upgrade with the same source) is a new revision
+ * for every activation and cache owner, while the source `digest` keeps deciding previews.
+ */
+export function compiledExecutionKey(input) {
+    return `${input.digest}+${input.compilerFingerprint}+${input.surfaceBundleHash ?? ''}`;
+}
+/** `compiledExecutionKey` of an activation record. */
+export function activationExecutionKey(record) {
+    return compiledExecutionKey({
+        digest: record.artifactDigest,
+        compilerFingerprint: record.compilerFingerprint,
+        ...(record.surfaceBundle ? { surfaceBundleHash: record.surfaceBundle.hash } : {}),
+    });
+}
+/** The fields an activation record takes from the artifact it runs. */
+export function artifactActivationFields(artifact) {
+    return {
+        root: artifact.candidateRoot,
+        entry: artifact.entry,
+        files: artifact.files,
+        scan: artifact.scan,
+        compiled: artifact.compiled,
+        ...(artifact.surfaceBundle ? { surfaceBundle: artifact.surfaceBundle } : {}),
+        compilerFingerprint: artifact.compilerFingerprint,
+        sdkVersion: artifact.sdkVersion,
+    };
+}
+/**
  * Entry records by scope (two.md §12): installed records are seen by every session; a preview
  * record lives in its session's overlay and replaces the installed record of the same name there.
  */
@@ -50,13 +80,13 @@ export class ExtensionActivations {
         this.previews.delete(sessionId);
         return removed;
     }
-    /** Replaces the installed records; returns those that changed revision or disappeared. */
+    /** Replaces the installed records; returns those that changed compiled revision or disappeared. */
     replaceInstalled(next) {
         const retired = [];
         const keep = new Map(next.map((activation) => [activation.pluginId, activation]));
         for (const [pluginId, prior] of this.installed) {
             const replacement = keep.get(pluginId);
-            if (replacement?.artifactDigest === prior.artifactDigest) {
+            if (replacement && activationExecutionKey(replacement) === activationExecutionKey(prior)) {
                 keep.set(pluginId, prior);
             }
             else {

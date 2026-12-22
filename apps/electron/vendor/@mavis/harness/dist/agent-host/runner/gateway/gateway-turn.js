@@ -243,7 +243,7 @@ function consumeAndBuildPiRunTurnInput(input, historyHolder, options) {
             ...options.directToolConfig,
             ...options.deferredToolConfig,
             resolveMissingTool: options.resolveMissingTool,
-            missingToolMessage: (toolName) => missingTurnToolMessage(toolName, options.ptcTools),
+            missingToolMessage: (toolName) => missingTurnToolMessage(toolName, options.ptcTools, options.toolContext.coordination),
             disableBuiltinToolFallback: input.disableBuiltinToolFallback ?? true,
             context: options.toolContext,
         },

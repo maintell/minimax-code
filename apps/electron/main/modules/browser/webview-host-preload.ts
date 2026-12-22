@@ -23,5 +23,6 @@ const popoutChecklist = {
         ipcRenderer.on('miniapp:popout-checklist-changed', receive);
         return () => ipcRenderer.removeListener('miniapp:popout-checklist-changed', receive);
     },
+    setOpen: (open) => ipcRenderer.send('miniapp:popout-checklist-open', open),
 };
 contextBridge.exposeInMainWorld('miniAppPopoutChecklistAPI', popoutChecklist);

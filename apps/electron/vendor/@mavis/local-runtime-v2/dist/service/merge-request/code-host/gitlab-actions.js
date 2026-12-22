@@ -3,7 +3,7 @@
  * link lookups. Threads are mapped here because both the details read and the
  * thread writes return them in one shape.
  */
-import { asBoolean, asNumber, asRecord, asString, callApi, definedFields, gqlStringList, jsonBody, mutationPayload, noteBody, nodesOf, parseTimeMs, rankCandidates, readPatch, recordsOf, relabelFailure, runGraphql, } from './adapter.js';
+import { asBoolean, asNumber, asRecord, asString, callApi, definedFields, gqlStringList, jsonBody, mutationPayload, noteBody, nodesOf, parseTimeMs, rankCandidates, readRawFileContent, readPatch, recordsOf, relabelFailure, runGraphql, } from './adapter.js';
 import { CodeHostRequestError } from './cli-runner.js';
 import { mergeRequestWebUrl, parseMergeRequestUrl } from './urls.js';
 /** A note as the details read it and the thread writes return it. */
@@ -33,6 +33,7 @@ export function gitLabActions(nowMs) {
     const context = (call) => ({ call, nowMs });
     return {
         changes: (ref, call) => readChanges(ref, context(call)),
+        fileContent: (ref, headSha, path, call) => readFileContent(ref, headSha, path, call),
         merge: (ref, input, _snapshot, call) => merge(ref, input, context(call)),
         retry: (ref, jobIds, snapshot, call) => retry(ref, { jobIds, snapshot }, context(call)),
         reply: (ref, discussionId, body, call) => reply(ref, { discussionId, body }, context(call)),
@@ -155,6 +156,12 @@ export async function readGitLabMergeRequest(ref, fields, context) {
     if (!node)
         throw new CodeHostRequestError('not_found', 'GitLab has no such merge request');
     return node;
+}
+async function readFileContent(ref, headSha, path, call) {
+    return readRawFileContent(call, {
+        host: ref.host,
+        apiPath: `${projectApiPath(ref.projectPath)}/repository/files/${encodeURIComponent(path)}/raw?ref=${encodeURIComponent(headSha)}`,
+    });
 }
 async function readChanges(ref, context) {
     // The diff head is the version the diffs endpoint lists, which the source branch can be ahead of.

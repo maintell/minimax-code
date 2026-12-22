@@ -2,7 +2,6 @@ import { QUESTIONNAIRE_TTL_MS, } from '@mavis/shared/questionnaire';
 import { LocalQuestionnaireError } from '../../../infra/legacy-db/questionnaire-errors.js';
 import { QuestionnaireValidationError, sanitizeReplyAnswers, validateQuestionnaireReply, } from '../../../infra/legacy-db/questionnaire-normalize.js';
 import { isOwnedQuestionnaireRequest, QuestionnaireOwnedActionLifecycle, } from './owned-action-lifecycle.js';
-import { isQuestionnaireAgentAllowed } from './request-lifecycle.js';
 import { isDeferredPluginContinuation } from './owned-action-deferral.js';
 export class QuestionnaireGenericReplyLifecycle {
     deps;
@@ -176,9 +175,7 @@ export class QuestionnaireGenericReplyLifecycle {
         if (!record) {
             throw new LocalQuestionnaireError(404, 'QUESTIONNAIRE_NOT_FOUND', 'Questionnaire request not found');
         }
-        if (!isQuestionnaireAgentAllowed(record, agentName)) {
-            throw new LocalQuestionnaireError(403, 'AGENT_SCOPE_MISMATCH', 'Questionnaire request is not visible to this agent');
-        }
+        void agentName;
         if (record.status === 'answered' && !record.injectedAt && record.replyPayload) {
             return record;
         }

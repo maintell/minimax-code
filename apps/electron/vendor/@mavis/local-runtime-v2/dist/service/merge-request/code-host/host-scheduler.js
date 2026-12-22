@@ -54,9 +54,10 @@ export class CodeHostScheduler {
             const sentAtMs = this.options.nowMs();
             try {
                 const value = await task();
-                // A write or another call without a window is never reused, so it is not kept.
-                if (options.cacheTtlMs > 0)
+                // A write, an uncached call, or a read invalidated while in flight is not kept.
+                if (options.cacheTtlMs > 0 && state.inflight.get(key) === run) {
                     this.keep(state, key, value, sentAtMs);
+                }
                 state.backoffMs = 0;
                 state.consecutiveTimeouts = 0;
                 // The platform accepted this request, so whatever limit was in force has lifted.
@@ -75,6 +76,20 @@ export class CodeHostScheduler {
         finally {
             // A forced request may have taken the key over while this one was in flight.
             if (state.inflight.get(key) === run)
+                state.inflight.delete(key);
+        }
+    }
+    /** Drops cached and in-flight answers matching `prefix` on `host` so a manual refresh reads again. */
+    invalidatePrefix(host, prefix) {
+        const state = this.hosts.get(host);
+        if (!state)
+            return;
+        for (const key of state.cache.keys()) {
+            if (key.startsWith(prefix))
+                state.cache.delete(key);
+        }
+        for (const key of state.inflight.keys()) {
+            if (key.startsWith(prefix))
                 state.inflight.delete(key);
         }
     }

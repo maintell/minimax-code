@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import yaml from 'js-yaml';
 const OWNER_SOURCES = new Set([
     'feishu_registration',
+    'feishu_pairing',
     'telegram_claim',
     'wechat_qr',
     'migration',

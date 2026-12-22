@@ -1,12 +1,17 @@
 import { settleInBackground } from '../../infra/async/settle.js';
 import { callApi } from './code-host/adapter.js';
 import { CodeHostRequestError } from './code-host/cli-runner.js';
+import { mergeRequestChangesActionLabel, } from './code-host/gateway.js';
 import { mergeRequestKey, parseMergeRequestUrl, projectKey } from './code-host/urls.js';
 import { MergeRequestError, } from './contracts.js';
+import { isCommitSha } from './local-git/git-command.js';
+import { sameProject } from './snapshots/fetch-request.js';
 import { COMMIT_LIST_LIMIT, fillFromCommits, toMergeRequestCommit, } from './local-git/branch-info.js';
 import { toActionError } from './snapshots/fetch-errors.js';
 /** A push moves the head and so the key; the window only spares re-reading one head. */
 const CHANGES_TTL_MS = 120_000;
+/** File content at a fixed commit SHA is immutable. */
+const FILE_CONTENT_TTL_MS = 10 * 60_000;
 const REVIEWERS_TTL_MS = 5 * 60_000;
 const PROJECT_DEFAULTS_TTL_MS = 10 * 60_000;
 const SUGGESTIONS_TTL_MS = 2 * 60_000;
@@ -55,7 +60,28 @@ export class MergeRequestActionsService {
     async changes(sessionId, ref) {
         await this.options.reads.requireVisible(sessionId, ref);
         const head = this.options.reads.snapshotOf(ref)?.headSha ?? 'unknown';
-        return this.act(ref, `changes:${mergeRequestKey(ref)}@${head}`, (adapter, call) => adapter.changes(ref, call), { cacheTtlMs: CHANGES_TTL_MS });
+        return this.act(ref, mergeRequestChangesActionLabel(ref, head), (adapter, call) => adapter.changes(ref, call), { cacheTtlMs: CHANGES_TTL_MS });
+    }
+    /**
+     * Full text of one file at `headSha` for expanding unchanged diff context.
+     * Reads from the Session's local git object store when the commit is already
+     * present there (zero platform requests), and falls back to the code host CLI.
+     */
+    async fileContent(sessionId, ref, headSha, path) {
+        if (!isCommitSha(headSha)) {
+            throw new MergeRequestError('MERGE_REQUEST_REQUEST_INVALID', 'headSha is not a commit SHA');
+        }
+        const cleanPath = normalizeRepoPath(path);
+        await this.options.reads.requireVisible(sessionId, ref);
+        if (this.options.branches.readFileAtCommit) {
+            const { session, repo } = await this.options.reads.sessionRepo(sessionId);
+            if (repo && sameProject(ref, repo)) {
+                const local = await this.options.branches.readFileAtCommit(session.workspaceDir, headSha, cleanPath);
+                if (local !== undefined)
+                    return local;
+            }
+        }
+        return this.act(ref, `file-content:${mergeRequestKey(ref)}@${headSha}:${cleanPath}`, (adapter, call) => adapter.fileContent(ref, headSha, cleanPath, call), { cacheTtlMs: FILE_CONTENT_TTL_MS });
     }
     async mergeOptions(sessionId, ref) {
         const access = await this.options.reads.requireVisible(sessionId, ref);
@@ -506,6 +532,23 @@ function referenceQuery(match, areas) {
     if (!host || !isPositiveNumber(value))
         return { kind: 'none' };
     return { kind: 'ref', ref: { platform, host, projectPath: match[1] ?? '', number: value } };
+}
+const MAX_FILE_PATH_LENGTH = 1024;
+/**
+ * Rejects empty, absolute, NUL-containing, or parent-traversing repository paths.
+ * Keeps literal backslashes intact because Git repository paths on POSIX treat `\`
+ * as an ordinary filename character, not a directory separator.
+ */
+function normalizeRepoPath(raw) {
+    if (!raw ||
+        raw.length > MAX_FILE_PATH_LENGTH ||
+        raw.startsWith('/') ||
+        /^[A-Za-z]:[\\/]/.test(raw) ||
+        raw.includes('\u0000') ||
+        raw.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')) {
+        throw new MergeRequestError('MERGE_REQUEST_REQUEST_INVALID', 'path is not a valid repository path');
+    }
+    return raw;
 }
 function isPositiveNumber(value) {
     return Number.isSafeInteger(value) && value > 0;

@@ -58,7 +58,7 @@ export class BackgroundTaskRepository {
         const rows = this.db
             .select()
             .from(table)
-            .where(and(gt(table.taskId, afterTaskId), inArray(table.status, ['succeeded', 'failed']), isNull(table.deliveredAtMs), eq(table.isDeleted, false), sql `json_extract(${table.recordJson}, ${`$.metadata.${DELIVERY_REQUESTED_MARK}`}) = 1`))
+            .where(and(gt(table.taskId, afterTaskId), inArray(table.status, ['succeeded', 'failed', 'lost']), isNull(table.deliveredAtMs), eq(table.isDeleted, false), sql `json_extract(${table.recordJson}, ${`$.metadata.${DELIVERY_REQUESTED_MARK}`}) = 1`))
             .orderBy(asc(table.taskId))
             .limit(limit)
             .all();

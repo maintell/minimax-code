@@ -114,6 +114,24 @@ export const APP_SERVER_FEATURE_MODEL_ACCESS_AUTHORING = 'model-access.authoring
  */
 export const APP_SERVER_FEATURE_MEMORY_V2 = 'memory.v2';
 /**
+ * Sub-Agent Follow model tier (`agent.md` `modelMode: follow`) on the SSH host. An older host
+ * neither stores nor projects the field, so Desktop reads the same value as
+ * `RUNTIME_FEATURE_AGENT_MODEL_FOLLOW` and does not offer Follow for a host without it.
+ */
+export const APP_SERVER_FEATURE_AGENT_MODEL_FOLLOW = 'agent.model.follow';
+/** Lists live heads and checks out remote refs as local tracking branches. */
+export const APP_SERVER_FEATURE_GIT_REMOTE_BRANCHES = 'workspace.git.remote-branches';
+/**
+ * External Bunny assignment execution on the SSH host: the coordinator on the local Desktop
+ * dispatches tasks over the peer channel, and the SSH host executes them in isolated external
+ * task tables with an outbox. Desktop reads the same value as `RUNTIME_FEATURE_ASSIGNMENT_EXECUTOR`.
+ */
+export const APP_SERVER_FEATURE_ASSIGNMENT_EXECUTOR = 'assignment.executor.v1';
+/** GetAssignmentExecution counts unanswered questions in the whole task subtree. */
+export const APP_SERVER_FEATURE_ASSIGNMENT_TASK_QUESTIONS = 'assignment.executor.task-questions';
+/** ExecuteAssignment understands the versioned coordinator permission snapshot. */
+export const APP_SERVER_FEATURE_ASSIGNMENT_PERMISSION_SNAPSHOT = 'assignment.executor.permission-snapshot';
+/**
  * Additive business features declared in `initialize.capabilities.features`.
  * New features extend this list without changing the protocol version.
  */
@@ -125,6 +143,11 @@ export const APP_SERVER_FEATURES = [
     APP_SERVER_FEATURE_PLUGIN_RECOMMENDATION,
     APP_SERVER_FEATURE_MODEL_ACCESS_AUTHORING,
     APP_SERVER_FEATURE_MEMORY_V2,
+    APP_SERVER_FEATURE_AGENT_MODEL_FOLLOW,
+    APP_SERVER_FEATURE_GIT_REMOTE_BRANCHES,
+    APP_SERVER_FEATURE_ASSIGNMENT_EXECUTOR,
+    APP_SERVER_FEATURE_ASSIGNMENT_TASK_QUESTIONS,
+    APP_SERVER_FEATURE_ASSIGNMENT_PERMISSION_SNAPSHOT,
 ];
 /**
  * Remote Computer Use on the SSH host. Declared only when the app-server

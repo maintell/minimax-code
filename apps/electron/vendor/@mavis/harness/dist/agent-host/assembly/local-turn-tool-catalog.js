@@ -530,7 +530,13 @@ function resolveThreadGoalTools(profile, threadGoalTools) {
         return [];
     return threadGoalTools;
 }
-const TASK_CHILD_BLOCKED_TOOL_NAMES = new Set([...DELEGATION_TOOL_NAMES, 'todowrite', 'ask_user']);
+// A task child's reply is not shown as a conversation, so it gets no GenUI cards either.
+const TASK_CHILD_BLOCKED_TOOL_NAMES = new Set([
+    ...DELEGATION_TOOL_NAMES,
+    'todowrite',
+    'ask_user',
+    'show_widget',
+]);
 /**
  * A task child gets these only when its own Agent definition names them in `tools`; an Agent
  * without a `tools` list does not. The other capability gates still apply on top.

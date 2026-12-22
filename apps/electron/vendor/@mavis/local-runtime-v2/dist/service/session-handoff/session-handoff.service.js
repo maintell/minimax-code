@@ -409,6 +409,7 @@ export class LocalSessionHandoffService {
                 plan,
                 state: ports.state,
                 sourceDeviceId: () => ports.identity.getDeviceId(),
+                ...(this.options.modelConfig ? { modelConfig: this.options.modelConfig } : {}),
                 ...(this.options.summary ? { summary: this.options.summary } : {}),
                 ...(this.options.summaryTimeoutMs === undefined
                     ? {}

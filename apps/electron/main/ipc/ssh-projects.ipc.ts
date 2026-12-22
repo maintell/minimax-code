@@ -6,7 +6,7 @@ import * as node_path_1 from "node:path";
 import { IPC_CHANNELS } from "../config/constants";
 import { isDev } from "../config";
 import { bindUtilityRuntimeRendererWebContentsLifecycle } from "../modules/local-runtime/utility/renderer-lifecycle";
-import { registerRemoteSessionSshSource } from "../modules/local-runtime/utility/remote-session-broker";
+import { registerSshPeerSource } from "../modules/local-runtime/utility/ssh-peer-broker";
 import { createPersistentSshProjectRepository } from "../modules/ssh-runtime/project-repository";
 import { SshAttachmentUploader, hashLocalAttachment } from "../modules/ssh-runtime/attachment-upload";
 import { SshFileDownloader } from "../modules/ssh-runtime/file-download";
@@ -502,10 +502,23 @@ export function setupSshProjectsIPC(options) {
     });
     ipcMain.handle(IPC_CHANNELS.PROJECT_RUNTIME_GET_STATUS, (_event, runtimeId) => registry.getStatus(runtimeId));
     const unregisterMediaRequestHandler = registerProjectRuntimeMediaRequestHandler((runtimeId, request) => registry.fetchMedia(runtimeId, request));
-    // The Runtime reads SSH sessions for the mavis tool through Main, read-only.
-    registerRemoteSessionSshSource({
-        listProjects: () => registry.listSessionProjects(),
-        readConnected: (runtimeId, request) => registry.readConnected(runtimeId, request),
+    registerSshPeerSource({
+        listPeerRuntimes: () => registry.listPeerRuntimes(),
+        connectPeer: (runtimeId, target, options) => registry.connectPeer(runtimeId, target, options),
+        onPeerChanged: (listener) => registry.onPeerChanged(listener),
+        upload: async ({ runtimeId, localPath, fileName, isDirectory }, signal) => {
+            const result = await attachmentUploader.upload({
+                runtimeId,
+                fileName,
+                source: isDirectory
+                    ? { kind: 'local_directory', path: localPath }
+                    : { kind: 'local_path', path: localPath },
+            }, signal ? { signal } : {});
+            if (result.success) {
+                return { success: true, remotePath: result.remotePath, sha256: result.sha256 };
+            }
+            return { success: false, error: result.error };
+        },
     });
     return {
         restoreEnabledHosts: () => registry.restoreEnabledHosts(),
@@ -548,7 +561,7 @@ export function setupSshProjectsIPC(options) {
             getLocalServerRegistry().setForwarder(undefined);
             portForwards.closeAll();
             previewRelays.closeAll();
-            registerRemoteSessionSshSource(undefined);
+            registerSshPeerSource(undefined);
             await previewStaging.dispose();
             await materialization.dispose();
             await registry.stop();

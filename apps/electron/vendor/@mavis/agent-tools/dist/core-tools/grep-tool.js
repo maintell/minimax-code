@@ -14,7 +14,6 @@
  * output_mode（P1-1）：默认 `files_with_matches` 只回文件列表（省 token，
  * 后续用 read/edit 跟进）；`content` / `count` opt-in。`offset` 分页（P1-2）。
  */
-import { basename, dirname, resolve } from 'node:path';
 import { withProgrammaticResult, } from '@mavis/agent-core/tools';
 import { stat } from '../shared/physical-fs.js';
 import { DEFAULT_GREP_OUTPUT_MODE, grepModeFlags, MAX_TOTAL_BYTES, parseCountOutput, parseFilesOutput, parseGrepOutput, splitGlobFilters, } from '../shared/grep-parse.js';
@@ -24,7 +23,7 @@ import { isSensitiveSearchRoot, privateRuntimeExcludeArgs, sensitiveExcludeArgs,
 import { withDesktopCompletenessReport } from '../desktop/ptc-result-projection.js';
 import { applyDesktopTextLimit, createDesktopOutputContinuation, DESKTOP_GREP_CONTENT_MAX_BYTES, isPtcChildCall, limitDesktopPrefixLines, withDesktopOutputContinuation, } from '../desktop/output-limit.js';
 import { LocalGrepToolDef } from './defs.js';
-import { resolveSearchRoot, textResult } from './paths.js';
+import { isConnectorAvailabilityError, resolveSearchRoot, textResult, workspacePathImpl, } from './paths.js';
 const DEFAULT_GREP_LIMIT = 100;
 export const MAX_FILESIZE_FLAG = '1M';
 const INVALID_REGEX_ERROR_CODE = 'invalid_regex';
@@ -72,7 +71,8 @@ export function buildGrepArgs(input, effectiveLimit, searchPath = '.') {
 export async function sortFilesByMtime(files, root, statFn = stat, mode = process.env.NODE_ENV === 'test' ? 'name' : 'mtime') {
     if (mode === 'name')
         return [...files].sort((a, b) => a.localeCompare(b));
-    const stats = await Promise.allSettled(files.map((f) => statFn(resolve(root, f))));
+    const pathImpl = workspacePathImpl(root);
+    const stats = await Promise.allSettled(files.map((f) => statFn(pathImpl.resolve(root, f))));
     return files
         .map((file, i) => {
         const r = stats[i];
@@ -111,8 +111,9 @@ export class CoreGrepTool {
         // a single file runs from its parent with just the basename. Throws a clear
         // "grep path does not exist" before spawn, so a missing path never surfaces
         // as a misleading "ripgrep binary not found" (CC stats in validateInput too).
+        const pathImpl = workspacePathImpl(this.workspaceRoot);
         const target = await resolveGrepTarget(this.workspaceRoot, input.path, this.host.fs);
-        if (await isSensitiveSearchRoot(resolve(target.cwd, target.searchPath), (path) => this.host.fs.realpath(path))) {
+        if (await isSensitiveSearchRoot(pathImpl.resolve(target.cwd, target.searchPath), (path) => this.host.fs.realpath(path))) {
             return reportGrep(withCompatibleGrepToolResponse(textResult(LocalGrepToolDef.name, 'No matches found'), {
                 mode,
                 filenames: [],
@@ -122,7 +123,7 @@ export class CoreGrepTool {
         }
         const args = buildGrepArgs({
             ...input,
-            privateRuntimeExcludeArgs: await privateRuntimeExcludeArgs(resolve(target.cwd, target.searchPath), this.privateRuntimeRoots, this.host.fs.realpath),
+            privateRuntimeExcludeArgs: await privateRuntimeExcludeArgs(pathImpl.resolve(target.cwd, target.searchPath), this.privateRuntimeRoots, this.host.fs.realpath),
         }, effectiveLimit, target.searchPath);
         const result = await this.host.runRg(args, target.cwd, {
             ...this.rgOptions,
@@ -430,13 +431,17 @@ async function resolveGrepTarget(workspaceRoot, inputPath, fs) {
     try {
         stats = await fs.stat(resolvedPath);
     }
-    catch {
+    catch (err) {
+        if (isConnectorAvailabilityError(err))
+            throw err;
         throw new Error(`grep path does not exist: ${resolvedPath}`);
     }
+    const pathImpl = workspacePathImpl(workspaceRoot);
     if (stats.isDirectory())
         return { cwd: resolvedPath, searchPath: '.' };
-    if (stats.isFile())
-        return { cwd: dirname(resolvedPath), searchPath: basename(resolvedPath) };
+    if (stats.isFile()) {
+        return { cwd: pathImpl.dirname(resolvedPath), searchPath: pathImpl.basename(resolvedPath) };
+    }
     throw new Error(`grep path must be a file or directory: ${resolvedPath}`);
 }
 //# sourceMappingURL=grep-tool.js.map

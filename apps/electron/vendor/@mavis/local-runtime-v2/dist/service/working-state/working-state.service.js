@@ -4,7 +4,7 @@ import { logger } from '../../infra/logging/logger.js';
 import { bunnyWorkingStateEntries as workingStateEntries, bunnyWorkingStateEvents as workingStateEvents, } from '../../infra/db/schema/bunny-store.js';
 import { WORKING_STATE_STATUSES, } from './contracts.js';
 import { appliedCompactorOperations, applyWorkingStateDelta, compactorOperationEntry, compactorStoredTexts, } from './compactor-delta.js';
-import { closeNoteText, expiry, invalid, notActive, notFound, readWorkingStateEntries, readWorkingStateRevision, readWithdrawnWorkingStateEntries, replacesText, requireKnownSpace, toWorkingStateEntry, visibleWorkingStateEntry, workingStateCloseReason, workingStateKind, workingStateScope, workingStateText, } from './entries.js';
+import { closeNoteText, expiry, explicitWorkingStateScope, invalid, notActive, notFound, readWorkingStateEntries, readWorkingStateRevision, readWithdrawnWorkingStateEntries, replacesText, requireKnownSpace, toWorkingStateEntry, visibleWorkingStateEntry, workingStateCloseReason, workingStateKind, workingStateScope, workingStateText, } from './entries.js';
 import { renderWorkingStateDelta, renderWorkingStateHeader } from './render.js';
 /** Node timers overflow past this delay; a later expiry re-arms on the next pass. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -92,21 +92,26 @@ export class WorkingStateService {
         this.armExpiry();
         return entry;
     }
-    /** The old entry becomes superseded; a new entry of the same kind and scope replaces it. */
+    /** The old entry becomes superseded; a new entry of the same kind replaces it (keeping or migrating scope). */
     async update(input, actor, signal) {
         const text = workingStateText(input.text);
+        const precheckCurrent = this.activeRow(this.db, input.id);
         // Normalized against the entry's kind before review, as `add` does: what is sent is what
-        // would be stored, and a `replaces` the kind cannot hold fails here without going out.
+        // would be stored, and a `replaces` or `scope` the entry cannot hold fails here without going out.
         const replaces = input.replaces === undefined
             ? undefined
-            : replacesText(this.activeRow(this.db, input.id).kind, input.replaces);
+            : replacesText(precheckCurrent.kind, input.replaces);
+        const requestedScope = input.scope === undefined
+            ? undefined
+            : explicitWorkingStateScope(precheckCurrent.kind, input.scope);
         await this.reviewBeforeWrite('update', actor, { text, replaces }, signal);
         const entry = this.transaction((tx) => {
             const current = this.activeRow(tx, input.id);
+            const nextScope = requestedScope === undefined ? current.scope : requireKnownSpace(tx, requestedScope);
             const now = this.nowMs();
             const next = this.insert(tx, {
                 kind: current.kind,
-                scope: current.scope,
+                scope: nextScope,
                 text,
                 replaces: replaces === undefined ? current.replaces : replaces,
                 expiresAtMs: input.expiresAtMs === undefined ? current.expiresAtMs : expiry(input.expiresAtMs, now),
@@ -141,6 +146,11 @@ export class WorkingStateService {
             return this.transition(tx, current, { status: 'done', closeReason, closeNote, closedAtMs: now }, { action: 'close', actor, nowMs: now });
         });
         return entry;
+    }
+    /** Pre-reviews the close note stored when `assignment_create.closes_question_ids` settles inside `openInSpace`. */
+    async reviewDispatchCloseNote(rawNote, signal) {
+        const reviewedNote = closeNoteText(rawNote);
+        await this.reviewBeforeWrite('close', 'front', { note: reviewedNote }, signal);
     }
     /** The user accepts an inferred entry as theirs: the "推断" mark goes, the content stays. */
     confirm(id) {
@@ -198,11 +208,14 @@ export class WorkingStateService {
      * means no baseline: full state). The caller records `delivered` only after the block
      * is in history (9.4).
      */
-    renderDelta(delivered) {
+    renderDelta(delivered, options) {
         this.sweepExpired();
         return renderWorkingStateDelta(readWorkingStateEntries(this.db, this.nowMs()), {
             nowMs: this.nowMs(),
             delivered,
+            ...(options?.fullBudgetTokens === undefined
+                ? {}
+                : { fullBudgetTokens: options.fullBudgetTokens }),
             withdrawn: readWithdrawnWorkingStateEntries(this.db),
         });
     }
@@ -465,29 +478,10 @@ export class WorkingStateService {
         return toWorkingStateEntry(row, input.nowMs);
     }
     transition(tx, current, patch, change) {
-        const row = tx
-            .update(workingStateEntries)
-            .set({
-            ...patch,
-            updatedBy: change.actor,
-            updatedAtMs: Math.max(change.nowMs, current.updatedAtMs),
-        })
-            .where(eq(workingStateEntries.id, current.id))
-            .returning()
-            .get();
-        this.event(tx, current.id, change);
-        return toWorkingStateEntry(row, change.nowMs);
+        return toWorkingStateEntry(transitionWorkingStateRowInTx(tx, current, patch, change), change.nowMs);
     }
     event(tx, entryId, change) {
-        tx.insert(workingStateEvents)
-            .values({
-            entryId,
-            action: change.action,
-            actor: change.actor,
-            operationId: change.operationId ?? null,
-            createdAtMs: change.nowMs,
-        })
-            .run();
+        recordWorkingStateEventInTx(tx, entryId, change);
     }
     /** One timer for the nearest future expiry; the sweep re-arms it. */
     armExpiry() {
@@ -518,11 +512,112 @@ export class WorkingStateService {
         });
     }
 }
+function recordWorkingStateEventInTx(tx, entryId, change) {
+    tx.insert(workingStateEvents)
+        .values({
+        entryId,
+        action: change.action,
+        actor: change.actor,
+        operationId: change.operationId ?? null,
+        createdAtMs: change.nowMs,
+    })
+        .run();
+}
+function transitionWorkingStateRowInTx(tx, current, patch, change) {
+    const row = tx
+        .update(workingStateEntries)
+        .set({
+        ...patch,
+        updatedBy: change.actor,
+        updatedAtMs: Math.max(change.nowMs, current.updatedAtMs),
+    })
+        .where(eq(workingStateEntries.id, current.id))
+        .returning()
+        .get();
+    recordWorkingStateEventInTx(tx, current.id, change);
+    return row;
+}
 /** Drops the handoff mark of every hidden entry the new header does not carry. */
 function clearWithdrawnHandoffMarks(tx, carried) {
     tx.update(workingStateEntries)
         .set({ handoffAtMs: null })
         .where(and(isNotNull(workingStateEntries.reviewHiddenAtMs), isNotNull(workingStateEntries.handoffAtMs), carried.length ? not(inArray(workingStateEntries.id, [...carried])) : undefined))
         .run();
+}
+/**
+ * Closes active `open_question` entries named by `assignment_create.closes_question_ids` inside
+ * the same `bunny.sqlite` transaction as task admission, after `reviewDispatchCloseNote` checked
+ * the note. Duplicate, missing, non-question, hidden or already-closed IDs are silently ignored.
+ */
+export function closeQuestionsOnDispatchInTx(tx, input) {
+    const note = closeNoteText(input.closeNote);
+    const uniqueIds = [...new Set(input.questionIds.map((id) => id.trim()).filter(Boolean))];
+    const closedIds = [];
+    for (const id of uniqueIds) {
+        const row = tx
+            .select()
+            .from(workingStateEntries)
+            .where(and(eq(workingStateEntries.id, id), visibleWorkingStateEntry))
+            .get();
+        if (!row || row.kind !== 'open_question')
+            continue;
+        if (toWorkingStateEntry(row, input.nowMs).status !== 'active')
+            continue;
+        transitionWorkingStateRowInTx(tx, row, {
+            status: 'done',
+            closeReason: 'answered',
+            closeNote: note,
+            closedAtMs: input.nowMs,
+        }, {
+            action: 'close',
+            actor: 'front',
+            nowMs: input.nowMs,
+        });
+        closedIds.push(row.id);
+    }
+    return closedIds;
+}
+/**
+ * Reopens `open_question` rows that {@link closeQuestionsOnDispatchInTx} closed when the
+ * subsequent initial turn submission throws before the task is live, leaving alone any row
+ * touched concurrently after `closedAtMs`.
+ */
+export function reopenQuestionsOnFailedDispatch(db, input) {
+    const note = closeNoteText(input.expectedCloseNote);
+    const uniqueIds = [...new Set(input.questionIds.map((id) => id.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0)
+        return 0;
+    return db.transaction((tx) => {
+        let reopened = 0;
+        for (const id of uniqueIds) {
+            const row = tx
+                .select()
+                .from(workingStateEntries)
+                .where(and(eq(workingStateEntries.id, id), visibleWorkingStateEntry))
+                .get();
+            if (!row ||
+                row.kind !== 'open_question' ||
+                row.status !== 'done' ||
+                row.closeReason !== 'answered' ||
+                row.closeNote !== note ||
+                row.closedAtMs !== input.closedAtMs) {
+                continue;
+            }
+            tx.update(workingStateEntries)
+                .set({
+                status: 'active',
+                closeReason: null,
+                closeNote: null,
+                closedAtMs: null,
+            })
+                .where(eq(workingStateEntries.id, row.id))
+                .run();
+            tx.delete(workingStateEvents)
+                .where(and(eq(workingStateEvents.entryId, row.id), eq(workingStateEvents.action, 'close'), eq(workingStateEvents.actor, 'front'), eq(workingStateEvents.createdAtMs, input.closedAtMs)))
+                .run();
+            reopened += 1;
+        }
+        return reopened;
+    });
 }
 //# sourceMappingURL=working-state.service.js.map

@@ -195,8 +195,50 @@ async function screenedPage(screen, taskId, read, signal) {
     signal?.throwIfAborted();
     return screened;
 }
+/**
+ * A task's results reach Bunny only as its report (3.3). A message from the
+ * task to a Bunny conversation would wake Bunny outside its wake sources.
+ */
+async function requireNotToBunny(deps, isTask, callerSessionId, sessionId) {
+    if (!isTask(callerSessionId))
+        return;
+    const target = await deps.getSessionById(sessionId);
+    if (!isBunnyAgentName(target?.agentName) || isTask(sessionId))
+        return;
+    throw sessionSendError(resolveTaskToCoordinatorRefusal(), {
+        status: 403,
+        code: 'ASSIGNMENT_TASK_TO_BUNNY',
+        sessionId,
+        reason: 'task-to-bunny',
+    });
+}
+async function listMavisSessionsPage(deps, isDeletedBunnyTask, req, signal) {
+    if (isRemoteSource(req.source)) {
+        const source = req.source;
+        return countRemoteOp(deps, { op: 'list', source, signal }, () => requireRemote(deps, source).listSessions({ ...req, source }, signal));
+    }
+    let archived;
+    if (req.archiveFilter === 'Archived')
+        archived = true;
+    else if (req.archiveFilter === 'Unarchived')
+        archived = false;
+    const scope = req.agentName && deps.resolveAgentReadScope
+        ? await deps.resolveAgentReadScope(req.agentName)
+        : undefined;
+    const sessions = (await deps.listAllSessions(scope ? undefined : req.agentName, {
+        archived,
+        ...(scope ? { agentNames: scope.compatibleNames } : {}),
+    })).filter((session) => !isDeletedBunnyTask?.(session.sessionId) &&
+        (req.parentSessionId === undefined || session.parentSessionId === req.parentSessionId));
+    const page = pageBySessionCursor(sessions, req.cursor, req.limit);
+    return {
+        sessions: await deps.serializeSessions(page.items),
+        hasMore: page.hasMore,
+        ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+    };
+}
 export function buildMavisSessionAdapter(deps) {
-    const { isBunnyTask, confirmBunnyTask, refuseTaskSend, screenTaskMessages, ...ownTools } = deps.assignmentTools ?? {};
+    const { isBunnyTask, confirmBunnyTask, isDeletedBunnyTask, refuseTaskSend, screenTaskMessages, ...ownTools } = deps.assignmentTools ?? {};
     const preFork = shadowPreForkTasks(deps, ownTools);
     const { requireNotPreFork, assignmentTools } = preFork;
     /**
@@ -210,6 +252,12 @@ export function buildMavisSessionAdapter(deps) {
         const caller = await deps.getSessionById(callerSessionId);
         if (!isBunnyAgentName(caller?.agentName))
             return;
+        if (isDeletedBunnyTask?.(sessionId)) {
+            throw Object.assign(new Error(`Session not found: ${sessionId}`), {
+                status: 404,
+                code: 'SESSION_NOT_FOUND',
+            });
+        }
         if ((confirmBunnyTask ?? isBunnyTask)?.(sessionId))
             return;
         throw sessionSendError(resolveSessionForeignTarget(), {
@@ -221,58 +269,20 @@ export function buildMavisSessionAdapter(deps) {
     };
     /** Reads nothing, so a caller that is not one of Bunny's tasks pays nothing for the task rules. */
     const isTask = (sessionId) => sessionId !== undefined && isBunnyTask?.(sessionId) === true;
-    /**
-     * A task's results reach Bunny only as its report (3.3). A message from the
-     * task to a Bunny conversation would wake Bunny outside its wake sources.
-     */
-    const requireNotToBunny = async (callerSessionId, sessionId) => {
-        if (!isTask(callerSessionId))
-            return;
-        const target = await deps.getSessionById(sessionId);
-        if (!isBunnyAgentName(target?.agentName) || isTask(sessionId))
-            return;
-        throw sessionSendError(resolveTaskToCoordinatorRefusal(), {
-            status: 403,
-            code: 'ASSIGNMENT_TASK_TO_BUNNY',
-            sessionId,
-            reason: 'task-to-bunny',
-        });
-    };
     /** A task never starts Sessions beside it (3.1); the refusal points to its sub-Agents. */
     const sessionCreateRefusal = async (callerSessionId) => isTask(callerSessionId)
         ? { code: 'ASSIGNMENT_NESTED_TASK', message: resolveNestedTaskRefusal() }
         : undefined;
     return {
         ...assignmentTools,
-        listSessions: async (req, signal) => {
-            if (isRemoteSource(req.source)) {
-                const source = req.source;
-                return countRemoteOp(deps, { op: 'list', source, signal }, () => requireRemote(deps, source).listSessions({ ...req, source }, signal));
-            }
-            let archived;
-            if (req.archiveFilter === 'Archived')
-                archived = true;
-            else if (req.archiveFilter === 'Unarchived')
-                archived = false;
-            const scope = req.agentName && deps.resolveAgentReadScope
-                ? await deps.resolveAgentReadScope(req.agentName)
-                : undefined;
-            const sessions = (await deps.listAllSessions(scope ? undefined : req.agentName, {
-                archived,
-                ...(scope ? { agentNames: scope.compatibleNames } : {}),
-            })).filter((session) => req.parentSessionId === undefined || session.parentSessionId === req.parentSessionId);
-            const page = pageBySessionCursor(sessions, req.cursor, req.limit);
-            return {
-                sessions: await deps.serializeSessions(page.items),
-                hasMore: page.hasMore,
-                ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-            };
-        },
+        listSessions: (req, signal) => listMavisSessionsPage(deps, isDeletedBunnyTask, req, signal),
         getSession: async (req, signal) => {
             if (isRemoteSource(req.source)) {
                 const source = req.source;
                 return countRemoteOp(deps, { op: 'get', source, signal }, () => requireRemote(deps, source).getSession({ ...req, source }, signal));
             }
+            if (isDeletedBunnyTask?.(req.sessionId))
+                return {};
             const session = await deps.getSessionById(req.sessionId);
             if (!session && preFork.isPreForkTask(req.sessionId))
                 return { session: preFork.standIn(req.sessionId) };
@@ -304,6 +314,12 @@ export function buildMavisSessionAdapter(deps) {
                 const source = req.source;
                 return countRemoteOp(deps, { op: 'messages', source, signal }, () => requireRemote(deps, source).listMessages({ ...req, source }, signal));
             }
+            if (isDeletedBunnyTask?.(req.sessionId)) {
+                throw Object.assign(new Error(`Session not found: ${req.sessionId}`), {
+                    status: 404,
+                    code: 'SESSION_NOT_FOUND',
+                });
+            }
             // The slice did not carry this task's messages; the real one has them, the shadow has none.
             if (await preFork.isRowless(req.sessionId))
                 return { messages: [], hasMore: false };
@@ -331,7 +347,7 @@ export function buildMavisSessionAdapter(deps) {
                 return swallowPreForkSend(deps, req, refuseTaskSend);
             }
             await requireBunnyTarget(req.callerSessionId, req.sessionId);
-            await requireNotToBunny(req.callerSessionId, req.sessionId);
+            await requireNotToBunny(deps, isTask, req.callerSessionId, req.sessionId);
             if (isRemoteSource(req.source)) {
                 const source = req.source;
                 // Attachments are this device's local paths; a remote target cannot read them, and
@@ -350,14 +366,10 @@ export function buildMavisSessionAdapter(deps) {
                     }, signal);
                 });
             }
-            // Refused before delivery, so a bad path is a clear error instead of a failed admission
-            // that rolls the assignment back.
-            // Readability only, the pre-existing behaviour, and deliberately so: this entry cannot
-            // tell a path the user attached in this Turn from one the model picked off disk, and
-            // `assignment_send` has no auto-inherit, so the model has to name even the user's own file.
-            // Applying the secret deny-list here refused a user's `.key` or 100 MiB recording outright
-            // (F-05d60f). Wiring the deny-list in needs a Turn reader first; until then the tool
-            // description says readability only rather than promising a defence that is not here.
+            const remoteSent = await trySendRemoteAssignment(assignmentTools, req, signal);
+            if (remoteSent)
+                return remoteSent;
+            // Local attachments are checked before admission so a bad path never needs rollback.
             await requireReadableAttachments(req.attachments);
             if (req.reportBack !== true)
                 return sendToLocalSession(deps, req, signal);
@@ -405,6 +417,14 @@ async function requireReadableAttachments(attachments) {
             status: 400,
             code: 'SESSION_SEND_ATTACHMENT_UNREADABLE',
         });
+}
+async function trySendRemoteAssignment(tools, req, signal) {
+    if (req.reportBack !== true ||
+        !tools.sendRemoteAssignment ||
+        (await tools.isRemoteTask?.(req.sessionId)) !== true) {
+        return undefined;
+    }
+    return tools.sendRemoteAssignment(req, signal);
 }
 /**
  * A pre-fork task with no Session row, read as a serialized Session: a ticket case carries the

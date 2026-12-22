@@ -1,4 +1,4 @@
-import { isConversationMutationEligibleSession } from '../../service/session-system/index.js';
+import { isConversationMutationEligibleSession, isInvalidForkAssistantDisplayRow, } from '../../service/session-system/index.js';
 import { HistoryMutationError } from '../../service/turn-system/index.js';
 import { publishBestEffort } from '../events.js';
 import { materializeLocalAttachmentInputs, } from '../conversation/attachment-registration.js';
@@ -359,13 +359,15 @@ function isForkBoundaryAvailable(boundary, sourceStatus, planActive) {
         !isUnsettledForkBoundary(boundary));
 }
 function hasCanonicalForkBoundary(boundary) {
-    return Boolean(boundary.assistantCanonicalMessageId ?? boundary.beforeUserMessageId);
+    return (boundary.targetGeneration !== undefined ||
+        Boolean(boundary.assistantCanonicalMessageId ?? boundary.beforeUserMessageId));
 }
 function isUnsettledForkBoundary(boundary) {
-    return ['streaming', 'optimistic', 'error'].includes(boundary.assistant.source ?? '');
+    return (boundary.assistant.source === 'streaming' ||
+        isInvalidForkAssistantDisplayRow(boundary.assistant));
 }
 function isInvalidForkBoundary(boundary) {
-    return ['optimistic', 'error'].includes(boundary.assistant.source ?? '');
+    return isInvalidForkAssistantDisplayRow(boundary.assistant);
 }
 async function mapFork(request, service, input) {
     try {

@@ -1,4 +1,5 @@
 import { settleInBackground, } from '../plugin-system/index.js';
+import { activationExecutionKey, artifactActivationFields } from './preview/activations.js';
 /**
  * The installed tier follows the published plugin snapshot: an extension is installed when its
  * package is an effective installed Plugin, whatever its source (official marketplace, local
@@ -81,8 +82,10 @@ export class InstalledExtensionTier {
             return undefined;
         this.validated.set(entry.pluginName, identity);
         const activation = await this.revision(entry);
-        if (!activation || activation.artifactDigest === prior?.artifactDigest)
+        if (!activation ||
+            (prior && activationExecutionKey(activation) === activationExecutionKey(prior))) {
             return undefined;
+        }
         return (await this.deps.prepare(activation)) ? undefined : activation;
     }
     async revision(entry) {
@@ -105,13 +108,7 @@ export class InstalledExtensionTier {
             // The source its MCP servers are published under, so `mcp.call` finds its own servers.
             source: entry.source,
             artifactDigest: artifact.digest,
-            root: artifact.candidateRoot,
-            entry: artifact.entry,
-            files: artifact.files,
-            scan: artifact.scan,
-            compiled: artifact.compiled,
-            compilerFingerprint: artifact.compilerFingerprint,
-            sdkVersion: artifact.sdkVersion,
+            ...artifactActivationFields(artifact),
             activatedAt: this.deps.nowMs(),
         };
     }

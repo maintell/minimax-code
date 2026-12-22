@@ -87,12 +87,19 @@ function queueAdmissionPriority(input, candidateCreatedAtMs) {
     }
     return { kind: 'fifo', candidateCreatedAtMs, queueClaimId: input.ingress.claimId, ...yielded };
 }
+/** @internal Exported for focused queue priority-fence tests. */
+export function resolveDirectSourceAdmissionPriority(source, candidateCreatedAtMs) {
+    if (source === 'background-task') {
+        return { kind: 'background-task-delivery', candidateCreatedAtMs };
+    }
+    return { kind: 'fifo', candidateCreatedAtMs };
+}
 function directAdmissionPriority(input, candidateCreatedAtMs) {
     if (input.admissionPriority)
         return input.admissionPriority;
     if (isPausedQueueSend(input.clientIntent))
         return { kind: 'paused-queue-send' };
-    return { kind: 'fifo', candidateCreatedAtMs };
+    return resolveDirectSourceAdmissionPriority(submissionProvenance(input).source, candidateCreatedAtMs);
 }
 function consumesQueuePause(input, foreground) {
     if (isQueueSubmission(input))
@@ -183,12 +190,15 @@ function commonHostRequest(input) {
             ? {
                 immediateSendBatch: {
                     id: input.immediateSendBatch.id,
-                    members: input.immediateSendBatch.members.map((member) => ({
+                    members: input.immediateSendBatch.members.map((member, index, all) => ({
                         input: {
                             text: member.message.content,
                             attachments: member.message.attachments,
                             ...(member.message.quotedMessage
                                 ? { quotedMessage: member.message.quotedMessage }
+                                : {}),
+                            ...(index === all.length - 1 && input.input.genUi
+                                ? { genUi: input.input.genUi }
                                 : {}),
                         },
                         genuineUserQueryText: resolveGenuineUserQueryText({

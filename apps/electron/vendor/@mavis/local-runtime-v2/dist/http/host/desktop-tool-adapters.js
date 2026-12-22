@@ -46,10 +46,12 @@ export function buildOwnerSidebarToolsAdapter(ports) {
  * catalog runs before any Turn tool exists, so it asks here rather than
  * building a second set of adapters to count them.
  */
-export function ownerNamespacedToolAvailability(ports, mavisCronAdapter) {
+export function ownerNamespacedToolAvailability(ports, mavisCronAdapter, genUiEnabled = false) {
     return {
         desktopToolsAvailable: buildOwnerSidebarToolsAdapter(ports) !== undefined || ownerHasDesktopToolAdapters(ports),
         cronToolsAvailable: mavisCronAdapter !== undefined,
+        // 与 local-native-tools 的 isGenUiAvailable 同一条件：有界面请求通道（Electron 自己的 Runtime）且配置打开。
+        genUiToolsAvailable: genUiEnabled && buildOwnerUiRequestAdapter(ports) !== undefined,
     };
 }
 function buildOwnerUiRequestAdapter(ports) {

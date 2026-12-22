@@ -14,8 +14,10 @@ const DELIVERY_RECOVERY_MAX_MS = 300_000;
 const MAX_DELIVERY_TURNS_PER_WINDOW = 3;
 const MAX_DELIVERY_BURST_SESSIONS = 2_048;
 const MAX_ACKNOWLEDGED_TASKS = 2_048;
+const MAX_ACTIVATED_DELIVERY_RETRIES = 2;
 const CLOSED_WAKE_RECOVERY_PAGE_SIZE = 100;
 const deliverySchedulers = new WeakMap();
+const activeDeliverySchedulers = new Set();
 const deliveryBursts = new WeakMap();
 const closedHosts = new WeakSet();
 const closedTaskRoutes = new WeakMap();
@@ -118,21 +120,35 @@ export function scheduleLocalBackgroundTaskDelivery(host, taskId) {
     }
     scheduler.schedule(taskId);
 }
+export async function hasPendingBackgroundTaskDelivery(ownerSessionId, host) {
+    if (host) {
+        if (closedHosts.has(host))
+            return false;
+        const scheduler = deliverySchedulers.get(host);
+        return scheduler ? await scheduler.hasPendingForSession(ownerSessionId) : false;
+    }
+    for (const scheduler of activeDeliverySchedulers) {
+        if (await scheduler.hasPendingForSession(ownerSessionId))
+            return true;
+    }
+    return false;
+}
 /** @internal Single-task ingress for delivery integration tests; production uses the scheduler. */
 export async function startLocalBackgroundTaskDeliveryTurn(host, taskId) {
     const task = await host.backgroundTaskService.get(taskId);
     if (!shouldDeliverTask(task))
         return 'skipped';
-    return deliverBatch(host, task.ownerSessionId, [createDeliveryTaskPreview(task)], [taskId]);
+    return deliverBatch({
+        host,
+        ownerSessionId: task.ownerSessionId,
+        previews: [createDeliveryTaskPreview(task)],
+        taskIds: [taskId],
+    });
 }
-async function deliverBatch(host, ownerSessionId, previews, taskIds) {
+async function deliverBatch(input) {
+    const { host, ownerSessionId, previews, taskIds } = input;
     if (!(await admitSessionForDelivery(host, ownerSessionId, previews, taskIds)))
         return 'skipped';
-    // Gate 1 (Session): a user stop for this Session is still collecting its target
-    // tasks, so we cannot yet tell targets from unrelated new work. Hold the whole
-    // batch as `busy` — which the scheduler retries (1s/2s/5s, then cooldown) — and
-    // NOT `skipped`, which is dequeued without a reschedule and would permanently
-    // lose the completion notice of a new task that happened to finish in the window.
     if (isUserStopWindowOpen(host, ownerSessionId)) {
         recordDeliverySuppressed(host, 'user_stop_window');
         logDeliverySuppressed(ownerSessionId, taskIds, 'user_stop_window');
@@ -145,87 +161,80 @@ async function deliverBatch(host, ownerSessionId, previews, taskIds) {
     }
     let delivered = false;
     try {
-        const snapshot = await host.backgroundTaskService.reminderSnapshot(ownerSessionId);
-        // Re-read after snapshot lookup: a committed task_output may have consumed a result meanwhile.
-        const candidates = await Promise.all(taskIds.map((taskId) => host.backgroundTaskService.get(taskId)));
-        // Gate 2 (task): a task the user stopped never wakes this Session again, for
-        // the life of the process. This is the primary "no wake-up" guarantee and does
-        // not depend on the cascade finishing: it also covers a stop that timed out and
-        // finished much later, and retries/cooldown batches scheduled before the stop.
-        // Suppressed terminals stay undelivered, so the next turn's background reminder
-        // still reports them — no information is lost.
-        const suppressedIds = taskIds.filter((taskId) => isTaskDeliverySuppressed(host, taskId));
-        if (suppressedIds.length > 0) {
-            recordDeliverySuppressed(host, 'user_stop_target', suppressedIds.length);
-            logDeliverySuppressed(ownerSessionId, suppressedIds, 'user_stop_target');
-        }
-        const unreadIds = new Set(candidates
-            .filter((task) => isEligibleDeliveryTask(host, ownerSessionId, task))
-            .map((task) => task.taskId));
-        const tasks = previews.filter((task) => unreadIds.has(task.taskId));
-        // Every candidate was suppressed or already consumed: nothing to say, and a
-        // retry would say the same thing, so `skipped` (no reschedule) is correct.
-        if (closedHosts.has(host) || tasks.length === 0)
-            return 'skipped';
-        // A closed task's late results are recorded and handed to its assigner, never
-        // delivered as a new round in the task (Bunny spec 6.1). A failure retries the batch.
-        const closedTask = await routeToClosedTask(host, ownerSessionId, tasks, candidates);
-        if (closedTask)
-            return closedTask;
-        // Gate 1 again, after every await above. This catches a stop early and avoids
-        // an unnecessary ingress call. The pre-delivery hook below is the final
-        // guarantee: a window there stays `busy`; known targets become `skipped` only
-        // when every task named to the model is suppressed.
-        if (isUserStopWindowOpen(host, ownerSessionId)) {
-            recordDeliverySuppressed(host, 'user_stop_window_recheck');
-            logDeliverySuppressed(ownerSessionId, taskIds, 'user_stop_window_recheck');
-            return 'busy';
-        }
-        const reply = await resolveReplyChannel(host, ownerSessionId, candidates, unreadIds);
-        const result = await startConversationBackgroundTaskDeliveryTurn({
-            host,
-            conversation: requireBackgroundTaskConversation(host),
-            ownerSessionId,
-            tasks,
-            ...reply,
-            // `batchTaskIds` only forms the retry-stable idempotency key; the message's
-            // `origin.taskIds` is built from `tasks`, so suppressed siblings are never
-            // named to the model even though they still key this batch.
-            batchTaskIds: taskIds,
-            observedTerminalCount: snapshot.terminalTotal,
-            holdAtAdmission: async (admission) => {
-                if (!(await admitSessionForDelivery(host, ownerSessionId, tasks, taskIds))) {
-                    recordDeliverySuppressed(host, 'session_archived');
-                    logDeliverySuppressed(ownerSessionId, taskIds, 'session_archived', {
-                        ...admission,
-                        result: 'skipped',
-                    });
-                    return 'skipped';
-                }
-                const hold = userStopAdmissionHold(host, ownerSessionId, tasks.map((task) => task.taskId));
-                if (hold) {
-                    const count = 'suppressedIds' in hold ? hold.suppressedIds.length : 1;
-                    recordDeliverySuppressed(host, hold.reason, count);
-                    logDeliverySuppressed(ownerSessionId, 'suppressedIds' in hold ? hold.suppressedIds : taskIds, hold.reason, { ...admission, result: hold.result });
-                    return hold.result;
-                }
-                return foreignTurnChannelHold({
-                    host,
-                    ownerSessionId,
-                    taskIds,
-                    admission,
-                    replyChannel: reply.replyChannel,
-                });
-            },
-        });
+        const result = await executeReservedBatchDelivery(input);
         delivered = result === 'delivered';
         return result;
     }
     finally {
-        // Release the reserved window itself, even if the lookup crossed into a newer window.
         if (!delivered)
             reservation.delivered = Math.max(0, reservation.delivered - 1);
     }
+}
+async function executeReservedBatchDelivery(input) {
+    const { host, ownerSessionId, previews, taskIds } = input;
+    const snapshot = await host.backgroundTaskService.reminderSnapshot(ownerSessionId);
+    const candidates = await Promise.all(taskIds.map((taskId) => host.backgroundTaskService.get(taskId)));
+    recordSuppressedTargets(host, ownerSessionId, taskIds);
+    const unreadIds = new Set(candidates
+        .filter((task) => isEligibleDeliveryTask(host, ownerSessionId, task))
+        .map((task) => task.taskId));
+    const tasks = previews.filter((task) => unreadIds.has(task.taskId));
+    if (closedHosts.has(host) || tasks.length === 0)
+        return 'skipped';
+    const closedTask = await routeToClosedTask(host, ownerSessionId, tasks, candidates);
+    if (closedTask)
+        return closedTask;
+    if (isUserStopWindowOpen(host, ownerSessionId)) {
+        recordDeliverySuppressed(host, 'user_stop_window_recheck');
+        logDeliverySuppressed(ownerSessionId, taskIds, 'user_stop_window_recheck');
+        return 'busy';
+    }
+    const reply = await resolveReplyChannel(host, ownerSessionId, candidates, unreadIds);
+    return startConversationBackgroundTaskDeliveryTurn({
+        host,
+        conversation: requireBackgroundTaskConversation(host),
+        ownerSessionId,
+        tasks,
+        ...reply,
+        batchTaskIds: taskIds,
+        observedTerminalCount: snapshot.terminalTotal,
+        ...(input.deliveryAttempt ? { deliveryAttempt: input.deliveryAttempt } : {}),
+        ...(input.onActivatedTurnFailed ? { onActivatedTurnFailed: input.onActivatedTurnFailed } : {}),
+        holdAtAdmission: (admission) => evaluateAdmissionHold({
+            host,
+            ownerSessionId,
+            tasks,
+            taskIds,
+            admission,
+            replyChannel: reply.replyChannel,
+        }),
+    });
+}
+function recordSuppressedTargets(host, ownerSessionId, taskIds) {
+    const suppressedIds = taskIds.filter((taskId) => isTaskDeliverySuppressed(host, taskId));
+    if (suppressedIds.length > 0) {
+        recordDeliverySuppressed(host, 'user_stop_target', suppressedIds.length);
+        logDeliverySuppressed(ownerSessionId, suppressedIds, 'user_stop_target');
+    }
+}
+async function evaluateAdmissionHold(input) {
+    const { host, ownerSessionId, tasks, taskIds, admission, replyChannel } = input;
+    if (!(await admitSessionForDelivery(host, ownerSessionId, tasks, taskIds))) {
+        recordDeliverySuppressed(host, 'session_archived');
+        logDeliverySuppressed(ownerSessionId, taskIds, 'session_archived', {
+            ...admission,
+            result: 'skipped',
+        });
+        return 'skipped';
+    }
+    const hold = userStopAdmissionHold(host, ownerSessionId, tasks.map((task) => task.taskId));
+    if (hold) {
+        const count = 'suppressedIds' in hold ? hold.suppressedIds.length : 1;
+        recordDeliverySuppressed(host, hold.reason, count);
+        logDeliverySuppressed(ownerSessionId, 'suppressedIds' in hold ? hold.suppressedIds : taskIds, hold.reason, { ...admission, result: hold.result });
+        return hold.result;
+    }
+    return foreignTurnChannelHold({ host, ownerSessionId, taskIds, admission, replyChannel });
 }
 /** A batch's delivery, through the bound owner of its Session when that owner takes it. */
 function handOrDeliver(host, ownerSessionId, taskIds, deliver) {
@@ -359,20 +368,38 @@ class LocalBackgroundTaskDeliveryScheduler {
     host;
     sessions = new Map();
     lookups = new Set();
+    lookupPromises = new Map();
     acknowledged = new Set();
     lookupTimers = new Map();
     constructor(host) {
         this.host = host;
+        activeDeliverySchedulers.add(this);
     }
     close() {
+        activeDeliverySchedulers.delete(this);
         for (const state of this.sessions.values())
             if (state.timer)
                 clearTimeout(state.timer);
         for (const timer of this.lookupTimers.values())
             clearTimeout(timer);
         this.sessions.clear();
+        this.lookupPromises.clear();
         this.lookupTimers.clear();
         this.acknowledged.clear();
+    }
+    async hasPendingForSession(ownerSessionId) {
+        if (closedHosts.has(this.host))
+            return false;
+        if (this.lookupPromises.size > 0) {
+            await Promise.allSettled([...this.lookupPromises.values()]);
+        }
+        const state = this.sessions.get(ownerSessionId);
+        if (!state)
+            return false;
+        return (state.pending.size > 0 ||
+            state.cooling.length > 0 ||
+            state.inFlight ||
+            state.batch !== undefined);
     }
     schedule(taskId) {
         if (closedHosts.has(this.host) ||
@@ -380,7 +407,17 @@ class LocalBackgroundTaskDeliveryScheduler {
             this.lookups.has(taskId) ||
             this.lookupTimers.has(taskId))
             return;
-        settleInBackground(this.enqueue(taskId, 0));
+        const p = this.runTrackedLookup(taskId);
+        this.lookupPromises.set(taskId, p);
+        settleInBackground(p);
+    }
+    async runTrackedLookup(taskId) {
+        try {
+            await this.enqueue(taskId, 0);
+        }
+        finally {
+            this.lookupPromises.delete(taskId);
+        }
     }
     async enqueue(taskId, attempts, recoveryDelayMs) {
         this.lookups.add(taskId);
@@ -389,16 +426,11 @@ class LocalBackgroundTaskDeliveryScheduler {
             if (closedHosts.has(this.host) || this.acknowledged.has(taskId) || !shouldDeliverTask(task))
                 return;
             const preview = createDeliveryTaskPreview(task);
-            let state = this.sessions.get(task.ownerSessionId);
-            if (!state) {
-                state = { pending: new Map(), queued: new Set(), cooling: [], inFlight: false };
-                this.sessions.set(task.ownerSessionId, state);
-            }
+            const state = this.ensureSessionState(task.ownerSessionId);
             if (state.queued.has(taskId))
                 return;
             state.queued.add(taskId);
             state.pending.set(taskId, preview);
-            // Lookup retries never consume the independent transport budget of this or another task.
             if (!state.inFlight && !state.batch)
                 this.scheduleNext(task.ownerSessionId, state);
         }
@@ -409,6 +441,14 @@ class LocalBackgroundTaskDeliveryScheduler {
         finally {
             this.lookups.delete(taskId);
         }
+    }
+    ensureSessionState(ownerSessionId) {
+        let state = this.sessions.get(ownerSessionId);
+        if (!state) {
+            state = { pending: new Map(), queued: new Set(), cooling: [], inFlight: false };
+            this.sessions.set(ownerSessionId, state);
+        }
+        return state;
     }
     retryLookup(taskId, attempts, recoveryDelayMs) {
         const fastDelayMs = DELIVERY_RETRY_DELAYS_MS[attempts];
@@ -435,7 +475,16 @@ class LocalBackgroundTaskDeliveryScheduler {
         try {
             let result;
             try {
-                result = await handOrDeliver(this.host, ownerSessionId, batch.taskIds, () => deliverBatch(this.host, ownerSessionId, batch.previews, batch.taskIds));
+                result = await handOrDeliver(this.host, ownerSessionId, batch.taskIds, () => deliverBatch({
+                    host: this.host,
+                    ownerSessionId,
+                    previews: batch.previews,
+                    taskIds: batch.taskIds,
+                    deliveryAttempt: batch.activatedRetries ?? 0,
+                    onActivatedTurnFailed: (error) => {
+                        settleInBackground(this.retryAfterActivatedTurnFailure(ownerSessionId, batch, error));
+                    },
+                }));
             }
             catch (error) {
                 this.warn(ownerSessionId, error);
@@ -446,6 +495,69 @@ class LocalBackgroundTaskDeliveryScheduler {
         finally {
             state.inFlight = false;
         }
+    }
+    async readTaskForRetry(taskId) {
+        try {
+            return { kind: 'ok', task: await this.host.backgroundTaskService.get(taskId) };
+        }
+        catch {
+            return { kind: 'error' };
+        }
+    }
+    async retryAfterActivatedTurnFailure(ownerSessionId, failedBatch, error) {
+        const nextActivatedRetry = (failedBatch.activatedRetries ?? 0) + 1;
+        if (closedHosts.has(this.host) || nextActivatedRetry > MAX_ACTIVATED_DELIVERY_RETRIES)
+            return;
+        this.warn(ownerSessionId, error);
+        for (const taskId of failedBatch.taskIds)
+            this.acknowledged.delete(taskId);
+        const previews = await this.filterEligibleRetryPreviews(ownerSessionId, failedBatch);
+        if (previews.length === 0)
+            return;
+        const state = this.ensureSessionState(ownerSessionId);
+        const taskIds = previews.map((preview) => preview.taskId);
+        for (const taskId of taskIds)
+            state.queued.add(taskId);
+        const retryCandidate = {
+            taskIds,
+            previews,
+            attempts: nextActivatedRetry - 1,
+            activatedRetries: nextActivatedRetry,
+        };
+        this.enqueueActivatedRetryCandidate(ownerSessionId, state, retryCandidate);
+    }
+    enqueueActivatedRetryCandidate(ownerSessionId, state, retryCandidate) {
+        if (!state.inFlight && !state.batch) {
+            state.batch = retryCandidate;
+            this.retryBatch(ownerSessionId, state, retryCandidate);
+            return;
+        }
+        const delayMs = DELIVERY_RETRY_DELAYS_MS[retryCandidate.attempts] ??
+            nextRecoveryDelayMs(retryCandidate.recoveryDelayMs);
+        retryCandidate.attempts += 1;
+        retryCandidate.retryAtMs = Date.now() + delayMs;
+        state.cooling.push(retryCandidate);
+        if (!state.inFlight) {
+            this.scheduleNext(ownerSessionId, state);
+        }
+    }
+    async filterEligibleRetryPreviews(ownerSessionId, failedBatch) {
+        const reads = await Promise.all(failedBatch.taskIds.map(async (taskId) => ({
+            taskId,
+            outcome: await this.readTaskForRetry(taskId),
+        })));
+        if (closedHosts.has(this.host))
+            return [];
+        const eligibleIds = new Set();
+        for (const { taskId, outcome } of reads) {
+            // Transient store read errors must preserve the preview for retry rather than
+            // treating the task as deleted; formal delivery re-validates eligibility.
+            if (outcome.kind === 'error' ||
+                isEligibleDeliveryTask(this.host, ownerSessionId, outcome.task)) {
+                eligibleIds.add(taskId);
+            }
+        }
+        return failedBatch.previews.filter((preview) => eligibleIds.has(preview.taskId));
     }
     finishBatch(ownerSessionId, state, batch, result) {
         if (result === 'deferred') {
@@ -462,6 +574,17 @@ class LocalBackgroundTaskDeliveryScheduler {
             this.acknowledge(batch);
         state.batch = undefined;
         this.scheduleNext(ownerSessionId, state);
+        this.maybeWakeQueueAfterDelivery(ownerSessionId, state);
+    }
+    maybeWakeQueueAfterDelivery(ownerSessionId, state) {
+        if (state.pending.size > 0 || state.cooling.length > 0 || closedHosts.has(this.host))
+            return;
+        try {
+            this.host.wakeSessionQueueAfterDependencyRelease?.(ownerSessionId);
+        }
+        catch {
+            // Queue wake failures never invalidate completed background delivery.
+        }
     }
     deferBatch(ownerSessionId, state, batch) {
         // An attempted batch keeps its idempotency key because a failed response may hide an ACK.

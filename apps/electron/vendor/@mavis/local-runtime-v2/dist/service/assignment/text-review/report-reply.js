@@ -176,15 +176,19 @@ function renderTaskReportBody({ item, assignment, text, spaceName, assets }) {
         ...(userWords ? { userWords: safe(userWords) } : {}),
         criteria: (assignment.doneWhen ?? []).map((criterion) => safe(criterionText(criterion))),
         finalReply: reportReply(text, item.sessionId, assets.length === 0 ? REPORT_TEXT_ONLY_REPLY_TOKENS : REPORT_REPLY_TOKENS).map(safe),
-        ...reportFiles(assets),
+        ...reportFiles(assets, assignment.executorRuntimeId),
     });
 }
 /**
  * The round's files, grouped by the role the task declared once any of them carries one; the
  * rest are listed as unlabeled. A round that declared no role keeps the single list.
  */
-function reportFiles(assets) {
-    const paths = (role) => assets.filter((asset) => asset.role === role).map((asset) => escapeAssignmentData(asset.path));
+function reportFiles(assets, runtimeId) {
+    const paths = (role) => assets
+        .filter((asset) => asset.role === role)
+        .map(({ path }) => escapeAssignmentData(runtimeId?.startsWith('ssh-project:') && path.startsWith('/')
+        ? `${runtimeId}:${path}`
+        : path));
     if (!assets.some((asset) => asset.role))
         return { files: paths() };
     return { deliverables: paths('deliverable'), evidence: paths('evidence'), files: paths() };

@@ -7,8 +7,8 @@ const MAX_SESSIONS = 512;
 /**
  * Markers that exclusively appear in the opening persisted user message of an
  * uncompacted pre-split window (or an uncompacted window whose Turn 1 fell back
- * to inline mode). Periodic dynamic backoff blocks (`<async-audit>`,
- * `<media-output-reminder>`) are intentionally excluded.
+ * to inline mode). Periodic dynamic backoff blocks (`<media-output-reminder>`)
+ * are intentionally excluded.
  */
 const STRICT_LEGACY_START_MARKERS = [
     '\n  sessionRole: ',

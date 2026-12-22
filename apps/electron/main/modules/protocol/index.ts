@@ -11,14 +11,16 @@
  */
 import * as path from "path";
 import * as fs from "fs";
-import { protocol, app, session, net } from "electron";
+import { protocol, app, net } from "electron";
 import { getHotUpdateBootRenderer } from "../hotUpdate";
 import { handleLocalRuntimeRequest } from "../local-runtime";
 import { createDocumentPreviewArtifactRequestGuard, createDocumentPreviewProtocolHandler } from "../document-preview/artifact-protocol";
+import { registerDefaultSessionBeforeRequestGuard } from "./default-session-request-guard";
 import { sharedDocumentPreviewArtifactStore } from "../document-preview/artifact-store";
 import { enqueueElectronObservabilityEvent } from "../observability/outbox";
 import * as logger_1 from "../../utils/logger";
 import { PREVIEW_ARTIFACT_PROTOCOL_NAME_V1 } from "@mavis/shared/document-preview";
+import { GEN_UI_SANDBOX_SCHEME } from "@mavis/shared/gen-ui-sandbox";
 import { createPptxCoreRuntimeProtocolHandler } from "../document-preview/pptx-core/runtime-protocol";
 import { DOMAIN_URL } from "../../config/constants";
 import { routeProjectRuntimeMediaRequest } from "./project-runtime-media";
@@ -40,6 +42,7 @@ export function registerProtocolScheme() {
                 supportFetchAPI: true,
                 corsEnabled: true,
                 stream: true,
+                codeCache: true,
                 // Packaged pages use app://; extensions need an explicit scheme grant.
                 ...(isDeveloperBuildEligible({
                     isDev: isDev,
@@ -83,6 +86,11 @@ export function registerProtocolScheme() {
                 corsEnabled: true,
                 stream: true,
             },
+        },
+        {
+            // GenUI sandboxes: standard + secure so pages get a real origin and CDN redirects land in-scheme.
+            scheme: GEN_UI_SANDBOX_SCHEME,
+            privileges: { standard: true, secure: true, corsEnabled: true },
         },
     ]);
 }
@@ -152,10 +160,20 @@ function defaultDocumentPreviewProtocolOptions() {
 export function setupDocumentPreviewProtocolHandler(options = defaultDocumentPreviewProtocolOptions()) {
     if (documentPreviewProtocolRegistered)
         return;
-    session.defaultSession.webRequest.onBeforeRequest({ urls: [`${PREVIEW_ARTIFACT_PROTOCOL_NAME_V1}://preview/artifact/*`] }, createDocumentPreviewArtifactRequestGuard({
+    const artifactPrefix = `${PREVIEW_ARTIFACT_PROTOCOL_NAME_V1}://preview/artifact/`;
+    const guard = createDocumentPreviewArtifactRequestGuard({
         ...options,
         onGuardHit: createDocumentPreviewGuardHitReporter(),
-    }));
+    });
+    registerDefaultSessionBeforeRequestGuard('document-preview', (details) => {
+        if (!details.url.startsWith(artifactPrefix))
+            return null;
+        let decision = {};
+        guard(details, (next) => {
+            decision = next;
+        });
+        return decision;
+    });
     protocol.handle(PREVIEW_ARTIFACT_PROTOCOL_NAME_V1, createDocumentPreviewProtocolHandler(options));
     documentPreviewProtocolRegistered = true;
 }

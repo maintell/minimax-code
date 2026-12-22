@@ -62,16 +62,16 @@ function historyAbnormalKind(event) {
         return 'restart';
     return undefined;
 }
-/** A closed task's state and the tokens it recorded, if any; undefined for other events. */
+/** A closed task's state and the incremental tokens it recorded, if any; undefined for other events. */
 function historyClosedTask(event) {
     if (event.type !== 'task.closed')
         return undefined;
     const state = known(TASK_CLOSE_STATES, event.payload.state) ?? 'other';
-    const tokens = event.payload.totalTokens;
+    const rawTokens = event.payload.tokenDelta !== undefined ? event.payload.tokenDelta : event.payload.totalTokens;
     // Tasks closed before the history recorded tokens close without them.
-    if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0)
+    if (typeof rawTokens !== 'number' || !Number.isFinite(rawTokens) || rawTokens < 0)
         return { state };
-    return { state, tokens };
+    return { state, tokens: rawTokens };
 }
 /** Counts what one history write recorded for Bunny's tasks. A metric never fails the write. */
 function countAssignmentHistory(metrics, events) {

@@ -27,6 +27,7 @@ export const ASSIGNMENT_TASK_WRITE_REVIEW = {
     resumeReview: 'runtime',
     startVerdictReview: 'runtime',
     claimVerdict: 'runtime',
+    updateRemoteState: 'runtime',
     abandonVerdictReview: 'runtime',
     appendEvent: 'runtime',
     deleteForSession: 'runtime',

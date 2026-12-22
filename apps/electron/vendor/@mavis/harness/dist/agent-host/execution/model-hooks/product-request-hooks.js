@@ -1,12 +1,16 @@
 import { describeUnknownError } from '../turn-execution-policy.js';
 import { isOutputLimitCutOffResponse } from './output-limit-cut-off.js';
-const NO_PRODUCT_HOOKS = { beforeLlmCall: [], afterLlmCall: [] };
+const NO_PRODUCT_HOOKS = {
+    beforeLlmCall: [],
+    afterLlmCall: [],
+    onHistoryChanged: [],
+    onLlmCallPrepared: [],
+};
 /**
  * The product's hooks for one Turn, each held to its contract: of a request hook only a tail
- * `appendMessage` that fits the final request is kept, of a response hook only a `followUp` on a
- * final response. Any other decision, an append that does not fit, a hook that throws and a
- * factory that throws all leave the Turn as it was, so a product hook can neither fail nor reshape
- * a request or a response. Without the final-request admission none is installed.
+ * `appendMessage` (or `before-current-user` on `phase === 'initial'`) that fits the final request
+ * is kept, of a response hook only a `followUp` on a final response, and history / prepared
+ * observers and close callbacks isolate errors. Without the final-request admission none is installed.
  */
 export function createProductRequestHooks(options, turn) {
     const factory = options.productRequestHooks;
@@ -25,16 +29,49 @@ export function createProductRequestHooks(options, turn) {
         });
         return NO_PRODUCT_HOOKS;
     }
+    const close = hooks.close
+        ? () => {
+            try {
+                hooks.close?.();
+            }
+            catch (error) {
+                log(options.logger, 'warn', 'product hook cleanup failed', {
+                    ...fields,
+                    error: describeUnknownError(error),
+                });
+            }
+        }
+        : undefined;
     return {
         beforeLlmCall: (hooks.beforeLlmCall ?? []).map((hook) => guardRequestHook(options, fields, canAppend, hook)),
         afterLlmCall: (hooks.afterLlmCall ?? []).map((hook) => guardResponseHook(options, fields, hook)),
+        onHistoryChanged: (hooks.onHistoryChanged ?? []).map((hook) => guardHistoryHook(options, fields, hook)),
+        onLlmCallPrepared: (hooks.onLlmCallPrepared ?? []).map((hook) => guardPreparedHook(options, fields, hook)),
+        ...(close ? { close } : {}),
+    };
+}
+function guardPreparedHook(options, fields, hook) {
+    return async (input) => {
+        try {
+            return await hook(input);
+        }
+        catch (error) {
+            log(options.logger, 'warn', 'product prepared hook failed', {
+                ...fields,
+                error: describeUnknownError(error),
+            });
+            return undefined;
+        }
     };
 }
 function guardRequestHook(options, fields, canAppend, hook) {
     return async (input) => {
         try {
             const decision = await hook(input);
-            if (!decision || decision.type !== 'appendMessage' || decision.placement !== undefined) {
+            const validPlacement = decision?.type === 'appendMessage' &&
+                (decision.placement === undefined ||
+                    (decision.placement === 'before-current-user' && input.phase === 'initial'));
+            if (!decision || decision.type !== 'appendMessage' || !validPlacement) {
                 return undefined;
             }
             if (!canAppend(input, decision.message)) {
@@ -53,6 +90,19 @@ function guardRequestHook(options, fields, canAppend, hook) {
                 error: describeUnknownError(error),
             });
             return undefined;
+        }
+    };
+}
+function guardHistoryHook(options, fields, hook) {
+    return async (change) => {
+        try {
+            await hook(change);
+        }
+        catch (error) {
+            log(options.logger, 'warn', 'product history hook failed', {
+                ...fields,
+                error: describeUnknownError(error),
+            });
         }
     };
 }

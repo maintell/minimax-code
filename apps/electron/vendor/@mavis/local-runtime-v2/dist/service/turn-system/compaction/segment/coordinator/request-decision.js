@@ -34,7 +34,7 @@ export class SegmentRequestDecision {
         const snapshot = { systemPrompt: input.systemPrompt ?? '', tools: input.tools ?? [] };
         const budget = this.core.budget(route, snapshot);
         const decision = { sessionId, turnId, input, route, snapshot, budget, hooks };
-        const tokens = this.core.measure(input.model, input.messages, snapshot);
+        const tokens = this.core.measure(input.model, input.messages, snapshot, sessionId);
         if (tokens <= budget.hardLine)
             return { kind: 'continue' };
         const trigger = input.phase === 'iteration' ? 'mid_turn_hard_line' : 'hard_line';
@@ -213,7 +213,7 @@ export class SegmentRequestDecision {
         const { current, generated: ready } = pending;
         if (!pending.external)
             await writeExternalState({ ports: this.core.ports, sessionId, generated: ready });
-        const before = this.core.footprint(route.model, current.records.map((record) => record.message), snapshot);
+        const activeBefore = this.core.activeFootprint(route.model, current.records.map((record) => record.message), snapshot, sessionId);
         const applied = await buildCommitCandidate({
             ports: this.core.ports,
             sessionId,
@@ -221,7 +221,7 @@ export class SegmentRequestDecision {
             active: current.records,
             budget: decision.budget,
             counter: this.core.counter,
-            tokensBefore: before.inputTokens,
+            tokensBefore: activeBefore.trigger.inputTokens,
             nowMs: this.core.now(),
             formatTime: (ms) => this.core.formatTime(ms),
             runningTurnId: turnId,
@@ -246,7 +246,7 @@ export class SegmentRequestDecision {
             snapshot,
             background: false,
             limit: decision.budget.hardLine,
-            currentTokens: before.inputTokens,
+            activeBefore,
         });
         // The answer arrived and its result does not fit: the failure's trace still says what it cost.
         if (prepared.kind !== 'ready') {
@@ -258,7 +258,7 @@ export class SegmentRequestDecision {
             active: current.records,
             activeTailStart: pending.activeTailStart,
             segmentId: current.segmentId,
-            before,
+            before: activeBefore.local,
             afterCommit: async () => {
                 await prepared.commit.afterCommit();
                 await this.commits.storeMedia(sessionId, ready);

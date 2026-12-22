@@ -1,6 +1,19 @@
 import { isTrustedBuiltinCreationSource, toAgentRequestRef, } from '@mavis/agent-tools/desktop/subagent-roles';
 import { resolveCanonicalCapabilities, } from '../../builtin/catalog.js';
 import { DEFAULT_AGENT_SURFACE_FLAGS, } from '../../contracts.js';
+function bunnyRenderSwitches(input) {
+    return {
+        ...(input.bunnyHelperAgents === true ? { bunnyHelperAgents: true } : {}),
+        ...(input.bunnyMemory === true ? { bunnyMemory: true } : {}),
+        ...(input.bunnyVerdictGate === true ? { bunnyVerdictGate: true } : {}),
+        ...(input.bunnyNonZhLocale === true ? { bunnyNonZhLocale: true } : {}),
+    };
+}
+function isPromptMemoryEnabled(context) {
+    return (context.memoryReadAgentNames.length > 0 &&
+        context.surface !== 'task-child' &&
+        context.input.memoryEnabled === true);
+}
 export function toBuiltinRenderInput(context, resolveLocale) {
     const { input } = context;
     return {
@@ -13,11 +26,9 @@ export function toBuiltinRenderInput(context, resolveLocale) {
         locale: input.locale ?? resolveLocale(),
         promptChannel: input.promptChannel ?? 'online',
         capabilities: context.capabilities,
-        memoryEnabled: input.memoryEnabled,
+        memoryEnabled: isPromptMemoryEnabled(context),
         cronEnabled: input.cronEnabled,
-        ...(input.bunnyHelperAgents === true ? { bunnyHelperAgents: true } : {}),
-        ...(input.bunnyMemory === true ? { bunnyMemory: true } : {}),
-        ...(input.bunnyVerdictGate === true ? { bunnyVerdictGate: true } : {}),
+        ...bunnyRenderSwitches(input),
         ...(input.inlineActions === true ? { inlineActions: true } : {}),
         ...(input.dataDirToken === undefined ? {} : { dataDirToken: input.dataDirToken }),
     };

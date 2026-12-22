@@ -50,7 +50,6 @@ export const SYSTEM_PROMPT_REMINDER_SOURCES = [
     { id: 'memorySummaryUpdate', group: 'memory', tag: '<memory_summary_update>' },
     { id: 'dailyMemoryUpdate', group: 'memory', tag: '<daily_memory_update>' },
     { id: 'mediaOutputReminder', group: 'output', tag: '<media-output-reminder>' },
-    { id: 'asyncAudit', group: 'output', tag: '<async-audit>' },
     { id: 'secretEnvReminder', group: 'output', tag: '<secret-env>' },
     { id: 'deferred-tool-catalog', group: 'catalog', tag: '<deferred-tool-catalog>' },
     { id: 'plugin-agents', group: 'catalog', tag: '<plugin-agents>' },

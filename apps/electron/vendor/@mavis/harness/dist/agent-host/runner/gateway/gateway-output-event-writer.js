@@ -24,9 +24,16 @@ export class GatewayOutputEventWriter {
     deliveryFailure;
     ptcParentIds = new Set();
     ptcChildObserved = false;
+    sliceStartedAtMs;
+    sliceEvents = 0;
+    sliceResetScheduled = false;
+    nowMs;
+    yieldToLoop;
     constructor(inner, options = {}) {
         this.inner = inner;
         this.options = options;
+        this.nowMs = options.nowMs ?? (() => performance.now());
+        this.yieldToLoop = options.yieldToLoop ?? yieldToEventLoop;
     }
     /** 最近一条 assistant 消息已经显示出去的内容（用户中止时落库用）。 */
     getApprovedPartial() {
@@ -84,8 +91,35 @@ export class GatewayOutputEventWriter {
     async appendEvents(events) {
         for (const event of events) {
             await this.pushRuntime(event);
-            await yieldToEventLoop();
+            await this.maybeYieldToEventLoop();
         }
+    }
+    async maybeYieldToEventLoop() {
+        const now = this.nowMs();
+        if (this.sliceStartedAtMs === undefined) {
+            this.sliceStartedAtMs = now;
+            this.sliceEvents = 0;
+            this.scheduleSliceReset();
+        }
+        this.sliceEvents += 1;
+        // Coalesce microtask bursts within an 8ms slice (capped at 64 events for subscriber
+        // ring backpressure) so heavy TUI frames cannot stall message_end on every single delta.
+        if (this.sliceEvents >= 64 || now - this.sliceStartedAtMs >= 8) {
+            this.sliceStartedAtMs = undefined;
+            this.sliceEvents = 0;
+            await this.yieldToLoop();
+        }
+    }
+    scheduleSliceReset() {
+        if (this.sliceResetScheduled)
+            return;
+        this.sliceResetScheduled = true;
+        const handle = setImmediate(() => {
+            this.sliceResetScheduled = false;
+            this.sliceStartedAtMs = undefined;
+            this.sliceEvents = 0;
+        });
+        handle.unref?.();
     }
     async drain() {
         await this.deliveryTail;

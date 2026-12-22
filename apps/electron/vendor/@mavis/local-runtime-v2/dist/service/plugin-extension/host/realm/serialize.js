@@ -1,6 +1,6 @@
-import { checkRenderTreeLimits, checkSvgContract, isHandle, svgSourcePropFault, } from '@mavis/shared/plugin-extension';
+import { checkRenderTreeLimits, checkSvgContract, isHandle, ISLAND_LIMITS, svgSourcePropFault, } from '@mavis/shared/plugin-extension';
 import { createExtensionDiagnostic } from '../../sdk/diagnostics.js';
-import { callbackProps, errorPlaceholder } from '../render/tree-guard.js';
+import { callbackProps, errorPlaceholder, forgedIsland, } from '../render/tree-guard.js';
 /** The hook's whole answer is refused; `wire` is the failure its layer reports. */
 export class AnswerRefused extends Error {
     wire;
@@ -14,7 +14,7 @@ class InvalidSubtree extends Error {
 class TreeTooLarge extends Error {
 }
 export function serializeOutput(value, scope) {
-    const state = { scope, own: new Set(), nodes: 0 };
+    const state = { scope, own: new Set(), ownIslands: [], nodes: 0 };
     let tree;
     try {
         tree = Array.isArray(value) ? childNodes(value, 1, state) : rootNode(value, state);
@@ -25,6 +25,7 @@ export function serializeOutput(value, scope) {
         return {
             tree: errorPlaceholder(scope.pluginId, error.message),
             own: [],
+            ownIslands: [],
             limitExceeded: error.message,
         };
     }
@@ -34,10 +35,11 @@ export function serializeOutput(value, scope) {
         return {
             tree: errorPlaceholder(scope.pluginId, message),
             own: [],
+            ownIslands: [],
             limitExceeded: message,
         };
     }
-    return { tree, own: [...state.own] };
+    return { tree, own: [...state.own], ownIslands: state.ownIslands };
 }
 function rootNode(value, state) {
     const nodes = childNodes([value], 1, state);
@@ -80,9 +82,14 @@ function countNode(state) {
 function elementNode(value, depth, state) {
     if (depth > state.scope.limits.maxDepth)
         throw new TreeTooLarge('tree exceeds depth limit');
-    const type = value.type;
-    if (type === 'host')
+    if (value.type === 'host')
         return { type: 'host' };
+    if (value.type === 'Island')
+        return islandNode(value, state);
+    return catalogNode(value, depth, state);
+}
+function catalogNode(value, depth, state) {
+    const type = value.type;
     try {
         if (typeof type !== 'string')
             throw new InvalidSubtree('element without a type');
@@ -130,6 +137,54 @@ function checkDrawing(type, source, svgScene) {
         refused: true,
     });
 }
+/**
+ * An `<Island>`: one this realm built gets `plugin` (and enters `ownIslands`); one of another plugin
+ * (or, on `above-prompt-list`, this plugin's Step 1 row Island) arriving through `next` keeps its
+ * fields, which the main thread checks came from `next`. Anything else becomes a placeholder
+ * Island with no `incarnation`, which the renderer draws as a fallback. No Island leaves the Worker
+ * with an `incarnation`: only the host issues one.
+ */
+function islandNode(value, state) {
+    const { pluginId } = state.scope;
+    const key = typeof value.key === 'string' ? value.key : '';
+    if (key.length < 1 || key.length > ISLAND_LIMITS.maxKeyLength)
+        return forgedIsland(pluginId, key);
+    const props = islandProps(value.props, state);
+    if (!props)
+        return forgedIsland(pluginId, key);
+    const { module } = props;
+    if (typeof module !== 'string' || module.length === 0)
+        return forgedIsland(pluginId, key);
+    if (state.scope.isOwnIsland(value)) {
+        state.ownIslands.push({ plugin: pluginId, key, module });
+        return { type: 'Island', key, props: { ...props, plugin: pluginId } };
+    }
+    return passesThrough(props.plugin, state.scope)
+        ? { type: 'Island', key, props }
+        : forgedIsland(pluginId, key);
+}
+/** An Island's props as JSON without an `incarnation`; `undefined` when they are no JSON object. */
+function islandProps(props, state) {
+    try {
+        const out = elementProps('Island', props, state);
+        delete out.incarnation;
+        return out;
+    }
+    catch (error) {
+        if (!(error instanceof InvalidSubtree))
+            throw error;
+        return undefined;
+    }
+}
+/**
+ * An Island this realm did not build keeps its fields only when it is another plugin's, or (on
+ * `above-prompt-list`) this plugin's Step 1 row Island arriving through `next`.
+ */
+function passesThrough(plugin, scope) {
+    if (typeof plugin !== 'string' || plugin === '')
+        return false;
+    return plugin !== scope.pluginId || scope.allowOwnWireHandles === true;
+}
 function elementProps(type, props, state) {
     if (props === undefined || props === null)
         return {};
@@ -156,7 +211,8 @@ function handleProp(type, name, prop, state) {
         // Another plugin's handle, or (on `above-prompt-list`) this plugin's own Step 1 row handle
         // arriving through `next`. It is not this call's `own`: the main thread checks it came from
         // this layer's `next`.
-        if (isHandle(prop) && (prop.plugin !== state.scope.pluginId || state.scope.allowOwnWireHandles)) {
+        if (isHandle(prop) &&
+            (prop.plugin !== state.scope.pluginId || state.scope.allowOwnWireHandles)) {
             return { plugin: prop.plugin, handle: prop.handle };
         }
     }

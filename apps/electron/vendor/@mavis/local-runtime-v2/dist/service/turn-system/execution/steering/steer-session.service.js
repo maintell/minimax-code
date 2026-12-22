@@ -293,6 +293,11 @@ function bufferedSteeringMessage(input) {
                         ...(member.message.quotedMessage
                             ? { quotedMessage: member.message.quotedMessage }
                             : {}),
+                        ...(member.message.genUi
+                            ? {
+                                genUi: structuredClone(member.message.genUi),
+                            }
+                            : {}),
                     },
                     genuineUserQueryText: resolveGenuineUserQueryText({
                         input: { text: member.message.content },

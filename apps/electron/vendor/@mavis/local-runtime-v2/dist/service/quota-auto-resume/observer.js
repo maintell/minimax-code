@@ -4,8 +4,7 @@ import { quotaAutoResumeTurnKey as turnKey } from './contracts.js';
 /**
  * Bridges AgentHost Turn facts to the auto-resume owner: a started Turn means
  * the user is attending the Session again, and a terminal Turn carries the
- * product quota code the settlement needs. The quota fact is kept here because
- * the settlement hook only receives the Turn's terminal status.
+ * product quota code the settlement needs.
  */
 export class QuotaAutoResumeTurnObserver {
     service;
@@ -30,6 +29,10 @@ export class QuotaAutoResumeTurnObserver {
         settle: async (input) => {
             const quotaExceeded = this.quotaFailures.delete(turnKey(input));
             await this.guard(() => this.service.settleTurn({ ...input, quotaExceeded }));
+        },
+        abandon: async (input) => {
+            this.quotaFailures.delete(turnKey(input));
+            await this.guard(() => this.service.abandonTurn(input));
         },
     };
     async guard(run) {

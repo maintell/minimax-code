@@ -42,6 +42,7 @@ export function createRuntimeNormalExtensions(input) {
     });
     const recommendation = composeDesktopPluginRecommendation({
         ...(input.options.runtimeOwnerKind ? { runtimeOwnerKind: input.options.runtimeOwnerKind } : {}),
+        ...(input.options.peerRuntimeHost ? { peerRuntimeHost: input.options.peerRuntimeHost } : {}),
         plugins: input.plugin.plugin,
         questionnaires: input.options.compatibility.questionnaires,
         sessions: input.sessions,

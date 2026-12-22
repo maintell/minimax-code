@@ -8,11 +8,15 @@ import { RespDataType } from '@mavis/agent-core/protocol/agent-message';
 import { RUNTIME_EVENT_SCHEMA, RuntimeEventStatus, RuntimeEventType } from '@mavis/protocol';
 import { turnYieldRunOptions } from '../execution/turn-execution-policy.js';
 import { forwardAbortSignals } from '../turn-yield/abort-forwarding.js';
+import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
+import { nonCoordinatorBunnyToolRefusal } from './policy/mavis-moved-refusal.js';
 import { deriveLocalTurnRuntimeOutcome } from './turn-outcome.js';
-export function missingTurnToolMessage(toolName, childTools) {
+export function missingTurnToolMessage(toolName, childTools, coordination) {
     if (!childTools && toolName === 'run_code')
         return 'run_code is disabled for this turn. Use the current native tool catalog.';
-    return undefined;
+    if (isCoordinatorAgent(coordination))
+        return undefined;
+    return nonCoordinatorBunnyToolRefusal(toolName);
 }
 export function isTerminalStatus(event) {
     if (event.type !== RuntimeEventType.SESSION_STATUS)

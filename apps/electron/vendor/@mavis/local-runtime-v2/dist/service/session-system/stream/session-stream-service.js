@@ -35,6 +35,8 @@ function parseJson(text) {
 function isParentExecutionFact(value, sessionId) {
     return parseSubagentExecutionFact(value)?.parent_session_id === sessionId;
 }
+const IDLE_SESSION_RING_TTL_MS = 10 * 60_000;
+const MAX_IDLE_SESSION_RINGS = 8;
 export class SessionStreamService {
     options;
     states = new Map();
@@ -44,13 +46,16 @@ export class SessionStreamService {
         this.nowMs = options.nowMs ?? (() => Date.now());
     }
     write(input) {
+        const now = this.nowMs();
+        this.evictIdleStates(now);
         const state = this.state(input.sessionId);
+        state.lastActiveAtMs = now;
         const value = {
             identity: input.identity,
             sessionId: input.sessionId,
             kind: input.kind,
             data: input.data,
-            createdAtMs: input.createdAtMs ?? this.nowMs(),
+            createdAtMs: input.createdAtMs ?? now,
             ...(input.turnId ? { turnId: input.turnId } : {}),
             ...(input.sessionEventType ? { sessionEventType: input.sessionEventType } : {}),
             ...(input.messageActionDeltas ? { messageActionDeltas: input.messageActionDeltas } : {}),
@@ -123,10 +128,33 @@ export class SessionStreamService {
         });
         this.states.clear();
     }
+    evictIdleStates(now) {
+        const idleRings = [];
+        for (const st of this.states.values()) {
+            if (st.reservationCount > 0 || st.subscribers.size > 0 || st.ring.retainedByteSize === 0) {
+                continue;
+            }
+            if (now - st.lastActiveAtMs >= IDLE_SESSION_RING_TTL_MS) {
+                st.ring.evictAll();
+            }
+            else {
+                idleRings.push({ state: st, lastActiveAtMs: st.lastActiveAtMs });
+            }
+        }
+        if (idleRings.length > MAX_IDLE_SESSION_RINGS) {
+            idleRings.sort((a, b) => a.lastActiveAtMs - b.lastActiveAtMs);
+            const excessCount = idleRings.length - MAX_IDLE_SESSION_RINGS;
+            for (const item of idleRings.slice(0, excessCount)) {
+                item.state.ring.evictAll();
+            }
+        }
+    }
     state(sessionId) {
         const existing = this.states.get(sessionId);
-        if (existing)
+        if (existing) {
+            existing.lastActiveAtMs = this.nowMs();
             return existing;
+        }
         const retention = new SessionFrameRetention();
         const created = {
             ring: new BoundedRing({
@@ -138,6 +166,7 @@ export class SessionStreamService {
             measure: this.options.ring?.measure ?? measureValue,
             hasFrames: false,
             reservationCount: 0,
+            lastActiveAtMs: this.nowMs(),
             deleted: false,
         };
         this.states.set(sessionId, created);

@@ -65,14 +65,31 @@ export function bindMiniAppCreationReconcile(bridge, launchpad) {
         throw new Error('Electron Runtime composed without the Mini App Launchpad application');
     bridge.bind((sessionId) => launchpad.reconcileSession(sessionId));
 }
-/** The uninstall is already committed: every cleanup runs and logs its own failure. */
-export async function releaseUninstalledMiniApp(input, logger, pluginName, autostart) {
+/** Best-effort cleanup of a Mini App's quota auto-resume plans on stop, disable or uninstall. */
+async function releaseInactiveMiniAppQuotaAutoResume(input, logger, pluginName, reason) {
     try {
-        await input.quotaAutoResume?.service.forgetMiniApp(pluginName);
+        if (reason === 'miniapp-uninstalled') {
+            await input.quotaAutoResume?.service.forgetMiniApp(pluginName);
+        }
+        else {
+            await input.quotaAutoResume?.service.forgetMiniApp(pluginName, reason);
+        }
     }
     catch (error) {
-        logger.warn({ pluginName, error: error instanceof Error ? error.message : String(error) }, 'Mini App uninstall could not stop quota auto-resume');
+        logger.warn({ pluginName, reason, error: error instanceof Error ? error.message : String(error) }, 'Mini App release could not stop quota auto-resume');
     }
+}
+/** Plugin service callbacks that release Mini App state on uninstall, disable and explicit stop. */
+export function createMiniAppLifecycleCallbacks(input, logger, getAutostart) {
+    return {
+        onMiniAppUninstalled: (pluginName) => releaseUninstalledMiniApp(input, logger, pluginName, getAutostart()),
+        onMiniAppDisabled: (pluginName) => releaseInactiveMiniAppQuotaAutoResume(input, logger, pluginName, 'miniapp-disabled'),
+        onMiniAppStopped: (pluginName) => releaseInactiveMiniAppQuotaAutoResume(input, logger, pluginName, 'miniapp-stopped'),
+    };
+}
+/** The uninstall is already committed: every cleanup runs and logs its own failure. */
+async function releaseUninstalledMiniApp(input, logger, pluginName, autostart) {
+    await releaseInactiveMiniAppQuotaAutoResume(input, logger, pluginName, 'miniapp-uninstalled');
     try {
         autostart?.forget(pluginName);
     }

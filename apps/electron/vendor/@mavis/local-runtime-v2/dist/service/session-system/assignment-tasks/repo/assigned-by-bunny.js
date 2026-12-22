@@ -1,6 +1,6 @@
 import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
-import { eq, inArray, sql } from 'drizzle-orm';
-import { bunnyAssignmentTasks } from '../../../../infra/db/schema/bunny-store.js';
+import { eq, inArray, isNotNull, sql } from 'drizzle-orm';
+import { bunnyAssignmentTasks, bunnySpaces, bunnySpaceSessions, } from '../../../../infra/db/schema/bunny-store.js';
 import { sessions } from '../../../../infra/db/schema/sessions.js';
 const ID_CHUNK = 500;
 /**
@@ -45,6 +45,22 @@ export function readAssignerBySession(db, sessionIds) {
  * assigned ids there ({@link readBunnyAssignedSessionIds}) and hands them over
  * as one JSON array parameter.
  */
+export function readDeletedSpaceTaskSessionIds(db) {
+    const deletedSpaces = new Set(db
+        .select({ id: bunnySpaces.id })
+        .from(bunnySpaces)
+        .where(isNotNull(bunnySpaces.deletedAtMs))
+        .all()
+        .map((row) => row.id));
+    if (deletedSpaces.size === 0)
+        return new Set();
+    return new Set(db
+        .select({ sessionId: bunnySpaceSessions.sessionId, spaceId: bunnySpaceSessions.spaceId })
+        .from(bunnySpaceSessions)
+        .all()
+        .filter((row) => deletedSpaces.has(row.spaceId))
+        .map((row) => row.sessionId));
+}
 export function assignedByBunnyCondition(bunnyAssignedSessionIds) {
     return sql `${sessions.sessionId} in (select value from json_each(${JSON.stringify(bunnyAssignedSessionIds)}))`;
 }

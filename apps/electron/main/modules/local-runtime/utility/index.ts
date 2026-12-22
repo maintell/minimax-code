@@ -347,6 +347,7 @@ function getManager() {
         getRunawayGuardConfig: () => hooks?.getRunawayGuardConfig?.() ?? {},
         getAccountHoldPolicy: () => hooks?.getAccountHoldPolicy?.() ?? {},
         getPromptSuggestionPolicy: () => hooks?.getPromptSuggestionPolicy?.() ?? {},
+        getGenUiPolicy: () => hooks?.getGenUiPolicy?.() ?? {},
         getAdvisorPolicy: () => hooks?.getAdvisorPolicy?.() ?? {},
         getBunnyPolicy: () => hooks?.getBunnyPolicy?.(),
         getToolResultCompactionConfig: () => hooks?.getToolResultCompactionConfig?.() ?? {},
@@ -496,6 +497,11 @@ export async function proposeUtilityPptEdits(input, signal) {
         throw new Error('proposal_failed');
     return getManager().proposePptEdits(input, signal);
 }
+export async function hasUtilityUserPptxReference(sessionId, filePath) {
+    if (isUtilityRuntimeStartBlocked())
+        return false;
+    return getManager().hasUserPptxReference(sessionId, filePath);
+}
 export async function listUtilityPptArtifacts(sessionId) {
     if (isUtilityRuntimeStartBlocked())
         throw new Error('PPT preview runtime unavailable');
@@ -543,6 +549,10 @@ async function reportMiniAppAttention(snapshot) {
 export async function runUtilityMiniAppAgent(input, options) {
     assertMiniAppRuntimeStartable();
     return getManager().runMiniAppAgent(input, options);
+}
+export async function sessionRunUtilityMiniAppAgent(input, options) {
+    assertMiniAppRuntimeStartable();
+    return getManager().sessionRunMiniAppAgent(input, options);
 }
 export async function replyUtilityMiniAppAgent(input) {
     assertMiniAppRuntimeStartable();
@@ -702,6 +712,9 @@ export function setUtilityRuntimeAccountHoldPolicy(policy) {
 }
 export function setUtilityRuntimePromptSuggestionPolicy(policy) {
     manager?.setPromptSuggestionPolicy(policy);
+}
+export function setUtilityRuntimeGenUiPolicy(policy) {
+    manager?.setGenUiPolicy(policy);
 }
 export function setUtilityRuntimeAdvisorPolicy(policy) {
     manager?.setAdvisorPolicy(policy);

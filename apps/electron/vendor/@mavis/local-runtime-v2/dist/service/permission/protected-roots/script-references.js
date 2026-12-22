@@ -3,9 +3,9 @@ import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { splitCommand, splitShellSourceSegments } from '@mavis/permission';
-import { isWindowsWriteOrDeleteCommand, readPowerShellPathVariables, readWindowsCopyOrMoveOperands, readWindowsWriteTargets, resolveWindowsTargets, } from '../decision/windows/write-targets.js';
+import { isRecursiveWindowsWriteCommand, isWindowsWriteOrDeleteCommand, parseWindowsDeleteTargets, readPowerShellPathVariables, readWindowsCopyOrMoveOperands, readWindowsWriteTargets, resolveWindowsTargets, } from '../decision/windows/write-targets.js';
 import { readWindowsRedirectionTargets } from '../decision/windows/command-surfaces.js';
-import { bashWritesInside, literalCdTargets } from './bash-write-targets.js';
+import { bashWritesInside, deriveCopySourceLeaf, directoryHoldsProtectedPolicy, isExistingDirectory, isExistingRegularFile, isXcopyDirectoryContentSource, literalCdTargets, } from './bash-write-targets.js';
 import { canonicalPath, isInside } from './canonical-paths.js';
 const MAX_SCRIPT_FILES = 8;
 /** Agent-written scripts are small; large tools are not read. */
@@ -174,23 +174,21 @@ export async function scriptWritesInside(directory, session, request, protects) 
             ...powerShellLocations(code, sessionBases, home),
         ])),
     ];
-    const scoped = withWorkingDirectories(names, cdTargets);
+    // A script named relative to the Session workspace or a directory the command cd's into resolves from there.
+    const bases = [...new Set([...sessionBases, ...cdTargets])];
+    const scoped = withWorkingDirectories(names, bases);
     if (outerWritesInside(outer, scoped, sessionBases))
         return true;
-    // A script named relative to a directory the command cd's into is read from there too.
-    const bases = [...sessionBases, ...cdTargets];
     // Code run through a wrapper (bash -c, pwsh -Command) can run a script too.
     const scripts = await executedScriptTexts([command, ...bodies], bases, home);
     return (bodies.some((code) => (writesFiles(code) &&
         (namesProtectedPath(code, names) || namesRelativeLiteral(code, scoped))) ||
         sweeps(code, scoped)) || scripts.some((script) => scriptFileWritesInside(script, scoped, bases)));
 }
-/** The names, with the directories a command cd's into in the protected directory or above it. */
-function withWorkingDirectories(names, cdTargets) {
-    const inside = cdTargets
-        .map(canonicalPath)
-        .filter((target) => isInside(names.root, target) || isInside(target, names.root));
-    return inside.length > 0 ? { ...names, workingDirectories: inside } : names;
+/** The names, with the Session and `cd` working directories relative paths resolve from. */
+function withWorkingDirectories(names, workingDirs) {
+    const canonicalDirs = [...new Set(workingDirs.map(canonicalPath))];
+    return canonicalDirs.length > 0 ? { ...names, workingDirectories: canonicalDirs } : names;
 }
 /**
  * A script an interpreter runs: shell scripts are parsed like the command
@@ -200,7 +198,10 @@ function withWorkingDirectories(names, cdTargets) {
 function scriptFileWritesInside({ text, file }, names, bases) {
     if (/\.(?:sh|bash|zsh)$/i.test(file) &&
         (bashWritesInside(names.root, bases, { command: text }, names.protects) ||
-            sweeps(text, withWorkingDirectories(names, literalCdTargets(text, bases, homedir()))))) {
+            sweeps(text, withWorkingDirectories(names, [
+                ...(names.workingDirectories ?? []),
+                ...literalCdTargets(text, bases, homedir()),
+            ])))) {
         return true;
     }
     const writes = writesFiles(text) || (/\.(?:bat|cmd)$/i.test(file) && BATCH_WRITE.test(text));
@@ -233,10 +234,13 @@ function outerWritesInside(outer, names, bases) {
  * loop, so editing a copy made earlier in the command does not.
  */
 function sweeps(text, names) {
-    const named = (part) => namesProtectedPath(part, names, { directories: true });
-    return (shellStatements(text).some((statement) => writesFiles(statement) && named(statement)) ||
-        shellPipelines(text).some((pipeline) => (writesFiles(pipeline) && named(pipeline)) ||
-            (shellSweep(pipeline) && (named(pipeline) || namesRelativePath(pipeline, names)))));
+    const named = (part, policyContainers) => namesProtectedPath(part, names, { directories: true, policyContainers });
+    return (shellStatements(text).some((statement) => writesFiles(statement) && named(statement, isCompoundSweepStatement(statement))) ||
+        shellPipelines(text).some((pipeline) => (writesFiles(pipeline) && named(pipeline, isCompoundSweepStatement(pipeline))) ||
+            (shellSweep(pipeline) && (named(pipeline, true) || namesRelativePath(pipeline, names)))));
+}
+function isCompoundSweepStatement(text) {
+    return /[|{}]|\b(?:foreach|for|while)\b/i.test(text);
 }
 /** An in-place edit, or a loop that deletes or moves each file it walks. */
 function shellSweep(pipeline) {
@@ -251,18 +255,18 @@ function namesRelativePath(pipeline, names) {
     const tokens = [...pipeline.matchAll(/'([^']*)'|"([^"]*)"|([^\s;|&]+)/g)].map((match) => match[1] ?? match[2] ?? match[3] ?? '');
     return tokens.some((token) => relativeReaches(token, names, false));
 }
-/** A quoted relative path in interpreter code, as in open('runtime-state.sqlite', 'w') after a cd. */
+/** A quoted relative path in interpreter code, as in open('../permission.json', 'w'). */
 function namesRelativeLiteral(code, names) {
-    return [...code.matchAll(/(['"])([^'"\n]+)\1/g)].some((match) => relativeReaches(match[2] ?? '', names, true));
+    return [...code.matchAll(/(['"])([^'"\n]+)\1/g)].some((match) => relativeReaches(match[2] ?? '', names, true, code));
 }
 /**
- * Whether a relative path, read from each directory the command cd's into,
+ * Whether a relative path, read from each directory the Session or command runs in,
  * reaches the protected directory or a protected part of it. A bare word
  * (find sqlite) counts only when it names an entry that exists there, so
  * command names, shell keywords and option values are not taken as paths; in
  * program code a file name (runtime-state.sqlite-wal) counts before it exists.
  */
-function relativeReaches(token, names, files) {
+function relativeReaches(token, names, files, codeText) {
     const directories = names.workingDirectories ?? [];
     if (directories.length === 0 || !token)
         return false;
@@ -270,15 +274,30 @@ function relativeReaches(token, names, files) {
         return false;
     const segments = literalSegments(token);
     const last = segments.at(-1) ?? '';
-    if (!files && !/[*?[]/.test(last) && /\.[^.]+$/.test(last))
+    if (!files && isPlainFileSegment(last))
         return false;
     const pathLike = looksLikePath(token, files);
-    return directories.some((directory) => {
-        const target = path.join(directory, ...segments);
-        if (!pathLike && !existsSync(target))
-            return false;
-        return (target === names.root || (isInside(names.root, target) && names.protects(names.root, target)));
-    });
+    return directories.some((directory) => resolvedRelativeReaches(path.join(directory, ...segments), pathLike, names, {
+        files,
+        codeText,
+    }));
+}
+function resolvedRelativeReaches(target, pathLike, names, context) {
+    if (!pathLike && !existsSync(target))
+        return false;
+    if (target === names.root)
+        return true;
+    if (!isInside(names.root, target))
+        return false;
+    if (names.protects(names.root, target))
+        return true;
+    if (!directoryHoldsProtectedPolicy(names.root, target, names.protects))
+        return false;
+    return !context.files || policyContainerMutatedInCode(context.codeText);
+}
+function policyContainerMutatedInCode(codeText) {
+    return (codeText !== undefined &&
+        (/permission\.json/i.test(codeText) || DIRECTORY_MUTATION_API.test(codeText)));
 }
 /** A relative path written as one: ./x, a separator or a glob, or in code a file name. */
 function looksLikePath(token, files) {
@@ -338,24 +357,39 @@ function bracketBalance(line) {
     }
     return balance;
 }
+const DIRECTORY_MUTATION_API = /\b(?:(?:rm|rmdir|rename|cp)Sync|fs(?:\.promises)?\.(?:rm|rmdir|rename|cp)\s*\(|(?<![.\w$])cp\s*\(|Deno\.(?:remove|rename)(?:Sync)?|rmtree|remove_tree|dircopy|rcopy|shutil\.(?:rmtree|move|copytree)|os\.(?:rename|renames|replace|rmdir|removedirs)|FileUtils\.(?:cp_r|copy_entry|rm|mv|move|remove)\w*|\.(?:DeleteFolder|MoveFolder|CopyFolder)|(?:IO\.Directory\]::(?:Delete|Move))|(?:Remove-Item|Move-Item|Rename-Item))\b/i;
 /**
  * Whether program text names the directory itself or a protected part of it.
  * With directories, a protected part counts only when it is a directory (its
  * last segment has no extension) or a glob: naming one file says nothing about
- * where a command writes. Without joinedDirectory, building the
- * directory itself from the home directory (as tools do to find its config)
- * does not count; a join that reaches a protected part still does.
+ * where a command writes. With policyContainers, a sweep over a literal
+ * directory that directly holds `permission.json` (`agents/` or `agents/<name>`)
+ * counts too. Without joinedDirectory, building the directory itself from the
+ * home directory (as tools do to find its config) does not count; a join that
+ * reaches a protected part still does.
  * @internal Exported only for focused tests.
  */
 export function namesProtectedPath(text, names, options = {}) {
-    return references(text, names).some(({ segments, joined }) => {
-        if (segments.length === 0)
-            return !joined || options.joinedDirectory !== false;
-        const last = segments.at(-1) ?? '';
-        if (options.directories && !/[*?[]/.test(last) && /\.[^.]+$/.test(last))
-            return false;
-        return names.protects(names.root, path.join(names.root, ...segments));
-    });
+    const paths = WINDOWS_ROOTED.test(names.root) ? path.win32 : path;
+    return references(text, names).some((reference) => referenceReachesProtectedPath({ text, names, paths, reference, options }));
+}
+function referenceReachesProtectedPath(input) {
+    const { text, names, paths, reference, options } = input;
+    if (reference.segments.length === 0)
+        return !reference.joined || options.joinedDirectory !== false;
+    if (options.directories && isPlainFileSegment(reference.segments.at(-1) ?? ''))
+        return false;
+    const target = paths.join(names.root, ...reference.segments);
+    if (names.protects(names.root, target))
+        return true;
+    if (!directoryHoldsProtectedPolicy(names.root, target, names.protects))
+        return false;
+    if (options.directories)
+        return options.policyContainers === true;
+    return policyContainerMutatedInCode(text);
+}
+function isPlainFileSegment(segment) {
+    return !/[*?[]/.test(segment) && /\.[^.]+$/.test(segment);
 }
 /**
  * Targets PowerShell write commands name, such as Copy-Item's destination or
@@ -401,11 +435,83 @@ function powerShellStatementWritesInside(statement, state, scope) {
     if (state.protectedLocation && targets.some((target) => !WINDOWS_ROOTED.test(target))) {
         return true;
     }
+    return powerShellTargetsReach({ command, raw, operands, targets, moved }, state, scope);
+}
+function powerShellTargetsReach(parsed, state, scope) {
+    const { command, raw, operands, targets, moved } = parsed;
     const variables = readPowerShellPathVariables(command);
     const reaches = (target) => targetWritesInside(target, state.location, variables, scope);
+    if (powerShellCopyDestinationReaches({ command, operands, location: state.location, variables }, scope)) {
+        return true;
+    }
     if (!raw && unreadableWriteInside(command, operands, reaches, scope.names))
         return true;
-    return targets.some(reaches) || moved.some((source) => holdsRoot(source, state.location, scope));
+    const deleted = [...(parseWindowsDeleteTargets(command, 'powershell')?.targets ?? []), ...moved];
+    return (targets.some(reaches) ||
+        deleted.some((source) => holdsRootOrPolicy(source, state.location, variables, scope)));
+}
+function powerShellCopyDestinationReaches(input, scope) {
+    const { command, operands, location, variables } = input;
+    if (!operands?.destination || operands.sources.length === 0)
+        return false;
+    const recursiveOrMove = operands.move || isRecursiveWindowsWriteCommand(command, 'powershell');
+    const leaves = derivePowerShellCopyLeaves({
+        command,
+        sources: operands.sources,
+        recursiveOrMove,
+        location,
+        variables,
+    });
+    const [resolvedDest] = resolveWindowsTargets([operands.destination], location, variables).resolved;
+    if (resolvedDest === undefined) {
+        return dynamicPowerShellCopyDestinationReaches(operands.destination, leaves, scope.names);
+    }
+    return resolvedPowerShellCopyDestinationReaches({ resolvedDest, operands, leaves, recursiveOrMove }, scope);
+}
+function derivePowerShellCopyLeaves(input) {
+    const { command, sources, recursiveOrMove, location, variables } = input;
+    const first = /^\s*(?:&\s*)?['"]?([^\s'"]+)/.exec(command)?.[1] ?? '';
+    const program = path.win32
+        .basename(first)
+        .replace(/\.exe$/i, '')
+        .toLowerCase();
+    if (program === 'robocopy')
+        return ['*'];
+    if (program === 'xcopy') {
+        const resolvedSources = resolveWindowsTargets(sources, location, variables).resolved;
+        const rawSource = sources[0] ?? '';
+        return recursiveOrMove || isXcopyDirectoryContentSource(rawSource, resolvedSources)
+            ? ['*']
+            : [deriveCopySourceLeaf(rawSource, false)];
+    }
+    return sources.map((source) => deriveCopySourceLeaf(source, false));
+}
+function dynamicPowerShellCopyDestinationReaches(destination, leaves, names) {
+    if (!names)
+        return false;
+    const base = destination.replace(/[\\/]+$/, '');
+    return leaves.some((leaf) => namesProtectedPath(`${base}\\${leaf}`, names));
+}
+function resolvedPowerShellCopyDestinationReaches(input, { root, protects }) {
+    const { resolvedDest, operands, leaves, recursiveOrMove } = input;
+    const paths = WINDOWS_ROOTED.test(root) ? path.win32 : path;
+    const destCanonical = path.isAbsolute(resolvedDest) ? canonicalPath(resolvedDest) : resolvedDest;
+    if (!isExistingRegularFile(destCanonical) &&
+        leaves.some((leaf) => powerShellCopyChildReaches({ paths, root, destCanonical, leaf, recursiveOrMove, protects }))) {
+        return true;
+    }
+    return (recursiveOrMove &&
+        !/[\\/]$/.test(operands.destination ?? '') &&
+        !isExistingDirectory(destCanonical) &&
+        directoryHoldsProtectedPolicy(root, destCanonical, protects));
+}
+function powerShellCopyChildReaches(input) {
+    const { paths, root, destCanonical, leaf, recursiveOrMove, protects } = input;
+    const rawChild = paths.join(destCanonical, leaf);
+    const child = path.isAbsolute(rawChild) ? canonicalPath(rawChild) : rawChild;
+    if (protects(root, child))
+        return true;
+    return recursiveOrMove && directoryHoldsProtectedPolicy(root, child, protects);
 }
 /**
  * A write command whose targets the shared reader cannot read (a wildcard
@@ -420,13 +526,19 @@ function unreadableWriteInside(command, operands, reaches, names) {
         return namesProtectedPath(command, names);
     return reaches(operands.destination);
 }
-/** Moving the data directory itself, or a directory that holds it, takes it away too. */
-function holdsRoot(source, location, { root }) {
-    const [resolved] = resolveWindowsTargets([source], location).resolved;
+/**
+ * Moving or deleting the data directory itself, a directory that holds it, or a
+ * container directory that directly holds `permission.json` removes protected state.
+ */
+function holdsRootOrPolicy(source, location, variables, { root, protects }) {
+    const [resolved] = resolveWindowsTargets([source], location, variables).resolved;
     if (resolved === undefined)
         return false;
+    const canonical = path.isAbsolute(resolved) ? canonicalPath(resolved) : resolved;
+    if (directoryHoldsProtectedPolicy(root, canonical, protects))
+        return true;
     const paths = WINDOWS_ROOTED.test(root) ? path.win32 : path;
-    const relative = paths.relative(resolved, root);
+    const relative = paths.relative(canonical, root);
     return (relative === '' ||
         (relative !== '..' && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative)));
 }

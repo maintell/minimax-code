@@ -17,6 +17,15 @@ const MODEL_CAUSED_FAILURES = {
     INVALID_CHECKPOINT: 'model_error',
 };
 /**
+ * The stable code this failed or aborted attempt is logged and counted under. An aborted
+ * attempt without a stable error code is `COMPACTION_ABORTED`; anything else without a
+ * stable code is `UNKNOWN_ERROR`.
+ */
+export function compactionFailureCode(error, checkpoint, aborted = false) {
+    return (classifyCompactionFailure(error, aborted || checkpoint?.stopReason === 'aborted')?.[0] ??
+        'UNKNOWN_ERROR');
+}
+/**
  * What the Desktop's failure card shows under its title, or `undefined` when this failure is
  * not one a model caused. The model is the one this compaction used or would have used; the
  * upstream error text stays in the log rather than reaching the conversation.
@@ -33,10 +42,7 @@ export function compactionFailureDisplay(error, model) {
 }
 export function logCompactionFailureBestEffort(logger, input) {
     try {
-        const failure = captureStableCompactionFailure(input.error) ??
-            (input.checkpoint?.stopReason === 'aborted'
-                ? ['COMPACTION_ABORTED', 'llm_checkpoint']
-                : undefined);
+        const failure = classifyCompactionFailure(input.error, input.aborted === true || input.checkpoint?.stopReason === 'aborted');
         logger?.error?.({
             event: 'context_compaction_failed',
             session_id: input.context.sessionId,
@@ -97,6 +103,10 @@ function captureCompactionSizeDiagnosticsFields(error) {
     catch {
         return {};
     }
+}
+function classifyCompactionFailure(error, aborted) {
+    return (captureStableCompactionFailure(error) ??
+        (aborted ? ['COMPACTION_ABORTED', 'llm_checkpoint'] : undefined));
 }
 function captureStableCompactionFailure(error) {
     if (error === null || typeof error !== 'object')

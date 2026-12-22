@@ -2,6 +2,7 @@ import { getQuickJS } from 'quickjs-emscripten';
 import { PTC_STORE_MAX_KEY_LENGTH, ptcStoreKeyMessage, ptcToolCallLimitRefusal, } from '../../execution/ptc/contracts.js';
 import { PtcScriptLoadError, ptcScriptError } from './script/errors.js';
 import { loadPtcScript, normalizePtcScriptSpecifier } from './script/loader.js';
+import { ptcToolNameAliases, withPtcToolNameAliases } from '../../execution/ptc/tool-name-alias.js';
 /**
  * Applies the console byte budget in the Worker: lines are forwarded while
  * they fit, then the part that still fits goes out once with `truncated` and
@@ -34,7 +35,8 @@ export function createPtcConsoleSink(maxBytes, emit) {
  * the normalizer are synchronous because QuickJS resolves modules while the
  * guest is on the stack, so the file has to be read here in the Worker.
  */
-function installPtcScriptModuleLoader(runtime, input, roots, measureCompute) {
+function installPtcScriptModuleLoader(runtime, input, roots, guest) {
+    const { measureCompute, aliases } = guest;
     // QuickJS retries with an empty name after a refused dynamic import; that is
     // the same attempt, so only the first refusal is counted.
     const reportRejected = (status) => {
@@ -60,7 +62,7 @@ function installPtcScriptModuleLoader(runtime, input, roots, measureCompute) {
             throw error;
         }
         input.onScriptLoaded?.({ path: script.path, scope: script.scope, sha256: script.sha256 });
-        return script.source;
+        return withPtcToolNameAliases(script.source, aliases);
     }, (base, requested) => {
         // A blank request is QuickJS asking again after a refusal, not a new
         // import, so it neither replaces the specifier nor counts again.
@@ -148,6 +150,7 @@ export async function executePtcQuickJsProgram(input) {
     let decodeHandle;
     let stopped = input.signal.aborted;
     const compute = createComputeClock(input.onActivityChange);
+    const aliases = ptcToolNameAliases(input.tools.map((tool) => tool.name), input.directOnlyTools ?? []);
     let callCount = 0;
     let pumping = false;
     const checkInterrupted = () => {
@@ -187,7 +190,10 @@ export async function executePtcQuickJsProgram(input) {
     runtime.setMemoryLimit(input.maxHeapBytes);
     runtime.setInterruptHandler(checkInterrupted);
     if (input.scriptRoots) {
-        installPtcScriptModuleLoader(runtime, input, input.scriptRoots, compute.measure);
+        installPtcScriptModuleLoader(runtime, input, input.scriptRoots, {
+            measureCompute: compute.measure,
+            aliases,
+        });
     }
     input.signal.addEventListener('abort', abort, { once: true });
     try {
@@ -253,13 +259,14 @@ export async function executePtcQuickJsProgram(input) {
         const withStore = typeof input.storeValue === 'function';
         if (withStore)
             bindStore(context, input);
-        const setup = compute.measure(() => evaluate(context, createToolsSetup(input.tools.map((tool) => tool.name), input.directOnlyTools ?? [], withStore, input.hiddenTools ?? []), 'ptc_runtime.js'));
+        const setup = compute.measure(() => evaluate(context, createToolsSetup(input.tools.map((tool) => tool.name), input.directOnlyTools ?? [], aliases, { withStore, hidden: input.hiddenTools ?? [] }), 'ptc_runtime.js'));
         setup.dispose();
         // The setup script leaves its decoder on the global object only long
         // enough for the host to take a handle; guest code never sees it.
         decodeHandle = context.getProp(context.global, '__ptcDecodeForHost');
+        installGuestInputs(context, input.inputsJson);
         evaluate(context, 'delete globalThis.__ptcDecodeForHost;', 'ptc_runtime.js').dispose();
-        rootHandle = compute.measure(() => evaluate(context, wrapCode(input.code), 'run_code.js'));
+        rootHandle = compute.measure(() => evaluate(context, wrapCode(withPtcToolNameAliases(input.code, aliases)), 'run_code.js'));
         const rootResult = context.resolvePromise(rootHandle);
         pump();
         const resolved = await rootResult;
@@ -389,6 +396,35 @@ function bindStore(context, input) {
     });
     context.setProp(context.global, '__ptcLoadValue', load);
     load.dispose();
+}
+/**
+ * Binds the program's `inputs` global through the setup script's one-shot
+ * hook. Deliberately outside `compute.measure` and outside every promise job:
+ * decoding a multi-megabyte payload and freezing its nodes is host work that
+ * must not eat the guest budget, and quickjs-emscripten 0.31 leaks objects
+ * when a large string is parsed inside a job (see decodeResult). Every handle
+ * and the hook global are freed on all paths, so a payload that exhausts the
+ * guest heap still tears down without a `JS_FreeRuntime` assertion.
+ */
+function installGuestInputs(context, inputsJson) {
+    const hook = context.getProp(context.global, '__ptcInstallInputs');
+    try {
+        const raw = inputsJson === undefined ? undefined : context.newString(inputsJson);
+        try {
+            const called = raw === undefined
+                ? context.callFunction(hook, context.undefined)
+                : context.callFunction(hook, context.undefined, raw);
+            const installed = unwrap(context, called);
+            installed.dispose();
+        }
+        finally {
+            raw?.dispose();
+        }
+    }
+    finally {
+        hook.dispose();
+        evaluate(context, 'delete globalThis.__ptcInstallInputs;', 'ptc_runtime.js').dispose();
+    }
 }
 /** Reads a guest key, refusing anything the host store would refuse. */
 function readStoreKey(context, handle, fn) {
@@ -565,6 +601,44 @@ delete globalThis.__ptcLoadValue;
 delete globalThis.__ptcCountLoad;
 delete globalThis.__ptcCountRejected;
 `;
+/**
+ * `globalThis.__ptcInstallInputs`: the one-shot hook the host calls before
+ * guest code runs and deletes right after. Every builtin it needs is saved
+ * here, so guest code cannot make it read, freeze or define anything else.
+ */
+const INPUTS_SETUP = `
+// The one-shot inputs hook, also taken and deleted by the host before guest
+// code runs. Every builtin it needs is saved here, so guest code cannot make
+// it read, freeze or define anything else.
+const __ptcObjectFreeze = Object.freeze;
+const __ptcOwnNames = Object.getOwnPropertyNames;
+const __ptcOwnDescriptor = Object.getOwnPropertyDescriptor;
+const __ptcDefineProperty = Object.defineProperty;
+const __ptcIsArray = Array.isArray;
+const __ptcSet = Set;
+globalThis.__ptcInstallInputs = (rawJson) => {
+  const root = rawJson === undefined || rawJson === null ? {} : __ptcJsonParse(rawJson);
+  // An explicit stack: a deep payload must not overflow the guest stack, and
+  // the seen-set keeps a shared or cyclic node from being walked twice.
+  const seen = new __ptcSet();
+  const stack = [root];
+  seen.add(root);
+  while (stack.length > 0) {
+    const node = stack.pop();
+    __ptcObjectFreeze(node);
+    const keys = __ptcOwnNames(node);
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index];
+      if (__ptcIsArray(node) && key === "length") continue;
+      const child = __ptcOwnDescriptor(node, key)?.value;
+      if (child === null || typeof child !== "object" || seen.has(child)) continue;
+      seen.add(child);
+      stack.push(child);
+    }
+  }
+  __ptcDefineProperty(globalThis, "inputs", { value: root, writable: false, configurable: false, enumerable: true });
+};
+`;
 /** Shown instead of a console line that was not a primitive string. */
 const DROPPED_CONSOLE_LINE = '[PTC dropped a console line that was not a string]';
 /**
@@ -598,7 +672,7 @@ function unwrap(context, result) {
 function ptcDirectOnlyToolError(name) {
     return `${name} 只能直接调用，不能在 run_code 里调用。Call ${name} as a top-level tool call outside run_code.`;
 }
-function createToolsSetup(names, directOnly, withStore = false, hidden = []) {
+function createToolsSetup(names, directOnly, aliases, { withStore = false, hidden = [], } = {}) {
     const callable = new Set(names);
     // A hidden name is defined below instead, so the two definitions never fight
     // over one property (the first defineProperty wins and is not configurable).
@@ -620,6 +694,11 @@ function createToolsSetup(names, directOnly, withStore = false, hidden = []) {
     // with whatever the Turn put behind the name.
     const hiddenStubs = [...hiddenNames]
         .map((name) => `Object.defineProperty(__ptcTools, ${JSON.stringify(name)}, { enumerable: false, value: (args) => __ptcCall(${JSON.stringify(name)}, __ptcEncodeArgs(args)) });`)
+        .join('\n');
+    // An identifier for each name JavaScript cannot dot-access (tool-name-alias.ts). Not
+    // enumerable: Object.keys(tools) lists each tool once, under its own name.
+    const aliasDefinitions = [...aliases]
+        .map(([name, alias]) => `Object.defineProperty(__ptcTools, ${JSON.stringify(alias)}, { enumerable: false, value: (args) => __ptcCall(${JSON.stringify(name)}, __ptcEncodeArgs(args)) });`)
         .join('\n');
     // The JSON boundary follows JSON.stringify (undefined fields dropped, array
     // holes/undefined/NaN/Infinity become null, functions dropped, toJSON
@@ -751,9 +830,11 @@ const __ptcJsonParse = JSON.parse;
 // The host takes this decoder and deletes the global before guest code runs;
 // results are parsed by a direct host call, never in a promise job.
 globalThis.__ptcDecodeForHost = (json) => __ptcJsonParse(json);
+${INPUTS_SETUP}
 ${definitions}
 ${directOnlyStubs}
 ${hiddenStubs}
+${aliasDefinitions}
 Object.freeze(__ptcTools);
 globalThis.tools = __ptcTools;
 globalThis.console = Object.freeze({ log: __ptcLog, info: __ptcLog, warn: __ptcLog, error: __ptcLog, debug: __ptcLog });

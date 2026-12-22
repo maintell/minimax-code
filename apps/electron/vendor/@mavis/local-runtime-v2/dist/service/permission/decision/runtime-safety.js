@@ -7,7 +7,10 @@ import path from 'node:path';
 import { parseWindowsNativeDelete, windowsTrashLauncherPath } from '@mavis/permission';
 import { inspectTrashRuntime, isGitBashTrashLauncherTrusted, } from '../../../infra/process/ensure-trash-script.js';
 import { inspectAndRepairWindowsTrashRuntimeAsync } from '../../../infra/process/repair-windows-trash-runtime.js';
-import { evaluateLocalPermissionCheck, evaluateWindowsPathSafetyCheck } from './checkers.js';
+import { findProtectedRootDenial } from '../protected-roots/protected-roots.js';
+import { permissionPolicyProtectedRoots } from '../protected-roots/runtime-state.js';
+import { writesPaths } from '../protected-roots/write-targets.js';
+import { buildLocalBypassImmuneDenyReason, evaluateLocalPermissionCheck, evaluateWindowsPathSafetyCheck, } from './checkers.js';
 import { findWindowsDeleteReason, resolveWindowsShellFamily, isRecoverableDeleteInsideWorkspace, isDeleteLikeCommand, commandContainsRmSegment, hasPosixSubstitutionDelete, hasUntrustedMavisTrashExecutable, everyDeleteSegmentIsSafelyRewritable, needsWindowsPathSafetyCheck, } from './windows/delete-policy.js';
 /**
  * Remembers the last resolved `trustedShellFamily` per Session so non-Bash
@@ -244,5 +247,33 @@ export function evaluatePosixTrashSafety(configGetter, platform, command) {
             'close the other version, then restart.',
         denySource: 'safety-immune',
     };
+}
+/**
+ * Enforces `runtimeStateProtectedRoots` at the facade runtime-safety boundary
+ * so HTTP `/permission/check`, DesktopService and direct facade callers share
+ * the exact same protected-root hard denials as hosted Agent Turns.
+ */
+export async function evaluateRuntimeProtectedRootSafety(deps, params, resolvedWorkingDirectory, recoverableNativeDelete = false) {
+    if (!writesPaths(params.toolName))
+        return undefined;
+    const workspaceDir = resolvedWorkingDirectory ??
+        (await deps.resolveWorkingDirectory(params.sessionId, params.agentName));
+    if (!recoverableNativeDelete) {
+        const bypassImmuneReason = buildLocalBypassImmuneDenyReason(params.toolName, params.input, workspaceDir);
+        if (bypassImmuneReason) {
+            return { behavior: 'deny', reason: bypassImmuneReason, denySource: 'safety-immune' };
+        }
+    }
+    const dataDir = deps.configGetter().dataDir?.trim();
+    if (!dataDir)
+        return undefined;
+    const denial = await findProtectedRootDenial(permissionPolicyProtectedRoots(dataDir), { workspaceDir }, {
+        toolName: params.toolName,
+        toolInput: params.input,
+        trustedExactWritePaths: params.trustedExactWritePaths,
+    });
+    return denial
+        ? { behavior: 'deny', reason: denial.reason, denySource: 'safety-immune' }
+        : undefined;
 }
 //# sourceMappingURL=runtime-safety.js.map

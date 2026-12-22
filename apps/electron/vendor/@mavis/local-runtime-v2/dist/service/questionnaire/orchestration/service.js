@@ -11,7 +11,7 @@ import { isStrandedAnsweredReply } from '../lifecycle/reply-fallback.js';
 import { expireStaleQuestionnairesOnStartup, recoverQuestionnairesOnStartup, } from '../recovery/startup-recovery.js';
 import { QuestionnaireV2Lifecycle } from '../response-mode/v2-lifecycle.js';
 import { isV2Questionnaire } from '../response-mode/v2-state.js';
-import { isQuestionnaireAgentAllowed, QuestionnaireRequestLifecycle, } from '../lifecycle/request-lifecycle.js';
+import { QuestionnaireRequestLifecycle } from '../lifecycle/request-lifecycle.js';
 import { runUserInput, submittedRequest } from '../../session-system/index.js';
 import { QuestionnaireServiceSupport } from './service-support.js';
 import { projectPluginPreparationOutcome, projectQuestionnaireRecord } from './request-view.js';
@@ -294,7 +294,9 @@ export class LocalQuestionnaireService extends QuestionnaireServiceSupport {
     }
     /** getPending `includeUnanswered`: every unanswered v2 questionnaire, newest first. */
     async listUnansweredV2(input) {
-        return (await this.v2Lifecycle.listUnanswered(input)).map((record) => projectQuestionnaireRecord(this.deps, record));
+        return (await this.v2Lifecycle.listUnanswered(input))
+            .filter((record) => !input.excludeSkipped || record.dismissedAt === undefined)
+            .map((record) => projectQuestionnaireRecord(this.deps, record));
     }
     /** Queue gate: the async countdown a message queued at `queuedAt` waits for (v2 lifecycle). */
     async findAsyncCountdownHold(input) {
@@ -395,9 +397,7 @@ export class LocalQuestionnaireService extends QuestionnaireServiceSupport {
         if (!record) {
             throw new LocalQuestionnaireError(404, 'QUESTIONNAIRE_NOT_FOUND', 'Questionnaire request not found');
         }
-        if (!isQuestionnaireAgentAllowed(record, agentName)) {
-            throw new LocalQuestionnaireError(403, 'AGENT_SCOPE_MISMATCH', 'Questionnaire request is not visible to this agent');
-        }
+        void agentName;
         if (record.status === 'pending' &&
             record.createdAt < this.deps.nowMs() - QUESTIONNAIRE_TTL_MS) {
             await this.deps.store.expirePendingRequest(record.requestId, this.deps.nowMs() - QUESTIONNAIRE_TTL_MS);

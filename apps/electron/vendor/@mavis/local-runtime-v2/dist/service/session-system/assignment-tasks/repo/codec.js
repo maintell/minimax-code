@@ -1,6 +1,18 @@
 import { REVIEW_STOPPED, REVIEW_STOPPED_EN, VERDICT_REVIEW_GAVE_UP_STOPPED_EN, VERDICT_REVIEW_GAVE_UP_STOPPED_ZH, } from '../../../coordinator-text/index.js';
 import { readVerdictFacts, verdictFactsOf, } from './verdict-storage.js';
 const VIA = ['create', 'send'];
+const DISPATCH_STATES = new Set([
+    'queued',
+    'dispatching',
+    'dispatched',
+    'dispatch_failed',
+    'close_pending',
+]);
+function readDispatchState(value) {
+    if (!value || !DISPATCH_STATES.has(value))
+        return null;
+    return value;
+}
 const COMPLETION_STATES = ['completed', 'cancelled', 'taken_over'];
 const COMPLETION_ACTORS = ['assigner', 'user'];
 const COMPLETION_REASONS = [
@@ -45,7 +57,13 @@ export function decodeAssignmentTask(row, facts = {}) {
         ...present('requestId', row.requestId),
         ...present('requestAssignerSessionId', row.requestAssignerSessionId),
         ...present('lastReportedKey', row.lastReportedKey),
+        ...present('executorRuntimeId', row.executorRuntimeId && row.executorRuntimeId !== 'local' ? row.executorRuntimeId : null),
+        ...present('executorId', row.executorId),
+        ...present('dispatchState', readDispatchState(row.dispatchState)),
+        ...present('executorViewJson', row.executorViewJson),
+        ...present('pendingRemoteDispatchJson', row.pendingRemoteDispatchJson),
         ...present('reviewRetries', facts.reviewRetries),
+        ...present('steeredReviewRetries', facts.details?.steeredReviewRetries),
         ...present('restartRetries', facts.details?.restartRetries),
         ...present('reviewError', facts.details?.reviewError),
         ...present('assignerWasRoot', row.assignerWasRoot),
@@ -79,6 +97,7 @@ function decodeCompletion(row, where, details) {
         state: requireMember(row.completionState, COMPLETION_STATES, `${where}.completion_state`),
         by: requireMember(required(row.completionBy, `${where}.completion_by`), COMPLETION_ACTORS, `${where}.completion_by`),
         at: required(row.completionAtMs, `${where}.completion_at_ms`),
+        ...(details?.executorTurn ? { executorTurn: details.executorTurn } : {}),
         ...(details?.completionReason ? { reason: details.completionReason } : {}),
         ...(details?.completionAutomatic ? { automatic: true } : {}),
         ...(details?.completionReReviewed ? { reReviewed: true } : {}),
@@ -133,10 +152,20 @@ export function encodeAssignmentTask(assignment) {
         requestId: assignment.requestId ?? null,
         requestAssignerSessionId: assignment.requestAssignerSessionId ?? null,
         lastReportedKey: assignment.lastReportedKey ?? null,
+        ...encodeRemoteColumns(assignment),
         ...encodeGroups(assignment),
     };
 }
 /** Grouped facts are stored whole or not at all, matching the table checks. */
+function encodeRemoteColumns(assignment) {
+    return {
+        executorRuntimeId: assignment.executorRuntimeId ?? 'local',
+        executorId: assignment.executorId ?? null,
+        dispatchState: assignment.dispatchState ?? null,
+        executorViewJson: assignment.executorViewJson ?? null,
+        pendingRemoteDispatchJson: assignment.pendingRemoteDispatchJson ?? null,
+    };
+}
 function encodeGroups({ pendingStart, completion, review }) {
     return {
         pendingStartContent: pendingStart?.content ?? null,
@@ -196,13 +225,14 @@ export function taskDetails(assignment) {
     const artifacts = assignment?.completion?.artifacts;
     const successor = assignment?.completion?.successorSessionId;
     const reviewError = assignment?.reviewError;
-    const restartRetries = assignment?.restartRetries;
-    const pendingStartMode = assignment?.pendingStart?.mode;
     return {
         ...(reason ? { completionReason: reason } : {}),
         ...(automatic ? { completionAutomatic: true } : {}),
         ...(reReviewed ? { completionReReviewed: true } : {}),
         ...(artifacts?.length ? { completionArtifacts: [...artifacts] } : {}),
+        ...(assignment?.completion?.executorTurn
+            ? { executorTurn: assignment.completion.executorTurn }
+            : {}),
         ...roleDetails(assignment?.completion),
         ...(successor ? { successorSessionId: successor } : {}),
         ...(reviewError
@@ -215,11 +245,22 @@ export function taskDetails(assignment) {
                 },
             }
             : {}),
-        ...(restartRetries
-            ? { restartRetries: { assignedAt: restartRetries.assignedAt, count: restartRetries.count } }
-            : {}),
-        ...(pendingStartMode === 'continuation' ? { pendingStartMode: 'continuation' } : {}),
+        ...retryAndStartDetails(assignment),
         ...verdictFactsOf(assignment),
+    };
+}
+function retryAndStartDetails(assignment) {
+    const steered = assignment?.steeredReviewRetries;
+    const restart = assignment?.restartRetries;
+    const mode = assignment?.pendingStart?.mode;
+    return {
+        ...(steered
+            ? { steeredReviewRetries: { reportKey: steered.reportKey, count: steered.count } }
+            : {}),
+        ...(restart
+            ? { restartRetries: { assignedAt: restart.assignedAt, count: restart.count } }
+            : {}),
+        ...(mode === 'continuation' ? { pendingStartMode: 'continuation' } : {}),
     };
 }
 function roleDetails(completion) {
@@ -251,6 +292,7 @@ function readDetails(value) {
         ...(automatic === true ? { completionAutomatic: true } : {}),
         ...(reReviewed === true ? { completionReReviewed: true } : {}),
         ...(artifacts?.length ? { completionArtifacts: artifacts } : {}),
+        ...readExecutorTurn(Reflect.get(value, 'executorTurn')),
         ...readRoleDetails(value),
         ...(typeof successor === 'string' && successor ? { successorSessionId: successor } : {}),
         ...(reviewError === undefined ? {} : { reviewError: readReviewError(reviewError) }),
@@ -259,14 +301,23 @@ function readDetails(value) {
     };
 }
 function readRestartDetails(value) {
+    const steeredReviewRetries = readRetries(Reflect.get(value, 'steeredReviewRetries'));
     const restartRetries = Reflect.get(value, 'restartRetries');
     const pendingStartMode = Reflect.get(value, 'pendingStartMode');
     return {
-        ...(restartRetries === undefined
-            ? {}
-            : { restartRetries: readRestartRetries(restartRetries) }),
+        ...(steeredReviewRetries ? { steeredReviewRetries } : {}),
+        ...(restartRetries === undefined ? {} : { restartRetries: readRestartRetries(restartRetries) }),
         ...(pendingStartMode === 'continuation' ? { pendingStartMode: 'continuation' } : {}),
     };
+}
+function readExecutorTurn(value) {
+    if (!value || typeof value !== 'object')
+        return {};
+    const at = Reflect.get(value, 'at');
+    const id = Reflect.get(value, 'id');
+    return isCount(at)
+        ? { executorTurn: { at, ...(typeof id === 'string' && id ? { id } : {}) } }
+        : {};
 }
 function readRoleDetails(value) {
     const deliverables = readRolePaths(value, 'completionDeliverables');

@@ -50,6 +50,11 @@ export class ChannelControllerBase {
         void req;
         throw new NotImplementedError('beginQQBotPairing');
     }
+    async beginFeishuBotPairing(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('beginFeishuBotPairing');
+    }
     async startWechatBind(ctx, req) {
         void ctx;
         void req;

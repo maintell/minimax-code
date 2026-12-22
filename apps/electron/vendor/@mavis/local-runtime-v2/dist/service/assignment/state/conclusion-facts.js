@@ -3,22 +3,26 @@ import { conclusionNotRecorded, isVerdictGated } from '../verdict/verdict-gate.j
 function coded(message, code) {
     return Object.assign(new Error(message), { code });
 }
+async function hasPendingTaskBackgroundWork(facts, sessionId) {
+    return ((await facts.hasRunningBackgroundTask?.(sessionId)) === true ||
+        (await facts.hasUndeliveredBackgroundTask?.(sessionId)) === true);
+}
 /**
  * Whether something other than a review still owns the task's conclusion.
  *
  * The verdict gate owns a gated task's conclusion: the old path never writes it, and never
  * redelivers its report either, since the review that matters is the review task's.
  *
- * A task whose own background commands or subagents are still running is not done either:
- * its review ends without closing it, and their results reach the task, which finishes its
- * work and reports again.
+ * A task whose own non-shell background subagents are still running or have undelivered terminal
+ * notifications is not done either: its review ends without closing it, and their results reach
+ * the task, which finishes its work and reports again.
  */
 export async function reviewConclusionHeld(assignment, success, sessionId, facts) {
     if (isVerdictGated(assignment))
         return true;
     if (!success)
         return false;
-    return (await facts.hasRunningBackgroundTask?.(sessionId)) === true;
+    return hasPendingTaskBackgroundWork(facts, sessionId);
 }
 /**
  * Checks and shapes one conclusion, writing nothing: a batch is validated in full before any
@@ -44,6 +48,8 @@ export async function prepareConclusion(ports, item) {
     return {
         result: {
             sessionId: task.sessionId,
+            workspaceDir: task.workspaceDir,
+            executorRuntimeId: assignment.executorRuntimeId,
             reportKey: `${task.sessionId}:${turn.turnId}:${turn.state}`,
             summary,
             // Carried through rather than re-derived: only the caller knows whether the user asked.
@@ -64,9 +70,9 @@ export async function prepareConclusion(ports, item) {
         // closeGated writes no reReviewed mark, and the same task concluded with the switch on would
         // carry one. It also keeps an already-closed task benign there instead of a failed write.
         gated: isVerdictGated(assignment),
-        // A task whose own background commands or subagents are still running is not done,
+        // A task whose own non-shell background subagents are still running or undelivered is not done,
         // whichever path would close it: its result reaches the task, not the conclusion.
-        backgroundRunning: (await ports.facts.hasRunningBackgroundTask?.(task.sessionId)) === true,
+        backgroundRunning: await hasPendingTaskBackgroundWork(ports.facts, task.sessionId),
     };
 }
 //# sourceMappingURL=conclusion-facts.js.map

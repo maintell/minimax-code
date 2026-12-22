@@ -15,17 +15,26 @@ export async function activateAvailableMiniApp(input, capability) {
         const target = await readActivationTarget(input, capability);
         if (!target)
             return;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-            try {
-                await publishActivationTarget(input, capability, target);
-                return;
-            }
-            catch (error) {
-                if (!isPublicationSuperseded(error) || attempt === 1)
-                    throw error;
-            }
+        const endColdStart = capability.beginColdStart?.(target.candidate.pluginId, target.source);
+        try {
+            await publishActivationTargetWithRetry(input, capability, target);
+        }
+        finally {
+            endColdStart?.();
         }
     });
+}
+async function publishActivationTargetWithRetry(input, capability, target) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+            await publishActivationTarget(input, capability, target);
+            return;
+        }
+        catch (error) {
+            if (!isPublicationSuperseded(error) || attempt === 1)
+                throw error;
+        }
+    }
 }
 async function activateColdMiniApp(input, capability) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -47,28 +56,35 @@ async function prepareAndPublishColdMiniApp(input, capability) {
     if (!target)
         return;
     assertActivationUsable(input, capability);
-    const prepared = await capability.prepareStart(target.candidate, input.signal);
-    let published = false;
+    const endColdStart = capability.beginColdStart?.(target.candidate.pluginId, target.source);
     try {
-        published = await capability.runExclusive(async () => {
-            const latest = await readActivationTarget(input, capability, prepared.candidate);
-            if (!latest)
-                return false;
-            await publishActivationTarget(input, capability, latest, prepared);
-            return true;
-        });
+        const prepared = await capability.prepareStart(target.candidate, input.signal);
+        let published = false;
+        try {
+            published = await capability.runExclusive(async () => {
+                const latest = await readActivationTarget(input, capability, prepared.candidate);
+                if (!latest)
+                    return false;
+                await publishActivationTarget(input, capability, latest, prepared);
+                return true;
+            });
+        }
+        finally {
+            if (!published)
+                await rollbackPreparedStart(prepared);
+        }
     }
     finally {
-        if (!published)
-            await rollbackPreparedStart(prepared);
+        endColdStart?.();
     }
 }
 async function readActivationTarget(input, capability, expected) {
     assertActivationUsable(input, capability);
     const available = await capability.readAvailableSnapshot();
     assertActivationUsable(input, capability);
-    const candidate = listEnabledMiniAppDefinitions(available).find(({ candidate: item }) => item.pluginId === input.pluginId)?.candidate;
-    if (!candidate) {
+    const definition = listEnabledMiniAppDefinitions(available).find(({ candidate: item }) => item.pluginId === input.pluginId);
+    const candidate = definition?.candidate;
+    if (!definition || !candidate) {
         throw new PluginSystemError('MINIAPP_NOT_AVAILABLE', 'Enabled MiniApp definition is not available');
     }
     if (expected && !sameMiniAppCandidate(candidate, expected)) {
@@ -82,7 +98,7 @@ async function readActivationTarget(input, capability, expected) {
     if (!context) {
         throw new PluginSystemError('MINIAPP_CATALOG_STALE', 'Mini App definition catalog cannot be activated');
     }
-    return { available, candidate, context };
+    return { available, candidate, source: definition.source, context };
 }
 async function publishActivationTarget(input, capability, target, prepared) {
     assertActivationUsable(input, capability);

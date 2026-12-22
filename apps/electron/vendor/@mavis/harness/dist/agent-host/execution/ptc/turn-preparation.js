@@ -1,8 +1,7 @@
 import { createPtcToolFactCollector, } from '@mavis/agent-core/tools';
-import { applyProcessLocalToolResultPolicy } from '../../runner/policy/process-local-tool-result-policy.js';
 import { observePtcAdmission } from '../../runner/observability/ptc-admission-observability.js';
 import { createPtcToolLabeler, createPtcTurnObserver, } from '../../runner/ptc/ptc-observability.js';
-import { isNativeTaskOutputTool, readPtcChildTools, readPtcNativeCatalog, readPtcTurnReminder, registerPtcTurnChildTodoWrite, } from './catalog.js';
+import { readPtcChildTools, readPtcNativeCatalog, readPtcTurnReminder, registerPtcTurnChildTodoWrite, } from './catalog.js';
 import { createPtcChildDisplayPreview } from './child/child-display-preview.js';
 import { createPtcCompactionReminderRestorer, } from './compaction-reminder.js';
 import { ptcStoredValuesBlock } from './session-store/index.js';
@@ -53,11 +52,7 @@ function readPtcReminderForRestore(input, logger) {
     }
     return reminder;
 }
-export function preparePtcExecution(tools, nativeTools, options, input) {
-    const rawPtcTools = readPtcChildTools(tools);
-    const ptcTools = rawPtcTools
-        ? applyProcessLocalToolResultPolicy(rawPtcTools, options.cliProductPolicy === true)
-        : undefined;
+export function preparePtcExecution(ptcTools, options, input) {
     const ptcFactCollector = createPtcToolFactCollector();
     const ptcResultProjection = options.createPtcResultProjection?.(ptcFactCollector);
     // Only PTC Turns get an observer, so only they report program-level metrics.
@@ -67,7 +62,6 @@ export function preparePtcExecution(tools, nativeTools, options, input) {
     const childDisplay = childDisplayPreview(input, options, ptcTools, labelTool);
     return {
         ptcTools,
-        canConsumeNativeTaskOutput: (ptcTools ?? nativeTools).some(isNativeTaskOutputTool),
         ptcFactCollector,
         context: {
             ptcFactCollector,

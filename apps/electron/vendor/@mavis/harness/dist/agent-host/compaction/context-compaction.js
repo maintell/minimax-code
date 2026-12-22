@@ -9,13 +9,13 @@ import { modelKey } from './model/compaction-model-plan.js';
 import { automaticAttemptInput, planAutomaticCompactionModel, } from './model/automatic-compaction-model.js';
 import { recordCheckpointAttemptBestEffort } from './diagnostics/checkpoint-attempt.js';
 import { logCheckpointGeneratedBestEffort } from './diagnostics/checkpoint-generated.js';
-import { compactionFailureDisplay, logCompactionFailureBestEffort, } from './diagnostics/compaction-failure.js';
+import { compactionFailureCode, compactionFailureDisplay, logCompactionFailureBestEffort, } from './diagnostics/compaction-failure.js';
 import { recordHistoryRepairBestEffort } from './diagnostics/history-repair.js';
 import { compactionTokenUsageMetadata, createCompactionTokenUsageAccumulator, persistedCompactionTokenUsage, readCompactionTokenUsage, rememberCompactionModelRole, } from './token-usage.js';
 export { createCompactionTokenUsageAccumulator, readCompactionTokenUsage } from './token-usage.js';
 export { recordCheckpointAttemptBestEffort } from './diagnostics/checkpoint-attempt.js';
 export { logCheckpointGeneratedBestEffort } from './diagnostics/checkpoint-generated.js';
-export { compactionFailureDisplay, logCompactionFailureBestEffort, } from './diagnostics/compaction-failure.js';
+export { compactionFailureCode, compactionFailureDisplay, logCompactionFailureBestEffort, } from './diagnostics/compaction-failure.js';
 export { recordHistoryRepairBestEffort } from './diagnostics/history-repair.js';
 // Mark fire-and-forget deliveries as consumed without retaining a pending
 // observer forever. `deliverObservation` catches both sync and async failures.
@@ -372,6 +372,7 @@ async function automaticCompactionFailure(input) {
         return { type: 'skip', reason: 'context_compaction_aborted_before_start' };
     }
     const timedOut = ranOutOfTime(input.deadline, input.signal);
+    const status = compactionFailureStatus(input.signal, attemptState.checkpoint);
     logCompactionFailureBestEffort(options.logger, {
         context,
         attemptId,
@@ -380,6 +381,7 @@ async function automaticCompactionFailure(input) {
         checkpoint: attemptState.checkpoint,
         model: input.model,
         error,
+        aborted: status === 'aborted',
     });
     const failure = compactionFailureDisplay(error, input.model);
     const lifecycle = await captureFailure(() => dependencies.lifecycle.failCommittedHistory({
@@ -392,8 +394,9 @@ async function automaticCompactionFailure(input) {
     observeCompactionBestEffort(dependencies.observer, {
         context,
         attemptId,
-        status: compactionFailureStatus(input.signal, attemptState.checkpoint),
+        status,
         reason: describeUnknownError(error),
+        errorCode: compactionFailureCode(error, attemptState.checkpoint, status === 'aborted'),
         ...compactionTokenUsageMetadata(persistedCompactionTokenUsage(input.providerTokenUsage.snapshot())),
         // Which model billed the attempt travels beside the totals; a subscriber sees the totals alone.
         modelRole: input.providerTokenUsage.role(),

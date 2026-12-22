@@ -1,3 +1,4 @@
+import { CUSTOM_PROVIDER_ID_PREFIX } from '@mavis/config';
 import { modelConfigForRef, normalizeModelThinkingEffortOptions, selectableEfforts, } from '../../service/model-system/index.js';
 const modelRef = (model) => `${model.providerId}/${model.modelId}`;
 const describeModel = (model) => `${model.displayName}（${modelRef(model)}）`;
@@ -65,21 +66,57 @@ export async function matchTaskModelCatalog(input) {
  * Bunny's read and write of the global task model. A name is saved only when it is
  * exactly an enabled catalog model's name, id or provider/model, never the nearest one.
  */
+async function readConnectedSshModelSets(peerRegistry) {
+    if (!peerRegistry)
+        return [];
+    try {
+        const runtimes = (await peerRegistry.list()).filter((rt) => rt.connected);
+        const seenHosts = new Set();
+        const uniqueByHost = runtimes.filter((rt) => {
+            if (seenHosts.has(rt.host))
+                return false;
+            seenHosts.add(rt.host);
+            return true;
+        });
+        const settled = await Promise.allSettled(uniqueByHost.map(async (rt) => {
+            const client = await peerRegistry.client(rt.runtimeId);
+            const resp = await client.listModels({});
+            const refs = new Set((resp.models ?? [])
+                .filter((m) => m.providerId && m.modelId)
+                .map((m) => `${m.providerId}/${m.modelId}`));
+            return { host: rt.hostDisplayName ?? rt.host, runtimeId: rt.runtimeId, refs };
+        }));
+        return settled.flatMap((entry) => (entry.status === 'fulfilled' ? [entry.value] : []));
+    }
+    catch {
+        return [];
+    }
+}
 export function taskModelTools(options) {
-    const { bunny, listModels, modelConfig, requireCaller, logger } = options;
+    const { bunny, listModels, modelConfig, peerRegistry, requireCaller, logger } = options;
     return {
         listTaskModels: async ({ callerSessionId }) => {
             await requireCaller(callerSessionId);
-            const [current, models] = await Promise.all([
+            const [current, models, sshSets] = await Promise.all([
                 bunny.taskModel(),
                 readEnabledTaskModelCatalog(listModels, logger),
+                readConnectedSshModelSets(peerRegistry),
             ]);
             const config = modelConfig?.();
             return {
                 ...(current
                     ? { current: { providerId: current.providerId, modelId: current.modelId } }
                     : {}),
-                models: models.map((entry) => toTaskModelCandidate(entry, config)),
+                models: models.map((entry) => {
+                    const ref = modelRef(entry);
+                    const missingHosts = sshSets
+                        .filter((hostModels) => !hostModels.refs.has(ref))
+                        .map((hostModels) => hostModels.host);
+                    return {
+                        ...toTaskModelCandidate(entry, config),
+                        ...(missingHosts.length ? { sshUnavailableHosts: missingHosts } : {}),
+                    };
+                }),
             };
         },
         setTaskModel: async ({ callerSessionId, model }) => {
@@ -99,7 +136,22 @@ export function taskModelTools(options) {
             const readBack = await bunny.taskModel();
             if (readBack?.providerId !== providerId || readBack.modelId !== modelId)
                 throw taskModelError('BUNNY_TASK_MODEL_READBACK_FAILED', `任务模型保存后回读对不上：想存 ${modelRef(match)}，读到 ${readBack ? modelRef(readBack) : '空'}。`);
-            return { model: { name: match.displayName, providerId, modelId }, confirmed: true };
+            const sshSets = await readConnectedSshModelSets(peerRegistry);
+            const ref = modelRef(match);
+            const sshWarnings = sshSets
+                .filter((entry) => !entry.refs.has(ref))
+                .map((entry) => ({
+                host: entry.host,
+                runtime_id: entry.runtimeId,
+                message: providerId.startsWith(CUSTOM_PROVIDER_ID_PREFIX)
+                    ? `派往开发机 ${entry.host} 的任务默认使用开发机自己的模型。如需指定 ${ref}，请先在该开发机上配置此模型。`
+                    : `开发机 ${entry.host} 尚未配置模型 ${ref}，派往该开发机的任务需先在设置中为该开发机配置对应模型 Provider。`,
+            }));
+            return {
+                model: { name: match.displayName, providerId, modelId },
+                confirmed: true,
+                ...(sshWarnings.length ? { sshWarnings } : {}),
+            };
         },
     };
 }

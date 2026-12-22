@@ -1,22 +1,47 @@
-import { matchesKeyboardEvent } from "@mavis/shared/keyboard-shortcuts";
+import { matchesKeyboardEvent, resolveShortcutBindings } from "@mavis/shared/keyboard-shortcuts";
 import { toKeyboardEvent } from "./embedded-browser-host-shortcut";
 /**
- * Reload of a Browser page, driven by the page itself.
- *
- * Cmd+R (macOS) / Ctrl+R (Windows) inside a page reloads that page. The page
- * claims the key in its own `before-input-event`: Electron cancels the app
- * menu shortcuts when that event is prevented, so the Window ▸ Reload
- * accelerator never reloads the whole app window while the page owns the
- * focus. Outside a page the menu accelerator keeps reloading the app window.
+ * Shared Electron menu accelerator for Window ▸ Reload. Embedded pages claim
+ * the same chord in `before-input-event` so pressing it inside a page performs
+ * a cache-bypassing page reload instead of reloading the whole app window.
  */
-const RELOAD_ACCELERATOR = {
-    mac: 'Command+R',
-    windows: 'Ctrl+R',
+export let WINDOW_RELOAD_MENU_ACCELERATOR = 'CmdOrCtrl+Shift+R';
+const HARD_RELOAD_ACCELERATOR = {
+    mac: 'Command+Shift+R',
+    windows: 'Ctrl+Shift+R',
 };
-/** Cmd+R (macOS) / Ctrl+R (Windows) pressed inside a Browser page. */
-export function isEmbeddedBrowserReloadShortcut(input, platform = process.platform) {
-    if (input.type !== 'keyDown' || input.isAutoRepeat || input.isComposing)
+function isHardReloadInput(input, platform) {
+    if (input.type !== 'keyDown' || input.isComposing)
         return false;
     const shortcutPlatform = platform === 'darwin' ? 'mac' : 'windows';
-    return matchesKeyboardEvent(RELOAD_ACCELERATOR[shortcutPlatform], toKeyboardEvent(input), shortcutPlatform);
+    return matchesKeyboardEvent(HARD_RELOAD_ACCELERATOR[shortcutPlatform], toKeyboardEvent(input), shortcutPlatform);
+}
+/**
+ * True when `input` must be claimed (`preventDefault()`) by the page. For
+ * `Cmd/Ctrl+Shift+R` this includes OS key-repeat events so holding the chord
+ * never falls through to the app menu's `WINDOW_RELOAD_MENU_ACCELERATOR`.
+ */
+export function claimsEmbeddedBrowserReloadShortcut(input, platform = process.platform, overrides = {}) {
+    if (input.type !== 'keyDown' || input.isComposing)
+        return false;
+    if (isHardReloadInput(input, platform))
+        return true;
+    if (input.isAutoRepeat)
+        return false;
+    const shortcutPlatform = platform === 'darwin' ? 'mac' : 'windows';
+    const event = toKeyboardEvent(input);
+    return resolveShortcutBindings('workspacePanel.refreshCurrentTab', overrides, shortcutPlatform).some((accelerator) => matchesKeyboardEvent(accelerator, event, shortcutPlatform));
+}
+/** Non-repeat reload or hard-reload shortcut that should trigger a page reload. */
+export function isEmbeddedBrowserReloadShortcut(input, platform = process.platform, overrides = {}) {
+    return !input.isAutoRepeat && claimsEmbeddedBrowserReloadShortcut(input, platform, overrides);
+}
+/** Dispatches a normal tab reload, or cache-bypassing reload specifically on Cmd/Ctrl+Shift+R. */
+export function runEmbeddedBrowserPageReload(input, webContents, reloadTab, platform = process.platform) {
+    if (isHardReloadInput(input, platform) &&
+        typeof webContents?.reloadIgnoringCache === 'function') {
+        webContents.reloadIgnoringCache();
+        return;
+    }
+    reloadTab();
 }

@@ -6,6 +6,11 @@ function toGatewayCaller(caller) {
         ...(caller.hostSessionId !== undefined ? { hostSessionId: caller.hostSessionId } : {}),
     };
 }
+function anyStop(signal, detachSignal) {
+    if (!signal || !detachSignal)
+        return signal ?? detachSignal;
+    return AbortSignal.any([signal, detachSignal]);
+}
 /**
  * Page-path entry: the Electron bridge supplies the trusted tab identity, the gateway enforces
  * policy. A call that needs a grant the user has not chosen yet waits for the choice (the page is
@@ -29,6 +34,17 @@ export function createProcessLocalMiniAppAgentApplication(gateway, waits) {
             ...(model !== undefined ? { model } : {}),
             ...(whenBusy !== undefined ? { whenBusy } : {}),
         }, { ...(signal ? { signal } : {}), ...(onEvent ? { onEvent } : {}) })),
+        sessionRun: ({ caller, text, sessionId, whenBusy, signal, detachSignal, onEvent, onWaiting }) => 
+        // A page that goes away while the user is still asked stops waiting too.
+        waiting(caller, { signal: anyStop(signal, detachSignal), onWaiting }, () => gateway.sessionRun(toGatewayCaller(caller), {
+            text,
+            ...(sessionId !== undefined ? { sessionId } : {}),
+            ...(whenBusy !== undefined ? { whenBusy } : {}),
+        }, {
+            ...(signal ? { signal } : {}),
+            ...(detachSignal ? { detachSignal } : {}),
+            ...(onEvent ? { onEvent } : {}),
+        })),
         models: ({ caller }) => gateway.models(toGatewayCaller(caller)),
         agents: ({ caller }) => gateway.agents(toGatewayCaller(caller)),
         create: ({ caller, agent, signal, onWaiting }) => waiting(caller, { signal, onWaiting }, () => gateway.create(toGatewayCaller(caller), agent === undefined ? undefined : { agent })),

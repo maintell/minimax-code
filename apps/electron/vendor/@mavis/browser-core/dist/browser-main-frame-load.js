@@ -213,19 +213,16 @@ function isGetLoad(load) {
     return load.requestMethod?.toUpperCase() === 'GET';
 }
 /**
- * A GET navigation the server already answered (a redirect or the response)
- * whose new document has not committed: nothing is resubmitted by leaving it
- * loading, so navigate and reload report it as pending instead of timing out
- * and resetting the connection, which would also stop the load.
+ * A GET navigation whose document request is out (answered with a redirect or
+ * a response, or not answered yet) and whose new document has not committed:
+ * nothing is resubmitted by leaving it loading, so navigate and reload report
+ * it as pending instead of timing out and resetting the connection, which
+ * would also stop the load.
  */
-export function answeredGetLoad(load) {
-    return load &&
-        isGetLoad(load) &&
-        (load.redirectStatus !== undefined || load.httpStatus !== undefined)
-        ? load
-        : undefined;
+export function pendingGetLoad(load) {
+    return load && isGetLoad(load) ? load : undefined;
 }
-/** Thrown by the navigation waits when an answered GET load is still pending at their deadline. */
+/** Thrown by the navigation waits when a GET load is still pending at their deadline. */
 export class MainFrameNavigationPending extends Error {
     load;
     constructor(load) {
@@ -247,7 +244,9 @@ export function pendingNavigationResult(action, load, fields, now = Date.now()) 
         ...fields,
         ...(load.url ? { url: load.url } : {}),
         navigation: { detected: true, urlChanged: true, loaded: false, ...pendingLoadFacts(load) },
-        message: `The server answered the ${action} with HTTP ${status}, but the new page was still loading after ${seconds}s; the page shown is still the previous one.`,
+        message: status === undefined
+            ? `The ${action} request was sent, but the server had not answered it after ${seconds}s; the page shown is still the previous one and the new page keeps loading.`
+            : `The server answered the ${action} with HTTP ${status}, but the new page was still loading after ${seconds}s; the page shown is still the previous one.`,
         recovery: 'Wait for the page with wait (a url or load condition, longer timeout), or inspect again in a few seconds. Navigating again starts the slow load over.',
     };
 }

@@ -73,6 +73,12 @@ export const sessions = sqliteTable('local_runtime_sessions', {
     index('idx_local_runtime_sessions_project_agent_root_recency_v6')
         .on(table.projectId, table.agentName, table.archived, desc(table.updatedAtMs), desc(table.createdAtMs), asc(table.sessionId))
         .where(sql `${table.columnarVersion} = 3 AND ${table.parentSessionId} IS NULL AND ${table.visibility} <> 'hidden' AND ${table.sessionKind} NOT IN ('peek', 'cron')`),
+    index('idx_local_runtime_sessions_project_sidebar_recency_v1')
+        .on(table.projectId, table.archived, desc(table.updatedAtMs), desc(table.createdAtMs), asc(table.sessionId), table.visibility, table.sessionKind)
+        .where(sql `${table.columnarVersion} = 3 AND ${table.parentSessionId} IS NULL`),
+    index('idx_local_runtime_sessions_conversation_roots_v1')
+        .on(table.sessionType, table.sessionKind)
+        .where(sql `${table.sessionType} = 'root' AND ${table.sessionKind} = 'conversation'`),
 ]);
 export const sessionSchemaMigrations = sqliteTable('local_runtime_session_schema_migrations', {
     migrationKey: text('migration_key').primaryKey(),

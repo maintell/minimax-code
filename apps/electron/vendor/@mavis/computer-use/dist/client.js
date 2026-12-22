@@ -7,6 +7,7 @@ import { createCuaStructuredLogger, cuaForegroundChange, } from './cua-logging.j
 import { callCuaToolWithDeliveryMode, mapRequestToCuaTool, normalizeCuaResult } from './mapping.js';
 import { observeLaunchedWindows } from './cua-launch-observation.js';
 import { DAEMON_STOP_TIMEOUT_MS, reclaimProfileDaemons, startOwnedDaemon, stopOrphanDaemon, requestComponentPermissions, } from './daemon.js';
+import { isMacosDirectCaptureProbeSupported } from './os-support.js';
 import { acquireDesktopLock, desktopLockRoot, processAlive, } from './desktop-lock.js';
 import { detectShadowLaunchConflict, openShadowSession, probeShadowCapture, reclaimShadowRegistry, shadowAuthError, shadowFallbackReason, shadowLaunchedProcess, ShadowDesktopUnavailable, ShadowHostError, verifyShadowDriverSession, waitProcessExit, } from './shadow-desktop/index.js';
 import { isHostDesktopAllowedForSessionSync, readHostDesktopChoiceSync, readUseHostDesktopSync, } from './shadow-desktop/host-desktop-preference.js';
@@ -125,7 +126,7 @@ function hostDesktopNotAllowedMessage(reason) {
             : reason === 'shadow_credentials_required'
                 ? `Stop using Computer Use for this task. Tell the user in plain words that Windows needs their account password (not their Windows Hello PIN) to sign in to the background desktop, end your reply with <genui-computer-desktop-setup reason="credentials_required" /> on its own line and wait: it lets them save their Windows password or use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
                 : reason === 'shadow_credentials_rejected'
-                    ? `Stop using Computer Use for this task. Tell the user in plain words that Windows rejected the saved username or password for the background desktop (it was cleared and will not be retried automatically, to avoid locking their account; note that it needs the account password, not a Windows Hello PIN). End your reply with <genui-computer-desktop-setup reason="credentials_rejected" /> on its own line and wait: it lets them enter the password again or use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
+                    ? `Stop using Computer Use for this task. Tell the user in plain words that Windows rejected the saved username or password for the background desktop (it was cleared and will not be retried automatically, to avoid locking their account; note that it needs the account password, not a Windows Hello PIN, and on a Microsoft account PC with "Only allow Windows Hello sign-in for Microsoft accounts on this device" turned on in Windows Settings > Accounts > Sign-in options they must turn that off and unlock once with their password first). End your reply with <genui-computer-desktop-setup reason="credentials_rejected" /> on its own line and wait: it lets them enter the password again or use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
                     : reason === 'shadow_policy_blocked'
                         ? `Stop using Computer Use for this task. Tell the user in plain words that their organization's policy turns off Remote Desktop on this computer, so there is no background desktop and only their IT administrator can change that. End your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
                         : SHADOW_PERMANENT_REASONS.has(reason)
@@ -148,7 +149,7 @@ function hostDesktopSetupMessage(reason) {
         : reason === 'shadow_credentials_required'
             ? `Stop using Computer Use for this task. Tell the user in plain words that Windows needs their account password (not their Windows Hello PIN) to sign in to the background desktop, end your reply with <genui-computer-desktop-setup reason="credentials_required" /> on its own line and wait: it lets them save their Windows password, or choose "Later" to let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
             : reason === 'shadow_credentials_rejected'
-                ? `Stop using Computer Use for this task. Tell the user in plain words that Windows rejected the saved username or password for the background desktop (it was cleared and will not be retried automatically, to avoid locking their account; note that it needs the account password, not a Windows Hello PIN). End your reply with <genui-computer-desktop-setup reason="credentials_rejected" /> on its own line and wait: it lets them enter the password again, or choose "Later" to let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
+                ? `Stop using Computer Use for this task. Tell the user in plain words that Windows rejected the saved username or password for the background desktop (it was cleared and will not be retried automatically, to avoid locking their account; note that it needs the account password, not a Windows Hello PIN, and on a Microsoft account PC with "Only allow Windows Hello sign-in for Microsoft accounts on this device" turned on in Windows Settings > Accounts > Sign-in options they must turn that off and unlock once with their password first). End your reply with <genui-computer-desktop-setup reason="credentials_rejected" /> on its own line and wait: it lets them enter the password again, or choose "Later" to let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`
                 : `Stop using Computer Use for this task. Tell the user in plain words that the background desktop is not turned on on this computer, end your reply with <genui-computer-desktop-setup /> on its own line and wait: it lets them turn it on, or choose "Later" to let you use their own desktop (also ${HOST_DESKTOP_SETTING}). Try again after they choose.`;
     return [
         `The background desktop cannot be used: ${plain} (code ${reason}). The user has not chosen yet whether Computer Use may run on their own desktop, so nothing ran.`,
@@ -1239,9 +1240,10 @@ export function createComputerUseClient(options) {
             !['not_checked', 'ready'].includes(directCaptureStatus) ||
             status.direct_capture_error != null ||
             status.direct_capture_verification_error != null;
+        const directCaptureRequired = isMacosDirectCaptureProbeSupported(component?.manifest.version);
         const live = probed && capturable === true && directCaptureStatus === 'ready';
         const previouslyVerified = !probed && capturable === null && directCaptureStatus === 'not_checked' && !!verification;
-        const captureReady = attributed && !failed && (live || previouslyVerified);
+        const captureReady = attributed && !failed && (!directCaptureRequired || live || previouslyVerified);
         const granted = accessibility && screenRecording && captureReady;
         return {
             supported: true,
@@ -1258,11 +1260,13 @@ export function createComputerUseClient(options) {
             permissionSource: source,
             captureReadiness: !attributed || failed
                 ? 'unavailable'
-                : live
-                    ? 'live'
-                    : previouslyVerified
-                        ? 'previously_verified'
-                        : 'unverified',
+                : !directCaptureRequired
+                    ? 'not_required'
+                    : live
+                        ? 'live'
+                        : previouslyVerified
+                            ? 'previously_verified'
+                            : 'unverified',
             ...(!granted
                 ? {
                     code: accessibility && screenRecording

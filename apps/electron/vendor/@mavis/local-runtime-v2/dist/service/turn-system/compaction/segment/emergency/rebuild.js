@@ -39,7 +39,9 @@ export async function emergencyRebuild(host, input) {
         const { formatTime, counter } = host;
         const { level } = pending.classification;
         const files = host.ports.emergencyFiles;
-        const before = host.footprint(model, current.records.map((record) => record.message), snapshot);
+        const activeMessages = current.records.map((record) => record.message);
+        const beforeTrigger = host.footprint(model, activeMessages, snapshot, sessionId);
+        const beforeLocal = host.footprint(model, activeMessages, snapshot);
         const facts = await resolveSegmentFacts(host.ports, sessionId, current.records);
         const descriptions = await describedAssets(host, sessionId);
         const levelled = await applyRebuildLevel({
@@ -72,7 +74,7 @@ export async function emergencyRebuild(host, input) {
             material,
             shares: budget.shares,
             counter,
-            tokensBefore: before.inputTokens,
+            tokensBefore: beforeTrigger.inputTokens,
             timestamp: nowMs,
             formatTime,
         });
@@ -103,7 +105,7 @@ export async function emergencyRebuild(host, input) {
                 summary: segment.header.summary,
                 messages: segment.messages,
                 messagesBefore: current.records.length,
-                before,
+                before: beforeLocal,
                 after,
                 segment: {
                     sourceIndexes: segment.sourceIndexes,

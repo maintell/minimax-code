@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, isNull, lte, lt, min, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, isNull, lte, lt, min, ne, notInArray, or, sql } from 'drizzle-orm';
 import { queueSessionFilter, queueStatusFilter } from '../../../infra/db/queue-storage.js';
 import { queueItems, queuePauses } from '../../../infra/db/schema/queue.js';
 /**
@@ -118,18 +118,18 @@ function blocksQueueCandidate(db, input) {
         return true;
     if (bypassesQueueOrder(input.priority))
         return false;
-    const queueClaimId = 'queueClaimId' in input.priority ? input.priority.queueClaimId : undefined;
-    if (queueClaimId) {
-        return claimedQueueItemBlocks(db, input.sessionId, input.priority, queueClaimId);
+    if ('queueClaimId' in input.priority && input.priority.queueClaimId) {
+        return claimedQueueItemBlocks(db, input.sessionId, input.priority, input.priority.queueClaimId);
     }
     if (input.priority.kind === 'selected-queue-item')
         return true;
     if (input.priority.kind === 'continued-queue-head')
         return true;
+    const skipDeferredGoalRows = input.priority.kind === 'background-task-delivery';
     return Boolean(db
         .select({ id: queueItems.id })
         .from(queueItems)
-        .where(and(queueSessionFilter(input.sessionId), queueStatusFilter('queued', 'claimed'), lte(queueItems.createdAtMs, input.priority.candidateCreatedAtMs)))
+        .where(and(queueSessionFilter(input.sessionId), queueStatusFilter('queued', 'claimed'), lte(queueItems.createdAtMs, input.priority.candidateCreatedAtMs), ...(skipDeferredGoalRows ? [ne(queueItems.source, 'thread-goal')] : [])))
         .orderBy(asc(queueItems.id))
         .limit(1)
         .get());

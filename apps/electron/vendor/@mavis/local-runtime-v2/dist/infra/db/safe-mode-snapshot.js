@@ -1,6 +1,6 @@
 // GENERATED FILE — DO NOT EDIT BY HAND.
 // Regenerate with: node scripts/generate-local-runtime-schema-snapshot.mjs
-// Source: sqlite_master after running ALL_MIGRATIONS (schema version 76).
+// Source: sqlite_master after running ALL_MIGRATIONS (schema version 78).
 //
 // Safe-mode startup replays these idempotent statements to backfill schema
 // structure when a migration is quarantined; the contract test in
@@ -184,5 +184,10 @@ export const SCHEMA_SNAPSHOT_STATEMENTS = [
     'CREATE INDEX IF NOT EXISTS idx_task_suggestions_source ON local_runtime_task_suggestions\n        (scope_id, source_session_id, source_turn_id)',
     "CREATE TABLE IF NOT EXISTS local_runtime_share_installation (\n      kind TEXT NOT NULL CHECK (kind IN ('plugin','skill')),\n      local_key TEXT NOT NULL,\n      share_code TEXT NOT NULL,\n      version_id TEXT NOT NULL,\n      content_digest TEXT NOT NULL,\n      sharer_profile_id TEXT NOT NULL,\n      installed_at_ms INTEGER NOT NULL,\n      PRIMARY KEY (kind, local_key)\n    )",
     "CREATE TABLE IF NOT EXISTS local_runtime_plugin_miniapp_grant (\n      account_id TEXT NOT NULL,\n      plugin_id TEXT NOT NULL,\n      plugin_source TEXT NOT NULL,\n      permission TEXT NOT NULL,\n      resource TEXT NOT NULL DEFAULT '',\n      decision TEXT NOT NULL,\n      updated_at_ms INTEGER NOT NULL,\n      PRIMARY KEY (account_id, plugin_id, plugin_source, permission, resource),\n      CONSTRAINT local_runtime_plugin_miniapp_grant_source\n        CHECK (plugin_source IN ('local', 'official')),\n      CONSTRAINT local_runtime_plugin_miniapp_grant_decision CHECK (decision IN ('allow', 'deny'))\n    )",
+    'CREATE INDEX IF NOT EXISTS idx_local_runtime_file_api_uploads_cache_key_expiry\n      ON local_runtime_file_api_uploads(cache_key, expires_at_ms)',
+    'CREATE INDEX IF NOT EXISTS idx_local_runtime_file_api_uploads_expires_at\n      ON local_runtime_file_api_uploads(expires_at_ms)',
+    'CREATE INDEX IF NOT EXISTS idx_local_runtime_projects_listed_position_v1\n      ON local_runtime_projects(\n        hidden,\n        pinned,\n        order_index ASC,\n        COALESCE(listed_at_ms, created_at_ms) DESC,\n        project_id ASC\n      )',
+    'CREATE INDEX IF NOT EXISTS idx_local_runtime_sessions_project_sidebar_recency_v1\n      ON local_runtime_sessions(\n        project_id,\n        archived,\n        updated_at_ms DESC,\n        created_at_ms DESC,\n        session_id ASC,\n        visibility,\n        session_kind\n      )\n      WHERE columnar_version = 3 AND parent_session_id IS NULL',
+    "CREATE INDEX IF NOT EXISTS idx_local_runtime_sessions_conversation_roots_v1\n      ON local_runtime_sessions(session_type, session_kind)\n      WHERE session_type = 'root' AND session_kind = 'conversation'",
 ];
 //# sourceMappingURL=safe-mode-snapshot.js.map

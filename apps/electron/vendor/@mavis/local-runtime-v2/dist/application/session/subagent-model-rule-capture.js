@@ -3,7 +3,8 @@ import { emitSubagentTelemetry, SUBAGENT_TELEMETRY_EVENT, } from '../../service/
 import { decideSubagentModelRule, MANAGED_MINIMAX_PROVIDER_ID, modelConfigForRef, normalizeModelThinkingEffortOptions, parseSourceQualifiedModelKey, subagentModelRuleCatalog, unknownSubagentModelRules, } from '../../service/model-system/index.js';
 /**
  * A subagent model rule only applies to a Task tool child whose target Agent is
- * Auto and whose task call named no model. The returned source goes ahead of the
+ * Auto and whose task call named no model. A Follow target Agent, or one with
+ * its own model, never reaches a rule. The returned source goes ahead of the
  * parent source.
  *
  * `resolveEffectiveAgentModelSelection` resolves the FIRST source that names a
@@ -34,25 +35,30 @@ export function subagentSubstitutionSource(input) {
 function evaluateRule(input) {
     const catalog = subagentModelRuleCatalog(input.config);
     const rules = input.rules?.read(input.config) ?? unknownSubagentModelRules();
-    const parentModel = input.resolveParentRunModel();
-    const targetAgentModel = input.targetSource?.selection?.model;
-    const taskModel = input.task?.model;
+    const selection = selectionFacts(input);
     return {
         rules,
-        decision: decideSubagentModelRule({
-            rules,
-            catalog,
-            ...(targetAgentModel ? { targetAgentModel } : {}),
-            ...(taskModel === undefined ? {} : { taskModel }),
-            ...(parentModel === undefined ? {} : { parentModel }),
-        }),
+        decision: decideSubagentModelRule({ rules, catalog, ...selection }),
+        ...selection,
+        ...parentFacts(input.parent),
+    };
+}
+/** The selection facts one decision reads and the decision log reports. */
+function selectionFacts(input) {
+    const targetAgentModel = input.targetSource?.selection?.model;
+    const taskModel = input.task?.model;
+    const parentModel = input.resolveParentRunModel();
+    return {
         ...(targetAgentModel ? { targetAgentModel } : {}),
+        ...(input.targetAgentFollowsParent === true ? { targetAgentFollowsParent: true } : {}),
         ...(taskModel === undefined ? {} : { taskModel }),
         ...(parentModel === undefined ? {} : { parentModel }),
-        ...(input.parent?.effort === undefined ? {} : { parentEffort: input.parent.effort }),
-        ...(input.parent?.contextWindow === undefined
-            ? {}
-            : { parentContextWindow: input.parent.contextWindow }),
+    };
+}
+function parentFacts(parent) {
+    return {
+        ...(parent?.effort === undefined ? {} : { parentEffort: parent.effort }),
+        ...(parent?.contextWindow === undefined ? {} : { parentContextWindow: parent.contextWindow }),
     };
 }
 function substitutionSource(config, rule) {
@@ -176,7 +182,7 @@ function correlationFields(input, entry) {
 }
 function selectionInputFields(evaluation) {
     return {
-        target_agent_model: evaluation.targetAgentModel ?? 'auto',
+        target_agent_model: evaluation.targetAgentModel ?? (evaluation.targetAgentFollowsParent ? 'follow' : 'auto'),
         task_model: evaluation.taskModel ?? 'none',
         parent_model: evaluation.parentModel ?? '',
         parent_effort: evaluation.parentEffort ?? '',

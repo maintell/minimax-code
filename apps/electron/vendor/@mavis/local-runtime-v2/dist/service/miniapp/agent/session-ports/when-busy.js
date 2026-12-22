@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { miniAppSendOrigin } from '@mavis/shared/miniapp-send-origin';
 import { createUserMessageId, } from '../../../session-system/index.js';
 import { detach, settleQuietly } from '../../../channel-system/settle.js';
-import { MiniAppAgentError } from '../contracts.js';
+import { MiniAppAgentError, } from '../contracts.js';
 import { abortError } from '../gateway-admission.js';
 import { modelSelectionFromQueue, modelSelectionFromRecord } from '../model-selection.js';
-import { ABORTED, abortQuietly, beforeDispatch, confirmCancelled, deliverChecked, emit, errorFields, finish, followOwnedTurn, outcomeUnknown, preDeliveryCheck, read, readField, rejectedTurn, resumeAfterStaleTerminal, settleAbortedTurn, TIMED_OUT, timeoutPromise, } from './turn-follow.js';
-import { watchRequeue } from './requeue-watch.js';
+import { ABORTED, abortQuietly, beforeDispatch, committedRows, confirmCancelled, deliverChecked, detachedError, detachedOnly, emit, errorFields, finish, followOwnedTurn, outcomeUnknown, preDeliveryCheck, read, readField, rejectedTurn, resumeAfterStaleTerminal, settleAbortedTurn, TIMED_OUT, timeoutPromise, } from './turn-follow.js';
+import { QUEUE_REMOVED, watchRequeue, } from './requeue-watch.js';
 /** The Desktop composer steer producer semantics: never extends a finished answer, kept on stop. */
 const MINIAPP_STEER_PRODUCER = 'miniapp-steer';
 /** Rejections that mean "a turn is running or work is queued ahead": the text waits in the queue. */
@@ -37,7 +38,7 @@ export async function runWhenBusy(options, input, run) {
     const message = newMessageIdentity(input.sessionId);
     // Watched before the text is handed over: the running turn may put it back at any point after.
     const requeue = input.whenBusy === 'steer'
-        ? watchRequeue(options, input.sessionId, message.userMessageId)
+        ? watchRequeue(options, input.sessionId, message.userMessageId, input.detachSignal)
         : undefined;
     try {
         return await deliverMessage(options, input, {
@@ -55,6 +56,7 @@ async function deliverMessage(options, input, run) {
     const placement = await placeMessage(options, input, message);
     if (placement.kind === 'turn') {
         input.onOwnTurn?.();
+        reportOwnTurn(options, input, placement);
         return followOwnedTurn(options, input, { ...run, turnId: placement.turnId });
     }
     if (placement.kind === 'pending') {
@@ -66,11 +68,29 @@ async function deliverMessage(options, input, run) {
         return await awaitLanding(options, input, { ...run, placement });
     }
     catch (error) {
-        if (!(error instanceof MiniAppAgentError) && placement.kind === 'queued') {
-            await cancelQueuedQuietly(options, input.sessionId, placement);
+        if (!(error instanceof MiniAppAgentError)) {
+            if (placement.kind === 'queued')
+                await cancelQueuedQuietly(options, input, placement);
+            if (placement.kind === 'pending')
+                holdPendingSteerTurn(input, placement.turnId);
         }
         throw error;
     }
+}
+/** The call's own text opened `turnId` in a user's session; switching `session:run` off stops it. */
+export function reportOwnTurn(options, input, turn) {
+    const { turnId, completion } = turn;
+    input.onHostTurn?.({
+        turnId,
+        completion,
+        abort: () => abortQuietly(options, input.sessionId, turnId, 'miniapp-permission-revoked'),
+    });
+}
+/** Holds the call's slot until the running turn a pending steer was handed to ends. */
+function holdPendingSteerTurn(input, turnId) {
+    if (!input.onHostTurn || !input.terminals)
+        return;
+    input.onHostTurn({ turnId, completion: input.terminals.ended(turnId) });
 }
 function newMessageIdentity(sessionId) {
     const requestId = randomUUID();
@@ -90,7 +110,10 @@ async function placeMessage(options, input, message) {
     if (first.kind !== 'busy')
         return first;
     const kept = await keepEmptiedPausedQueue(options, input, message, first);
-    return kept.kind === 'turn' ? kept : enqueueMessage(options, input, message);
+    if (kept.kind === 'turn')
+        return kept;
+    await input.recheckTarget?.();
+    return enqueueMessage(options, input, message);
 }
 /**
  * An idle session behind a paused queue starts the turn only when nothing the user stopped is
@@ -101,13 +124,19 @@ async function keepEmptiedPausedQueue(options, input, message, busy) {
         !(await isPausedWithoutQueuedItems(options, input.sessionId))) {
         return busy;
     }
+    await input.recheckTarget?.();
     const kept = await startMessage(options, input, message, { resumePausedQueue: true });
     return kept.kind === 'turn' ? kept : busy;
 }
-function messageProvenance(sessionId, message) {
+/**
+ * A `session.run` text carries its Mini App as `sourceContext.origin`; the queue, a requeued
+ * batch and the committed message keep it from here, whichever way the text reaches a turn.
+ */
+function messageProvenance(sessionId, message, originPluginId) {
     return {
         source: 'miniapp',
         routingFingerprint: `miniapp:${sessionId}:${message.requestId}`,
+        ...(originPluginId ? { sourceContext: { origin: miniAppSendOrigin(originPluginId) } } : {}),
     };
 }
 async function startMessage(options, input, message, resume = {}) {
@@ -116,16 +145,16 @@ async function startMessage(options, input, message, resume = {}) {
         sessionId,
         allowQueue: false,
         input: { text: input.text },
-        provenance: messageProvenance(sessionId, message),
+        provenance: messageProvenance(sessionId, message, input.originPluginId),
         userMessageId: message.userMessageId,
         ...(resume.resumePausedQueue
             ? { resumePausedQueue: true, clientIntent: 'paused-queue-keep' }
             : {}),
-        delivery: preDeliveryCheck(input.beforeDelivery),
+        delivery: preDeliveryCheck(input.beforeDelivery, input.recheckTarget),
     }));
     if (result.accepted) {
         ignoreCompletion(result.completion);
-        return { kind: 'turn', turnId: result.turnId };
+        return { kind: 'turn', turnId: result.turnId, completion: result.completion };
     }
     if (QUEUE_FALLBACK_REASONS.has(result.reason))
         return { kind: 'busy', reason: result.reason };
@@ -139,8 +168,8 @@ async function steerMessage(options, input, message) {
         producerId: MINIAPP_STEER_PRODUCER,
         idempotencyKey: message.requestId,
         userMessageId: message.userMessageId,
-        provenance: messageProvenance(sessionId, message),
-        ...preDeliveryCheck(input.beforeDelivery),
+        provenance: messageProvenance(sessionId, message, input.originPluginId),
+        ...preDeliveryCheck(input.beforeDelivery, input.recheckTarget),
     }));
     if (!result.delivered) {
         if (QUEUE_FALLBACK_REASONS.has(result.reason))
@@ -149,7 +178,7 @@ async function steerMessage(options, input, message) {
     }
     if (result.mode === 'activated') {
         ignoreCompletion(result.completion);
-        return { kind: 'turn', turnId: result.turnId };
+        return { kind: 'turn', turnId: result.turnId, completion: result.completion };
     }
     if (result.mode === 'steered')
         return { kind: 'pending', turnId: result.turnId };
@@ -164,14 +193,14 @@ async function enqueueMessage(options, input, message) {
         sessionId,
         allowQueue: true,
         input: { text: input.text },
-        provenance: messageProvenance(sessionId, message),
+        provenance: messageProvenance(sessionId, message, input.originPluginId),
         userMessageId: message.userMessageId,
     });
     if (!result.accepted)
         throw rejectedTurn();
     if (result.mode !== 'queued') {
         ignoreCompletion(result.completion);
-        return { kind: 'turn', turnId: result.turnId };
+        return { kind: 'turn', turnId: result.turnId, completion: result.completion };
     }
     emit(input.onEvent, [{ type: 'run.queued', sessionId, position: result.queue.position }]);
     const model = await frozenItemModel(options, sessionId, result.queue.itemId);
@@ -225,19 +254,22 @@ async function awaitLanding(options, input, wait) {
         return { turnId: landing.turnId, status: 'steered' };
     }
     input.onOwnTurn?.();
-    const model = await ownTurnModel(options, input, wait);
+    const own = await ownTurn(options, input, wait, landing.turnId);
+    reportOwnTurn(options, input, { turnId: landing.turnId, completion: own.completion });
     // Keep the call's own start as the question boundary: the turn may already have asked by now,
     // and a queued text only runs once questions of earlier turns were settled.
-    return followOwnedTurn(options, { ...input, model }, { ...wait, turnId: landing.turnId });
+    return followOwnedTurn(options, { ...input, model: own.model }, { ...wait, turnId: landing.turnId });
 }
 /** Reads frames until the text's row shows up; the queued item's settlement ends the wait only on removal. */
 async function nextLanding(options, sessionId, wait) {
     const queue = watchQueueSettlement(wait.placement);
     try {
         for (;;) {
-            const next = await read(wait.source, queue.stopOr(wait.aborted));
+            const next = await read(wait.source, stopWaiting(wait, queue));
             if (next === ABORTED)
                 return ABORTED;
+            if (next === QUEUE_REMOVED)
+                throw removedBeforeRunning();
             if (next === TIMED_OUT) {
                 throw outcomeUnknown('Mini App Agent queued message settled but was not seen in a turn');
             }
@@ -252,7 +284,7 @@ async function nextLanding(options, sessionId, wait) {
             if (landing)
                 return landing;
             if (endsPendingTurn(wait, next.value))
-                wait.requeue?.resolve();
+                await wait.requeue?.resolve();
             await resumeAfterStaleTerminal(options, sessionId, wait.source, next.value);
         }
     }
@@ -260,11 +292,22 @@ async function nextLanding(options, sessionId, wait) {
         queue.dispose();
     }
 }
-/** The turn a steer was handed to ended without reading it: the text is back in the queue now. */
+/** The turn a steer was handed to ended without reading it: refresh its requeued item now. */
 function endsPendingTurn(wait, frame) {
     return (wait.placement.kind === 'pending' &&
         frame.kind === 'turn-terminal' &&
         frame.turnId === wait.placement.turnId);
+}
+/**
+ * What ends the wait besides the text's row: the call's cancel, its queued item settling, or the
+ * item a running turn put the steer back into being removed before it ran (a user deleting it).
+ */
+function stopWaiting(wait, queue) {
+    const stop = queue.stopOr(wait.aborted);
+    return wait.requeue ? Promise.race([stop, wait.requeue.removed()]) : stop;
+}
+function removedBeforeRunning() {
+    return new MiniAppAgentError('REQUEST_CANCELLED', 'Mini App Agent queued message was removed before it ran');
 }
 const QUEUE_SETTLED = Symbol('queue-settled');
 /** Watches a queued item's completion; a steer has nothing to watch. */
@@ -287,7 +330,7 @@ function watchQueueSettlement(placement) {
             settled = undefined;
             // `queue-cancelled` / `queue-composer-transferred` come only from a removal before activation.
             if (outcome?.status === 'aborted' && (outcome.reason ?? '').startsWith('queue-')) {
-                throw new MiniAppAgentError('REQUEST_CANCELLED', 'Mini App Agent queued message was removed before it ran');
+                throw removedBeforeRunning();
             }
             if (outcome?.status !== 'completed') {
                 deadline = timeoutPromise(LANDING_AFTER_SETTLE_TIMEOUT_MS);
@@ -314,30 +357,32 @@ function landingOf(frame, userMessageId) {
         return undefined;
     return { turnId: frame.turnId, steered: readField(row, 'kind') === STEERED_USER_KIND };
 }
-function committedRows(frame) {
-    if (frame.kind === 'durable-message')
-        return [frame.data];
-    if (frame.kind !== 'message-committed')
-        return [];
-    const rows = readField(frame.data, 'messages');
-    return Array.isArray(rows) ? rows : [];
-}
 /** Message kind of a user row a running turn took in (`UserMessageTurnDelivery.consumeSteering`). */
 const STEERED_USER_KIND = 'steered_user';
 /**
- * The model the text's own turn runs on: the one its queue item froze, whether the call queued it
- * or the runtime put a steer back. All calls following that turn report the same.
+ * The turn the text opened once it waited. Its model is the one its queue item froze, whether the
+ * call queued it or the runtime put a steer back; all calls following that turn report the same.
  */
-async function ownTurnModel(options, input, wait) {
-    if (wait.placement.kind === 'queued' && wait.placement.model)
-        return wait.placement.model;
+async function ownTurn(options, input, wait, turnId) {
+    const { placement } = wait;
+    if (placement.kind === 'queued') {
+        return {
+            model: placement.model ?? (await landedModel(options, input.sessionId, input.model)),
+            completion: placement.settled,
+        };
+    }
     const requeued = await wait.requeue?.item();
-    return requeued?.model ?? landedModel(options, input.sessionId, input.model);
+    return {
+        model: requeued?.model ?? (await landedModel(options, input.sessionId, input.model)),
+        completion: input.terminals?.ended(turnId) ?? Promise.resolve(),
+    };
 }
 /** A turn without a frozen model runs on the session's model as it is when the turn starts. */
 async function landedModel(options, sessionId, fallback) {
     try {
         const record = await options.repository.get(sessionId);
+        if (record?.sessionKind === 'channel')
+            return undefined;
         return (record && modelSelectionFromRecord(record)) ?? fallback;
     }
     catch {
@@ -345,19 +390,36 @@ async function landedModel(options, sessionId, fallback) {
     }
 }
 /**
- * A steer handed to a running turn cannot be withdrawn. A queued text is removed from the queue;
- * one already claimed has opened (or is opening) its own turn, which is stopped like `run`'s.
+ * A steer handed to a running turn cannot be withdrawn while that turn may read it, and holds the
+ * call's slot until that running turn ends; a single unmerged item the turn already put back into
+ * the queue and that is still waiting there is removed instead (on cancel, revoke or detach). A
+ * queued text is removed from the queue; one already claimed has opened (or is opening) its own
+ * turn, which holds the slot until `placement.settled` and is stopped like `run`'s.
  */
 async function cancelWaiting(options, input, wait) {
     const { sessionId } = input;
     const { placement } = wait;
     if (placement.kind === 'pending') {
+        const requeued = await wait.requeue?.item({ onlyAlreadyQueued: detachedOnly(input) });
+        if (requeued?.waiting &&
+            requeued.singleMessage &&
+            (await removeQueued(options, sessionId, requeued.itemId))) {
+            throw abortError(input.signal);
+        }
+        holdPendingSteerTurn(input, placement.turnId);
+        if (detachedOnly(input))
+            throw detachedError();
         options.logger.warn({ stage: 'cancel-steer', sessionId, turnId: placement.turnId }, 'Mini App Agent cancelled a steer the running turn may still read');
         throw outcomeUnknown('Mini App Agent message was handed to the running turn and cannot be withdrawn');
     }
     if (await removeQueued(options, sessionId, placement.itemId))
         throw abortError(input.signal);
     const { turnId } = placement;
+    // Claimed meanwhile: register its settlement up front so even an unconfirmed/timed-out abort
+    // keeps the slot until the turn actually finishes.
+    reportOwnTurn(options, input, { turnId, completion: placement.settled });
+    if (detachedOnly(input))
+        throw detachedError();
     const abort = await options.turns.abort({ sessionId, turnId, reason: 'miniapp-cancelled' });
     const terminal = await settleAbortedTurn(options, sessionId, wait.source, turnId);
     return finish(input, confirmCancelled(options, { sessionId, turnId, abort, terminal }));
@@ -375,11 +437,18 @@ async function removeQueued(options, sessionId, itemId) {
 }
 /**
  * The stream was lost while the text waited: do not leave it to run without a caller. An item
- * already claimed has opened its own turn, which is stopped instead.
+ * already claimed has opened its own turn, which is stopped instead (in a user's session: held).
  */
-async function cancelQueuedQuietly(options, sessionId, placement) {
+async function cancelQueuedQuietly(options, input, placement) {
+    const { sessionId } = input;
     if (await removeQueued(options, sessionId, placement.itemId))
         return;
+    // A turn of a user's session is never stopped for losing sight of it, but the call still holds
+    // its slot until it ends, and switching `session:run` off still stops it.
+    if (input.includePendingQuestion === false) {
+        reportOwnTurn(options, input, { turnId: placement.turnId, completion: placement.settled });
+        return;
+    }
     await abortQuietly(options, sessionId, placement.turnId);
 }
 //# sourceMappingURL=when-busy.js.map

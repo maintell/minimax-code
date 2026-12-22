@@ -119,10 +119,11 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
   };
   const runValue = (op) => runReply(op).then((reply) => reply.value);
   // A write that opened a page (a click, mouse.click) answers { popup }: the page to continue in.
-  const runWrite = (op) => runReply(op).then((reply) => ({
-    ...(reply.value && typeof reply.value === 'object' ? reply.value : {}),
-    ...(reply.openedInNewTab === true && typeof reply.tabId === 'number' ? { popup: new Page(reply.tabId) } : {}),
-  }));
+  const runWrite = (op) => runReply(op).then((reply) => {
+    const value = reply.value && typeof reply.value === 'object' ? { ...reply.value } : {};
+    const popup = reply.openedInNewTab === true && typeof reply.tabId === 'number';
+    return { ...value, ...(popup ? { popup: new Page(reply.tabId) } : {}) };
+  });
   // Time passing lets the page change on its own: copies taken before are not reused.
   const timerSleep = globalThis.sleep;
   const timerSetTimeout = globalThis.setTimeout;
@@ -172,6 +173,29 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
   // continues as a descendant (space) or child (>) search inside the matches.
   const PSEUDO = /^:(visible|text-is|text|has-text)(?![\w-])/;
   const escapeRegex = (text) => text.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+  // A URL with a scheme; anything else is resolved against the page (the guest has no URL class).
+  const ABSOLUTE_URL = /^[a-z][a-z0-9+.-]*:/i;
+  const resolveUrl = (href, base) => {
+    const page = /^([a-z][a-z0-9+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?/i.exec(base);
+    if (!page) return href;
+    const [, scheme, host, path, query] = page;
+    const origin = scheme + '//' + host;
+    if (href.indexOf('//') === 0) return scheme + href;
+    if (href === '' || href.charAt(0) === '#') return origin + path + (query || '') + href;
+    if (href.charAt(0) === '?') return origin + path + href;
+    const tail = href.search(/[?#]/);
+    const relative = tail < 0 ? href : href.slice(0, tail);
+    const joined = relative.charAt(0) === '/' ? relative : path.slice(0, path.lastIndexOf('/') + 1) + relative;
+    const segments = [];
+    const parts = joined.split('/');
+    for (let index = 0; index < parts.length; index += 1) {
+      const part = parts[index];
+      if (part === '..') { if (segments.length > 1) segments.pop(); } else if (part !== '.') segments.push(part);
+    }
+    const last = parts[parts.length - 1];
+    if (last === '.' || last === '..') segments.push('');
+    return origin + (segments[0] === '' ? '' : '/') + segments.join('/') + (tail < 0 ? '' : href.slice(tail));
+  };
   const pseudoFilter = (name, arg, alone) => {
     if (name === 'visible') return { by: 'filter', visible: true };
     if (name === 'text-is') return alone ? { by: 'text', value: arg, exact: true } : { by: 'filter', hasText: { regex: '^\\s*' + escapeRegex(arg.replace(/\s+/g, ' ').trim()) + '\\s*$', flags: '' } };
@@ -282,6 +306,24 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
     if (chains.every((chain) => chain.length === 1 && chain[0].by === 'css')) return [{ by: 'css', selector }];
     return [{ by: 'or', chains }];
   };
+  // locator(selector, { hasText, hasNotText }) is locator(selector).filter({ ... }); an option
+  // this library cannot apply fails instead of being ignored.
+  const locatorSteps = (selector, options) => {
+    const steps = selectorSteps(selector);
+    if (options === undefined || options === null) return steps;
+    if (typeof options !== 'object') throw new TypeError('locator(selector, options): options must be an object, for example { hasText: "Save" }.');
+    for (const key of Object.keys(options)) {
+      if (key === 'hasText' || key === 'hasNotText') continue;
+      if (key === 'has' || key === 'hasNot') {
+        throw new TypeError('locator(): the ' + key + ' option is not supported. Use a CSS :has() selector, for example locator("tr:has(a.edit)"), or .filter({ hasText }).');
+      }
+      throw new TypeError('locator(): unknown option ' + stringify(key) + '. It takes hasText and hasNotText.');
+    }
+    const step = { by: 'filter' };
+    if (options.hasText !== undefined) step.hasText = textSpec(options.hasText);
+    if (options.hasNotText !== undefined) step.hasNotText = textSpec(options.hasNotText);
+    return step.hasText === undefined && step.hasNotText === undefined ? steps : [...steps, step];
+  };
   const byRole = (role, options) => ({
     by: 'role',
     role: String(role),
@@ -328,7 +370,7 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
   // A list copy holds at most this many matches, each string cut at LIST_COPY_CHARS (longer reads go to the page).
   const LIST_COPY_LIMIT = 1000;
   const LIST_COPY_CHARS = 2000;
-  const CACHED_READS = { text: 'text', innerText: 'innerText', value: 'value', visible: 'visible', enabled: 'enabled', checked: 'checked' };
+  const CACHED_READS = { text: 'text', textContent: 'textContent', innerText: 'innerText', value: 'value', visible: 'visible', enabled: 'enabled', checked: 'checked' };
   const MISS = {};
   // A locator read answered from a list copy; MISS when the copy lacks it or cut it.
   const fromCopy = (copy, what) => {
@@ -412,7 +454,7 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
       return Promise.resolve(copied.value);
     }
 
-    locator(selector) { return this._with(...selectorSteps(selector)); }
+    locator(selector, options) { return this._with(...locatorSteps(selector, options)); }
     getByRole(role, options) { return this._with(byRole(role, options)); }
     getByText(value, options) { return this._with(byText('text', value, options)); }
     getByLabel(value, options) { return this._with(byText('label', value, options)); }
@@ -431,11 +473,23 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
       if (options && typeof options.visible === 'boolean') step.visible = options.visible;
       return this._with(step);
     }
+    // Elements either locator matches, in document order (Playwright's locator.or).
+    or(other) {
+      if (!(other instanceof Locator)) throw new TypeError('or() takes another locator, for example page.getByRole("button", { name: "Save" }).or(page.getByText("Save")).');
+      if (other.tabId !== this.tabId) throw new TypeError('or() takes a locator of the same page.');
+      const branches = (chain) => chain.length === 1 && chain[0].by === 'or' ? chain[0].chains : [chain];
+      const chains = [...branches(this.chain), ...branches(other.chain)];
+      if (chains.some((chain) => chain.some((step) => step.by === 'or'))) {
+        throw new TypeError('or(): a locator built with or() can only be combined as a whole; write page.locator("a, b") for a selector list.');
+      }
+      return new Locator(this.tabId, [{ by: 'or', chains }], this.browser);
+    }
 
     click(options) { return this._write({ op: options && options.clickCount === 2 ? 'dblclick' : 'click' }, options); }
     tap(options) { return this.click(options); }
     dblclick(options) { return this._write({ op: 'dblclick' }, options); }
     hover(options) { return this._write({ op: 'hover' }, options); }
+    async scrollIntoViewIfNeeded(options) { await runValue(this._op({ op: 'scrollIntoView' }, options)); }
     check(options) { return this._write({ op: 'check' }, options); }
     uncheck(options) { return this._write({ op: 'uncheck' }, options); }
     setChecked(checked, options) { return this._write({ op: checked ? 'check' : 'uncheck' }, options); }
@@ -446,7 +500,7 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
     press(key, options) { return this._write({ op: 'press', key: String(key) }, options); }
     selectOption(value, options) { return this._write({ op: 'selectOption', values: optionValues(value) }, options); }
 
-    textContent(options) { return this._read('text', options); }
+    textContent(options) { return this._read('textContent', options); }
     innerText(options) { return this._read('innerText', options); }
     inputValue(options) { return this._read('value', options); }
     getAttribute(name, options) { return this._read({ attr: String(name) }, options); }
@@ -476,7 +530,7 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
       warnTruncated(read);
       return read.rows;
     }
-    async allTextContents() { return (await this.readAll({ text: 'text' })).map((row) => row.text); }
+    async allTextContents() { return (await this.readAll({ text: { what: 'textContent' } })).map((row) => row.text); }
     async allInnerTexts() { return (await this.readAll({ text: { what: 'innerText' } })).map((row) => row.text); }
     async rows(options) {
       const limit = options && options.limit !== undefined ? Number(options.limit) : 5000;
@@ -506,7 +560,6 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
     text: 'Use textContent() or innerText().',
     value: 'Use inputValue().',
     boundingBox: 'Layout is not read; check isVisible().',
-    scrollIntoViewIfNeeded: 'Actions scroll to their element themselves; for a plain scroll use the single-step scroll action outside the program.',
     focus: 'Use click(), or fill()/press(), which focus the element themselves.',
     blur: 'Use press("Tab") or click another element.',
     dispatchEvent: 'Use the action itself: click(), fill(), check(), selectOption() or press().',
@@ -616,7 +669,13 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
       const wait = options && options.waitUntil === 'domcontentloaded' ? { wait: 'domcontentloaded' } : {};
       return runValue({ ...op, tabId: this.tabId, ...wait, ...timeoutOf(options) });
     }
-    goto(url, options) { return this._load({ op: 'goto', url: String(url) }, options); }
+    // A link's href attribute is often relative ("/f/books/1", "?p=2"): it is
+    // resolved against this page, as following the link would.
+    async goto(url, options) {
+      const href = String(url).trim();
+      const absolute = ABSOLUTE_URL.test(href) ? href : resolveUrl(href, await this.url());
+      return this._load({ op: 'goto', url: absolute }, options);
+    }
     goBack(options) { return this._load({ op: 'back' }, options); }
     back(options) { return this.goBack(options); }
     reload(options) { return this._load({ op: 'reload' }, options); }
@@ -642,7 +701,7 @@ export const BROWSER_PROGRAM_GUEST_SETUP = String.raw `
     }
 
     _locator(steps) { return new Locator(this.tabId, steps); }
-    locator(selector) { return this._locator(selectorSteps(selector)); }
+    locator(selector, options) { return this._locator(locatorSteps(selector, options)); }
     getByRole(role, options) { return this._locator([byRole(role, options)]); }
     getByText(value, options) { return this._locator([byText('text', value, options)]); }
     getByLabel(value, options) { return this._locator([byText('label', value, options)]); }

@@ -11,7 +11,11 @@ const EVENT_STREAM_SCOPE_QUERY = '_mavis_stream_scope';
  * names. Only that window acts on it, so sending it upstream would leak the
  * payload and hand a controller the id it needs to answer for the window.
  */
-const LOCAL_ONLY_EVENT_TYPES = new Set(['workspace.worktree.progress', 'ui.request']);
+const LOCAL_ONLY_EVENT_TYPES = new Set([
+    'workspace.worktree.progress',
+    'ui.request',
+    'quota.auto_resume.updated',
+]);
 /**
  * Electron host adapter for the public Global Events SSE contract.
  *

@@ -11,6 +11,7 @@ import { shellQuote } from '@mavis/agent-tools/shell-quote';
 /** rg 在 compute 内的默认超时，对齐 v1 云端 sandbox-rg-runner。 */
 export const RG_TIMEOUT_MS = 30_000;
 export const RG_STREAM_CFG_ENV = 'MAVIS_RG_STREAM_CFG';
+const RG_WIN32_ARGS_ENV = 'MAVIS_RG_WIN32_ARGS';
 /** 与桌面 runRg 及沙箱流式脚本共用的行归一化：去掉末尾 CR，反斜杠转为正斜杠。 */
 export function normalizeRgMatchLine(line) {
     return line.replace(/\r$/, '').replaceAll('\\', '/');
@@ -83,6 +84,62 @@ const STREAM_RG_NODE_SCRIPT = [
 ].join('\n');
 export function rgCommand(args) {
     return ['rg', ...args].map(shellQuote).join(' ');
+}
+/**
+ * Win32 CRT / CommandLineToArgvW 参数编码，供 ProcessStartInfo.Arguments（UseShellExecute = false）
+ * 直接传给 CreateProcessW，彻底绕过 PowerShell 5.1/7 的词法解析、引号剥离与 `--` 吞噬。
+ */
+function quoteWin32ArgvToken(arg) {
+    if (arg.length > 0 && !/[\s"]/u.test(arg)) {
+        return arg;
+    }
+    let out = '"';
+    let backslashes = 0;
+    for (const ch of arg) {
+        if (ch === '\\') {
+            backslashes += 1;
+        }
+        else if (ch === '"') {
+            out += `${'\\'.repeat(backslashes * 2 + 1)}"`;
+            backslashes = 0;
+        }
+        else {
+            out += `${'\\'.repeat(backslashes)}${ch}`;
+            backslashes = 0;
+        }
+    }
+    out += `${'\\'.repeat(backslashes * 2)}"`;
+    return out;
+}
+const POWERSHELL_RG_COMMAND = [
+    "$ErrorActionPreference = 'Stop'",
+    `$rgArgs = [string]$env:${RG_WIN32_ARGS_ENV}`,
+    `Remove-Item Env:${RG_WIN32_ARGS_ENV} -ErrorAction SilentlyContinue`,
+    '$rgCmd = Get-Command rg -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1',
+    'if (-not $rgCmd) { [Console]::Error.WriteLine("ripgrep (rg) is not installed or not in PATH"); exit 127 }',
+    '$psi = New-Object System.Diagnostics.ProcessStartInfo($rgCmd.Source, $rgArgs)',
+    '$psi.WorkingDirectory = (Get-Location).ProviderPath',
+    '$psi.UseShellExecute = $false',
+    '$psi.RedirectStandardOutput = $true',
+    '$psi.RedirectStandardError = $true',
+    '$psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)',
+    '$p = [System.Diagnostics.Process]::Start($psi)',
+    '$errTask = $p.StandardError.ReadToEndAsync()',
+    '$outStream = [Console]::OpenStandardOutput()',
+    '$p.StandardOutput.BaseStream.CopyTo($outStream)',
+    '$outStream.Flush()',
+    '$p.WaitForExit()',
+    '$errText = $errTask.GetAwaiter().GetResult()',
+    'if ($errText) { [Console]::Error.Write($errText) }',
+    'exit $p.ExitCode',
+].join('; ');
+export function powershellRgInvocation(args) {
+    return {
+        command: POWERSHELL_RG_COMMAND,
+        env: {
+            [RG_WIN32_ARGS_ENV]: args.map(quoteWin32ArgvToken).join(' '),
+        },
+    };
 }
 export function streamingRgCommand(args) {
     const fallback = rgCommand(args);

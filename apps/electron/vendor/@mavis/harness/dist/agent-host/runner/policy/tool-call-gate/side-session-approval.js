@@ -33,4 +33,19 @@ export function sideSessionRequiresApproval(input) {
     const trustedBuiltin = input.toolSource === 'builtin' || input.toolSource === 'builtin-matrix';
     return !(trustedBuiltin && SIDE_SESSION_PROMPT_EXEMPT_TOOLS.has(normalized));
 }
+/**
+ * Reapplies the mandatory side-session user confirmation whenever policy
+ * evaluation (initial check or post-rewrite recheck) resolves to `allow`.
+ * Hook auto-approval eligibility is deliberately omitted.
+ */
+export function applySideSessionApprovalRequirement(decision, sideApprovalRequired) {
+    if (!sideApprovalRequired || decision.behavior !== 'allow')
+        return decision;
+    return {
+        behavior: 'ask',
+        reason: SIDE_SESSION_APPROVAL_REASON,
+        askSource: 'side_session',
+        ...(decision.executionPlan ? { executionPlan: decision.executionPlan } : {}),
+    };
+}
 //# sourceMappingURL=side-session-approval.js.map

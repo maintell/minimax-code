@@ -9,15 +9,15 @@ function defaultWebviewHostAssets() {
         html: path.join(__dirname, '../../../webview-host/index.html'),
     };
 }
-export function createMiniAppWebviewWindow(options) {
-    return createWebviewHostWindow(options, defaultWebviewHostAssets());
+export function createMiniAppWebviewWindow(options, callbacks) {
+    return createWebviewHostWindow(options, defaultWebviewHostAssets(), callbacks);
 }
 /**
  * The window that hosts Browser and Mini App `<webview>` guests. The app uses
  * the built assets next to this module; the Electron smokes, which run from a
  * bundle in a temporary directory, pass the assets they built.
  */
-export function createWebviewHostWindow(options, assets) {
+export function createWebviewHostWindow(options, assets, callbacks) {
     const window = new BrowserWindow({
         ...options,
         webPreferences: {
@@ -38,6 +38,10 @@ export function createWebviewHostWindow(options, assets) {
     browserGuestRegistry.install(window, (candidate) => candidate === url, 'miniapp_window');
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
+    window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+        if (isMainFrame && !isInPlace)
+            callbacks?.onHostRecovering?.(window.webContents);
+    });
     const load = () => {
         void window.loadFile(file).catch(() => {
             if (!window.isDestroyed())
@@ -54,6 +58,7 @@ export function createWebviewHostWindow(options, assets) {
             window.destroy();
         else {
             recoveredHost = true;
+            callbacks?.onHostRecovering?.(window.webContents);
             load();
         }
     });

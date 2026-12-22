@@ -1,7 +1,7 @@
 import { COMPACT_STATUS_STRING_LIMITS } from './local-browser-compact-result.js';
 import { isRecord } from './type-guards.js';
 /**
- * `browser.compactInspect` (on by default): the model reads an inspect or semantic query
+ * `browser.compactInspect` (on by default): the model reads an inspect, semantic or editable query
  * page as one line per element, instead of element records and a semantic
  * tree. In hard210 those two reads were 67% of all Browser result text and a
  * page cost about 42 KB; most of it repeated per element (`frame`, `rect`,
@@ -326,8 +326,11 @@ function jsDialogAddresses(page) {
 }
 /** A page result in the form the model reads, or undefined for any other result. */
 function compactBrowserPage(page) {
-    if (!Array.isArray(page.elements) || typeof page.snapshotId !== 'string')
+    if (typeof page.snapshotId !== 'string')
         return undefined;
+    if (!Array.isArray(page.elements)) {
+        return Array.isArray(page.targets) ? compactEditablePage(page, page.targets) : undefined;
+    }
     const { elements, semanticTree, semanticTreeOmitted: _omitted, duration: _duration, ...rest } = page;
     const records = elements.filter(isRecord);
     const roots = isRecord(semanticTree) && Array.isArray(semanticTree.roots) ? semanticTree.roots : [];
@@ -347,6 +350,20 @@ function compactBrowserPage(page) {
         ...(jsDialog ? jsDialogAddresses(rest) : {}),
         elements: ordered,
         ...(records.length > listed ? { omittedElements: records.length - listed } : {}),
+    };
+}
+/**
+ * A query kind "editable" page: its targets as the same lines (bench C2: 5.3k characters per
+ * editable page as records, about 500 per field).
+ */
+function compactEditablePage(page, targets) {
+    const { targets: _targets, ...rest } = page;
+    const records = targets.filter(isRecord);
+    const lines = elementLines(records, new Map(), page.url, undefined);
+    return {
+        ...rest,
+        targets: [...lines.values()],
+        ...(records.length > lines.size ? { omittedTargets: records.length - lines.size } : {}),
     };
 }
 /** The model's text for a page result (or an action result with a page observation), else undefined. */

@@ -10,6 +10,7 @@ import { getMainWindow, windowManager } from "../windows";
 import { isSessionFocusedInSessionWindow, focusSessionWindow } from "../windows/sessionWindows";
 import { isSessionWindowSender } from "../windows/sessionWindowIdentity";
 import { isDev } from "../config/env";
+import logger from "../utils/logger";
 import { NotificationClickPayloadStore } from "./notification-click-payloads";
 /** Local session id carried by a notification payload; cloud sessions never own a Session window. */
 function readNotificationSessionId(data) {
@@ -159,11 +160,23 @@ function trimRetainedNotifications() {
         releaseNotification(oldestId, { deletePayload: false });
     }
 }
+function taskUpdateKey(data) {
+    if (typeof data?.source !== 'string' || typeof data.sessionId !== 'string')
+        return;
+    return JSON.stringify([data.source, data.sessionId]);
+}
+function findTaskUpdate(key) {
+    for (const entry of retainedNotifications.values()) {
+        if (entry.taskKey === key)
+            return entry.notification;
+    }
+    return undefined;
+}
 async function showNotification(options) {
     const { title, body, icon, silent = false, data, skipFocusCheck = false } = options;
     if (!Notification.isSupported()) {
         console.warn('[Notification] System notifications not supported');
-        return;
+        return { shown: false, reason: 'not_supported' };
     }
     // 检查窗口是否聚焦，如果聚焦则不发送系统通知
     // skipFocusCheck 为 true 时跳过此检查（由渲染进程自行判断是否需要通知）
@@ -171,14 +184,21 @@ async function showNotification(options) {
         const mainWindow = getMainWindow();
         if (mainWindow && mainWindow.isFocused()) {
             // 窗口已聚焦，通过 IPC 通知渲染进程更新 UI 即可
-            return;
+            return { shown: false, reason: 'window_focused' };
         }
     }
     // 用户正在独立会话窗口里看这个会话：兜底抑制单会话通知。合并通知还包含别的会话，
     // 由主窗口渲染进程在入批前过滤已聚焦的小窗会话，这里不能整条丢弃。
     const notifiedSessionId = data?.merged === true ? null : readNotificationSessionId(data);
     if (notifiedSessionId && isSessionFocusedInSessionWindow(notifiedSessionId)) {
-        return;
+        return { shown: false, reason: 'session_window_focused' };
+    }
+    // Windows 横幅超时后仍在通知中心。复用现有通知的生命周期，关闭、点击或投递失败后可再次提醒。
+    const taskKey = process.platform === 'win32' && options.taskUpdate ? taskUpdateKey(data) : undefined;
+    const pending = taskKey && findTaskUpdate(taskKey);
+    if (pending) {
+        logger.info('[Notification] coalesced', pending.id);
+        return { shown: false, reason: 'coalesced' };
     }
     // macOS 自带左侧应用图标，显式 icon 会变成右侧附件，导致 logo 重复。
     let iconPath;
@@ -207,13 +227,23 @@ async function showNotification(options) {
     });
     if (data)
         payloadStore?.put(id, data);
-    retainNotification(notification, data);
-    notification.show();
+    retainNotification(notification, data, taskKey);
+    logger.info({ msg: '[Notification] requested', id, taskKey, action: data?.action });
+    try {
+        notification.show();
+        return { shown: true };
+    }
+    catch (error) {
+        releaseNotification(id);
+        throw error;
+    }
 }
-function retainNotification(notification, data) {
+function retainNotification(notification, data, taskKey) {
     const id = notification.id;
     retainedNotifications.get(id)?.detachListeners();
+    const onShow = () => logger.info('[Notification] shown', id);
     const onClick = () => {
+        logger.info('[Notification] clicked', id);
         if (wasRecentlyActivated(id)) {
             releaseNotification(id);
             return;
@@ -224,6 +254,7 @@ function retainNotification(notification, data) {
         activateAndDispatch(payload);
     };
     const onClose = (details) => {
+        logger.info({ msg: '[Notification] closed', id, reason: details?.reason });
         // Windows 横幅展示约 5 秒超时进入系统通知中心时会触发 close(reason='timedOut')，
         // 此时通知仍留在通知中心等待用户点击，不能提前释放引用或删除跳转参数。
         if (process.platform === 'win32' && details?.reason === 'timedOut') {
@@ -232,15 +263,18 @@ function retainNotification(notification, data) {
         releaseNotification(id);
     };
     const onFailed = () => {
+        logger.warn('[Notification] failed', id);
         releaseNotification(id);
     };
     const detachListeners = () => {
+        notification.removeListener('show', onShow);
         notification.removeListener('click', onClick);
         notification.removeListener('close', onClose);
         notification.removeListener('failed', onFailed);
     };
-    retainedNotifications.set(id, { notification, detachListeners });
+    retainedNotifications.set(id, { notification, taskKey, detachListeners });
     trimRetainedNotifications();
+    notification.on('show', onShow);
     notification.on('click', onClick);
     notification.on('close', onClose);
     notification.on('failed', onFailed);
@@ -389,6 +423,7 @@ function setupWindowsNotificationActivation() {
             activateAndDispatch(undefined);
             return;
         }
+        logger.info('[Notification] activated', parsed.id);
         if (wasRecentlyActivated(parsed.id))
             return;
         markRecentlyActivated(parsed.id);
@@ -431,13 +466,34 @@ export function setupNotificationIPC() {
         try {
             // Keep startup non-blocking while preventing history cleanup from racing a new delivery.
             await notificationRestorePromise;
-            await showNotification(options);
-            return { success: true };
+            const outcome = await showNotification(options);
+            return outcome.shown
+                ? { success: true }
+                : { success: true, shown: false, reason: outcome.reason };
         }
         catch (error) {
             console.error('[Notification] Failed to show notification:', error);
             return { success: false, error: String(error) };
         }
     });
+    if (process.platform === 'win32') {
+        ipcMain.handle(IPC_CHANNELS.NOTIFICATION_TASK_VIEWED, async (event, data) => {
+            if (event.sender !== getMainWindow()?.webContents)
+                return;
+            await notificationRestorePromise;
+            const key = taskUpdateKey(data);
+            const pending = key && findTaskUpdate(key);
+            if (!pending)
+                return;
+            logger.info('[Notification] viewed', pending.id);
+            releaseNotification(pending.id);
+            try {
+                pending.close();
+            }
+            catch (error) {
+                logger.warn({ msg: '[Notification] dismiss failed', id: pending.id, error });
+            }
+        });
+    }
     notificationRestorePromise = restoreDeliveredNotifications();
 }

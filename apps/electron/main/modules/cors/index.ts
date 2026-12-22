@@ -19,6 +19,8 @@ function getOriginFromUrl(url) {
 export function setupCorsHandler() {
     const filter = {
         urls: [
+            'https://code.minimax.io',
+            'https://code.minimax.cn',
             'https://agent.minimax.io',
             'https://agent.minimaxi.com',
             'https://agent.minimax.cn',

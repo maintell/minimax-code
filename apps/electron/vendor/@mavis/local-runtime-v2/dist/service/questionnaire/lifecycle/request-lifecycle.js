@@ -21,25 +21,19 @@ export class QuestionnaireRequestLifecycle {
         return this.beginWithPolicy(input, input.mode, input.modePayload);
     }
     async getPending(input) {
-        const record = await this.deps.store.findLatestPendingBySession(input.sessionId, this.deps.nowMs() - QUESTIONNAIRE_TTL_MS, {
+        void input.agentName;
+        return this.deps.store.findLatestPendingBySession(input.sessionId, this.deps.nowMs() - QUESTIONNAIRE_TTL_MS, {
             ...(input.legacyOnly ? { legacyOnly: true } : {}),
             ...(input.excludeSkipped ? { excludeSkipped: true } : {}),
         });
-        if (!record || !isQuestionnaireAgentAllowed(record, input.agentName))
-            return null;
-        return record;
     }
     async get(input) {
-        const record = await this.deps.store.get(input.requestId);
-        if (!record || !isQuestionnaireAgentAllowed(record, input.agentName))
-            return null;
-        return record;
+        void input.agentName;
+        return this.deps.store.get(input.requestId);
     }
     async getLatestPlanReview(input) {
-        const record = await this.deps.store.findLatestPlanReviewBySession(input.sessionId, this.deps.nowMs() - QUESTIONNAIRE_TTL_MS);
-        if (!record || !isQuestionnaireAgentAllowed(record, input.agentName))
-            return null;
-        return record;
+        void input.agentName;
+        return this.deps.store.findLatestPlanReviewBySession(input.sessionId, this.deps.nowMs() - QUESTIONNAIRE_TTL_MS);
     }
     async beginWithPolicy(input, mode, modePayload) {
         const session = await this.deps.getSessionById(input.sessionId);
@@ -317,9 +311,5 @@ function logRetainedPendingRequests(beginResult, record, responseMode) {
 /** The Agent a questionnaire belongs to: the record's own, else the one that asked. */
 export function questionnaireOwnerAgentName(record) {
     return record.agentName ?? record.request.requester?.agentName;
-}
-export function isQuestionnaireAgentAllowed(record, agentName) {
-    const owner = questionnaireOwnerAgentName(record);
-    return !owner || owner === agentName;
 }
 //# sourceMappingURL=request-lifecycle.js.map

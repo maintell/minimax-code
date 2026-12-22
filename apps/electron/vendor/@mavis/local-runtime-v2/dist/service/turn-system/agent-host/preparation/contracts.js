@@ -1,3 +1,4 @@
+import { isCoordinatorProfile } from './agent-config/profile-coordination.js';
 /**
  * The namespace Skill gates for this exact Turn, asked of the host that owns
  * the adapters. Absent on hosts that never register namespaced tools, which is
@@ -10,7 +11,12 @@ export function namespacedSkillScope(session, runtimeFacts, profile, hostFeature
         ...(profile?.excludeAgentResources ? { excludeAgentResources: true } : {}),
         agentMemoryEnabled: (profile?.memoryReadAgentNames.length ?? 0) > 0,
     });
-    return gates ?? {};
+    if (!gates)
+        return {};
+    // 子任务的回复不作为对话显示，协调者（Bunny）主对话走 send_to_user 也不出 GenUI 卡片：
+    // show_widget 被屏蔽，visualize 技能也就不能给。
+    const hideGenUi = profile?.surface === 'task-child' || isCoordinatorProfile(profile);
+    return hideGenUi ? { ...gates, genUiToolsAvailable: false } : gates;
 }
 /**
  * Moves one resolved model group between the durable Queue representation and

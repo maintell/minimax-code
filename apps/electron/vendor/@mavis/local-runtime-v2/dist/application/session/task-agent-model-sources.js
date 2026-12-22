@@ -1,5 +1,5 @@
 import { hasConversationTaskModelSelection, } from '@mavis/conversation-contract';
-import {} from '../../service/agent/index.js';
+import { AGENT_MODEL_MODE_FOLLOW } from '../../service/agent/index.js';
 import { subagentSubstitutionSource, } from './subagent-model-rule-capture.js';
 import { AgentModelSelectionError, canonicalSelectionModelKey, LocalModelProviderError, resolveEffectiveAgentModelSelection, savedSessionModel, } from '../../service/model-system/index.js';
 export function modelSources(input) {
@@ -73,6 +73,7 @@ function taskModelSources(input, targetSource, parent) {
         rules: input.subagentModelRules,
         decisionSink: input.decisionSink,
         targetSource,
+        targetAgentFollowsParent: input.profile.configSelection?.modelMode === AGENT_MODEL_MODE_FOLLOW,
         task,
         parent,
         resolveParentRunModel: () => parentRunModel(input, parent),

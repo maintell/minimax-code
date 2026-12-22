@@ -9,7 +9,7 @@ const UNLISTED_SESSION_KINDS = ['peek', 'cron'];
  * The user's conversations, as their session list shows them: not hidden (every Mini App's own
  * session is), not a delegated child, not a scheduled (cron) run nor a peek.
  */
-function isListed(record) {
+export function isListed(record) {
     return unlistedReason(record) === undefined;
 }
 function unlistedReason(record) {

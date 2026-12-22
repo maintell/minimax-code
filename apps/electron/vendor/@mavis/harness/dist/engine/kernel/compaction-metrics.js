@@ -1,3 +1,4 @@
+import { reportCompactionFailureBestEffort } from '../../agent-host/runner/observability/compaction-failure-metrics.js';
 /**
  * Outcome, duration, saved-ratio, HMID-recovery and Provider-token metrics of
  * every compaction attempt. A completed attempt is counted only after the
@@ -11,7 +12,7 @@ export class CompactionMetrics {
     wrap(effects, client, nowMs) {
         if (!client)
             return effects;
-        const metrics = bestEffortMetrics(client);
+        const sinks = { legacy: bestEffortMetrics(client), raw: client };
         const { lifecycle, observer } = effects;
         return {
             lifecycle: {
@@ -19,20 +20,20 @@ export class CompactionMetrics {
                     await lifecycle.completeCommittedHistory(input);
                     bestEffort(() => {
                         const started = this.started.get(input.attemptId);
-                        recordCompleted(metrics, input.metadata, started && nowMs() - started.startedAtMs, input.modelRole);
+                        recordCompleted(sinks.legacy, input.metadata, started && nowMs() - started.startedAtMs, input.modelRole);
                     });
                 },
                 failCommittedHistory: (input) => lifecycle.failCommittedHistory(input),
             },
             observer: {
                 observe: (input) => {
-                    bestEffort(() => this.track(metrics, input, nowMs));
+                    bestEffort(() => this.track(sinks, input, nowMs));
                     return observer?.observe(input);
                 },
             },
         };
     }
-    track(metrics, input, nowMs) {
+    track(sinks, input, nowMs) {
         if (input.status === 'started') {
             if (this.started.has(input.attemptId))
                 return;
@@ -47,7 +48,7 @@ export class CompactionMetrics {
         // A completed attempt was counted when the Host's lifecycle accepted it.
         if (input.status === 'completed')
             return;
-        recordTerminal(metrics, input, started, nowMs());
+        recordTerminal(sinks, input, started, nowMs());
     }
 }
 function recordCompleted(metrics, metadata, durationMs, modelRole) {
@@ -76,16 +77,23 @@ function recordCompleted(metrics, metadata, durationMs, modelRole) {
         modelRole: modelRole ?? metadata.tokenUsage?.modelRole ?? 'turn',
     });
 }
-function recordTerminal(metrics, input, started, terminalAtMs) {
+function recordTerminal(sinks, input, started, terminalAtMs) {
     const unchanged = input.status === 'unchanged';
     const trigger = started?.trigger ?? (unchanged ? 'auto' : 'unknown');
     const outcome = terminalOutcome(input);
-    metrics.counter('compact_outcome_total', 1, { trigger, outcome, method: 'none' });
+    sinks.legacy.counter('compact_outcome_total', 1, { trigger, outcome, method: 'none' });
+    if (input.status === 'failed' || input.status === 'aborted') {
+        reportCompactionFailureBestEffort(sinks.raw, {
+            trigger,
+            outcome: input.status,
+            errorCode: input.errorCode ?? 'UNKNOWN_ERROR',
+        });
+    }
     if (started) {
-        metrics.histogram('compact_duration_ms', terminalAtMs - started.startedAtMs, { trigger });
+        sinks.legacy.histogram('compact_duration_ms', terminalAtMs - started.startedAtMs, { trigger });
     }
     if (input.status !== 'unchanged') {
-        recordTokenUsage(metrics, input.tokenUsage, {
+        recordTokenUsage(sinks.legacy, input.tokenUsage, {
             trigger,
             outcome,
             // The observation names the model beside its token totals, so the metric reads the role

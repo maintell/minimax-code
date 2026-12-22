@@ -16,6 +16,7 @@ export function createSessionSystemPinBridge() {
             await requireTarget().addImportedSession(sessionId);
         },
         pinnedProjectIds: async () => (await requireTarget().getOrder()).flatMap((item) => item.ref.type === 'project' && item.project ? [item.project.projectId] : []),
+        pinnedSessionIds: async () => (await requireTarget().getOrder()).flatMap((item) => item.ref.type === 'session' ? [item.ref.id] : []),
         bind: (next) => {
             if (target)
                 throw new Error('Session system Pin bridge is already bound');

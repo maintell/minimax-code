@@ -1,8 +1,10 @@
 import { needsAssignmentProjectApproval } from '@mavis/agent-tools/namespaced-tools';
-import { withPermissionExecutionPlan, withPermissionWriteTarget, } from '@mavis/agent-tools/tool-policy';
+import { withPermissionWriteTarget } from '@mavis/agent-tools/tool-policy';
 import { assertAgentHostCapabilityAvailable } from '../../empty-dependencies.js';
 import { observePtcChildPermission } from '../ptc/ptc-observability.js';
-import { SIDE_SESSION_APPROVAL_REASON, sideSessionRequiresApproval, } from './tool-call-gate/side-session-approval.js';
+import { applySideSessionApprovalRequirement, SIDE_SESSION_APPROVAL_REASON, sideSessionRequiresApproval, } from './tool-call-gate/side-session-approval.js';
+import { applyPermissionExecutionPlan as applyExecutionPlan, applyPermissionHookUpdatedInput, clearPermissionHookRewriteTracking, logPluginHookInputRewrite, markPermissionGateChecked, readMutableRecord, snapshotToolArgs, } from './tool-call-gate/hook-input-rewrite.js';
+import { canPluginAutoApprove, preToolHookAllowsWithoutApproval, toPluginBlock, } from './tool-call-gate/permission-auto-approval.js';
 import { readPermissionToolRequest, } from './tool-call-gate/permission-tool-request.js';
 import { createShellReadinessGuard } from './tool-call-gate/shell-readiness-guard.js';
 import { deriveRuleContents, validateApprovalDecision, validatePermissionDecision, } from '../permission-decision-contract.js';
@@ -31,6 +33,7 @@ export class LocalTurnPermissionGate {
         assertAgentHostCapabilityAvailable('permission-decision-source', typeof options.decisions?.check === 'function');
     }
     async beforeToolCall(callInput) {
+        clearPermissionHookRewriteTracking(callInput.toolContext);
         const request = readPermissionToolRequest(callInput.toolContext, this.options.executionPlans?.snapshotInput);
         // The side-Session lookup runs before the built-in bypass so that a
         // mutation-capable built-in (write/edit/bash) cannot skip the mandatory
@@ -43,10 +46,15 @@ export class LocalTurnPermissionGate {
         if (!assignmentCommand && shouldSkipPermissionCheck(this.options, callInput)) {
             // Desktop's built-in tool policy owns these tools elsewhere; the
             // side-Session confirmation is the only gate-level requirement here.
-            if (!sideApprovalRequired)
+            if (!sideApprovalRequired) {
+                markPermissionGateChecked(callInput.toolContext);
                 return undefined;
+            }
             const blocked = await this.resolveSideSessionApproval(callInput, request);
-            return blocked ? { ...blocked, blockedBy: 'permission' } : undefined;
+            if (blocked)
+                return { ...blocked, blockedBy: 'permission' };
+            markPermissionGateChecked(callInput.toolContext);
+            return undefined;
         }
         // Resolve the Session's read grant once and carry it through every policy
         // check of this call, including the recheck after a Hook rewrites input.
@@ -57,24 +65,20 @@ export class LocalTurnPermissionGate {
         // Taken before the decision: an approval prompt can stay open for minutes.
         const resolveWriteTarget = this.options.executionPlans?.resolveWriteTarget;
         const writeTarget = readWriteTargetLocation(resolveWriteTarget, input, request.toolName, request.toolInput);
-        let decision = await checkPermissionDecision(this.options.decisions, input, request);
-        if (sideApprovalRequired && decision.behavior === 'allow') {
-            // A policy or mode auto-approval is not enough inside a side Session:
-            // downgrade it to an ordinary ask so exactly one user approval happens.
-            // Hook auto-approval eligibility is deliberately not granted.
-            decision = {
-                behavior: 'ask',
-                reason: SIDE_SESSION_APPROVAL_REASON,
-                askSource: 'side_session',
-                ...(decision.executionPlan ? { executionPlan: decision.executionPlan } : {}),
-            };
-        }
+        const decision = applySideSessionApprovalRequirement(await checkPermissionDecision(this.options.decisions, input, request), sideApprovalRequired);
         const executionPlan = readDecisionExecutionPlan(decision, request.toolInput, this.options.executionPlans?.validate);
-        const blocked = await this.resolveCheckedPermission(input, request, decision, executionPlan);
+        const blocked = await this.resolveCheckedPermission({
+            input,
+            request,
+            decision,
+            executionPlan,
+            sideApprovalRequired,
+        });
         // This trusted marker describes admission, not an error produced by tool execution.
         if (blocked)
             return { ...blocked, blockedBy: 'permission' };
         recordWriteTarget(resolveWriteTarget, input, request.toolName, writeTarget);
+        markPermissionGateChecked(callInput.toolContext);
         return undefined;
     }
     /**
@@ -159,7 +163,8 @@ export class LocalTurnPermissionGate {
         });
         return undefined;
     }
-    async resolveCheckedPermission(input, request, decision, executionPlan) {
+    async resolveCheckedPermission(checked) {
+        const { input, request, decision, executionPlan, sideApprovalRequired } = checked;
         if (decision.behavior === 'deny') {
             this.logEnforcement(input, request, {
                 policy_behavior: 'deny',
@@ -182,7 +187,7 @@ export class LocalTurnPermissionGate {
             });
             return undefined;
         }
-        if (preToolHookAllowsWithoutApproval(input, approvalDecision)) {
+        if (preToolHookAllowsWithoutApproval(input.preToolPermission, approvalDecision, sideApprovalRequired)) {
             applyExecutionPlan(input.toolContext, executionPlan);
             this.logEnforcement(input, request, {
                 policy_behavior: 'ask',
@@ -195,9 +200,16 @@ export class LocalTurnPermissionGate {
             });
             return undefined;
         }
-        return this.resolvePermissionPrompt(input, request, approvalDecision, executionPlan);
+        return this.resolvePermissionPrompt({
+            input,
+            request,
+            approvalDecision,
+            executionPlan,
+            sideApprovalRequired,
+        });
     }
-    async resolvePermissionPrompt(input, request, approvalDecision, executionPlan) {
+    async resolvePermissionPrompt(prompt) {
+        const { input, request, approvalDecision, executionPlan, sideApprovalRequired } = prompt;
         const pluginDecision = await requestPluginPermissionDecision(input, request, approvalDecision.reason, approvalRuleContents(approvalDecision, request));
         const pluginBlock = toPluginBlock(request, pluginDecision);
         if (pluginBlock) {
@@ -222,7 +234,7 @@ export class LocalTurnPermissionGate {
             }
         }
         if (pluginDecision.updatedInput || pluginDecision.updatedPermissions?.length) {
-            return this.resolveRewrittenPermission(input, pluginDecision, executionPlan);
+            return this.resolveRewrittenPermission(input, pluginDecision, executionPlan, sideApprovalRequired);
         }
         return this.resolveApproval({
             input,
@@ -230,6 +242,7 @@ export class LocalTurnPermissionGate {
             decision: approvalDecision,
             pluginDecision,
             executionPlan,
+            sideApprovalRequired,
         });
     }
     async applyPluginPermissionUpdates(input, request, pluginDecision) {
@@ -256,10 +269,26 @@ export class LocalTurnPermissionGate {
             return permissionBlock(request.toolName, `Plugin Hook permission update was rejected: ${boundedPermissionError(error)}`, 'policy');
         }
     }
-    async resolveRewrittenPermission(input, pluginDecision, previousPlan) {
-        applyHookUpdatedInput(input.toolContext, pluginDecision.updatedInput);
+    async resolveRewrittenPermission(input, pluginDecision, previousPlan, sideApprovalRequired) {
+        const beforeArgs = pluginDecision.updatedInput !== undefined
+            ? snapshotToolArgs(input.toolContext.args)
+            : undefined;
+        if (pluginDecision.updatedInput !== undefined) {
+            applyPermissionHookUpdatedInput(input.toolContext, pluginDecision.updatedInput);
+        }
         const request = readPermissionToolRequest(input.toolContext, this.options.executionPlans?.snapshotInput);
-        const policyDecision = await checkPermissionDecision(this.options.decisions, input, request, previousPlan?.nativeDelete);
+        if (beforeArgs !== undefined) {
+            logPluginHookInputRewrite(this.options.logger, {
+                sessionId: input.sessionId,
+                turnId: input.turnId,
+                toolCallId: request.toolCallId,
+                toolName: request.toolName,
+                hookEvent: 'PermissionRequest',
+                beforeArgs,
+                afterArgs: request.toolInput,
+            });
+        }
+        const policyDecision = applySideSessionApprovalRequirement(await checkPermissionDecision(this.options.decisions, input, request, previousPlan?.nativeDelete), sideApprovalRequired);
         const executionPlan = readDecisionExecutionPlan(policyDecision, request.toolInput, this.options.executionPlans?.validate);
         if (policyDecision.behavior === 'deny') {
             this.logEnforcement(input, request, {
@@ -289,11 +318,12 @@ export class LocalTurnPermissionGate {
             decision: approvalDecision,
             pluginDecision,
             executionPlan,
+            sideApprovalRequired,
         });
     }
     async resolveApproval(resolution) {
-        const { input, request, decision, pluginDecision, executionPlan } = resolution;
-        if (canPluginAutoApprove(pluginDecision, decision)) {
+        const { input, request, decision, pluginDecision, executionPlan, sideApprovalRequired } = resolution;
+        if (canPluginAutoApprove(pluginDecision, decision, sideApprovalRequired)) {
             applyExecutionPlan(input.toolContext, executionPlan);
             this.logEnforcement(input, request, {
                 policy_behavior: 'ask',
@@ -444,9 +474,6 @@ function ptcApprovalContext(context) {
         ...(context.parentDescription ? { parentToolDescription: context.parentDescription } : {}),
     };
 }
-function preToolHookAllowsWithoutApproval(input, decision) {
-    return (input.preToolPermission?.behavior === 'allow' && decision.hookAutoApprovalEligible === true);
-}
 /** An ordinary root session or a SideChat (`parentSessionId: null`) can never be a Mini App ask. */
 function isOrdinaryRootSession(lineage) {
     return lineage !== undefined && !lineage.miniApp && !lineage.parentSessionId;
@@ -523,29 +550,6 @@ function approvalRuleContents(decision, request) {
         ? [...decision.ruleContents]
         : deriveRuleContents(request.toolName, request.toolInput);
 }
-function canPluginAutoApprove(pluginDecision, productDecision) {
-    if (pluginDecision.behavior !== 'allow')
-        return false;
-    if (pluginDecision.autoApproval === 'any_prompt')
-        return true;
-    return (pluginDecision.autoApproval === 'ordinary_only' &&
-        productDecision.hookAutoApprovalEligible === true);
-}
-function toPluginBlock(request, decision) {
-    if (decision.terminateAgent === true) {
-        return {
-            block: true,
-            reason: decision.reason ?? `Agent stopped by Plugin Hook for ${request.toolName}`,
-            terminateAgent: true,
-        };
-    }
-    return decision.behavior === 'deny'
-        ? {
-            block: true,
-            reason: decision.reason ?? `Permission denied by Plugin Hook for ${request.toolName}`,
-        }
-        : undefined;
-}
 function permissionBlock(toolName, reason, source) {
     return {
         block: true,
@@ -589,20 +593,6 @@ function readDecisionExecutionPlan(decision, originalInput, validate) {
     }
     return validate(decision.executionPlan, originalInput);
 }
-function applyExecutionPlan(context, plan) {
-    if (!plan)
-        return;
-    const target = readMutableRecord(context.args);
-    for (const key of Reflect.ownKeys(target)) {
-        if (!Reflect.deleteProperty(target, key)) {
-            throw new TypeError('Permission gate could not replace the execution input.');
-        }
-    }
-    Object.assign(target, plan.effectiveInput);
-    withPermissionExecutionPlan(target, plan);
-    if (context.args !== target)
-        Object.assign(context, { args: target });
-}
 function readWriteTargetLocation(resolve, input, toolName, toolInput) {
     return input.cwd ? resolve?.(toolName, { ...toolInput }, input.cwd) : undefined;
 }
@@ -623,27 +613,9 @@ function recordWriteTarget(resolve, input, toolName, checked) {
         resolveCurrent: () => readWriteTargetLocation(resolve, input, toolName, args)?.canonicalPath,
     });
 }
-function applyHookUpdatedInput(context, updatedInput) {
-    if (!updatedInput)
-        return;
-    const target = readMutableRecord(context.args);
-    for (const key of Reflect.ownKeys(target)) {
-        if (!Reflect.deleteProperty(target, key)) {
-            throw new TypeError('Permission gate could not replace the Hook-updated input.');
-        }
-    }
-    Object.assign(target, updatedInput);
-    if (context.args !== target)
-        Object.assign(context, { args: target });
-}
 function isBuiltinTool(toolCall) {
     const source = toolCall && typeof toolCall === 'object' ? Reflect.get(toolCall, 'source') : undefined;
     return source === 'builtin' || source === 'builtin-matrix';
-}
-function readMutableRecord(value) {
-    return value && typeof value === 'object' && !Array.isArray(value)
-        ? value
-        : {};
 }
 function boundedPermissionError(error) {
     return (error instanceof Error ? error.message : String(error)).slice(0, 1_024);

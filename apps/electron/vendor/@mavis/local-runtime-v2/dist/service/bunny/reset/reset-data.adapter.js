@@ -16,7 +16,7 @@ export async function listBunnyOwnedSessions(db, system) {
     const routines = createAgentRoutines({ db, agentName: BUNNY_AGENT_NAME }).snapshot();
     const runSessionIds = new Set(routines.runs.flatMap((row) => (row.sessionId ? [row.sessionId] : [])));
     const all = await system.repositories.sessions.list({ includeHidden: true });
-    const assignments = new Map((await system.repositories.assignmentTasks.list()).map((task) => [
+    const assignments = new Map((await system.repositories.assignmentTasks.list({ includeDeletedSpaces: true })).map((task) => [
         task.sessionId,
         task.assignment,
     ]));
@@ -84,7 +84,7 @@ export function createBunnyResetData({ db, bunnyStore }, system, stopSession, ex
             ownedSessionIds = sessions.map((session) => session.sessionId);
             const assignedSessionIds = new Set(ownedSessionIds.filter((sessionId) => assignments.has(sessionId)));
             const spaces = system.artifactCatalog.library.summary().spaces;
-            ownedSpaceIds = spaces.map((space) => space.id);
+            ownedSpaceIds = library.spaces().map((space) => space.id);
             const settings = bunny
                 .select()
                 .from(bunnySettings)
@@ -164,6 +164,7 @@ export function createBunnyResetData({ db, bunnyStore }, system, stopSession, ex
                 mediaDescriptions.clear(tx);
             });
             system.repositories.assignmentTasks.reloadAssigners();
+            system.artifactCatalog.library.reloadLinkedSessions?.();
             db.transaction((tx) => {
                 routines.clear(tx);
                 clearMessageSearchIndex(tx);
@@ -179,6 +180,7 @@ export function createBunnyResetData({ db, bunnyStore }, system, stopSession, ex
                 mediaDescriptions.restore(tx, data.mediaDescriptions);
             });
             system.repositories.assignmentTasks.reloadAssigners();
+            system.artifactCatalog.library.reloadLinkedSessions?.();
             await restoreSessionStates(system, backup.sessions);
             return routines.restore(data, nowMs);
         },

@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { latestAssistantHeadQuery, userCandidateRoleQuery, } from './user-assistant-queries.js';
-import { windowAssetsQuery, windowDiffRowIdsQuery, } from './window-queries.js';
+import { windowAssetsQuery, windowCandidateDiffMessageIdsQuery, windowDiffRowIdsQuery, } from './window-queries.js';
 const DIFF_LOOKUP_CHUNK_SIZE = 200;
 export function readInputNavigationUserCandidateRows(db, sessionId) {
     // Separate equality probes on (session_id, role, id) guarantee SQLite never falls back to
@@ -22,6 +22,11 @@ export function readInputNavigationWindowAssets(db, sessionId, window) {
         .sort((left, right) => left.messageRowId - right.messageRowId ||
         left.assetIndex - right.assetIndex ||
         left.assetRowId - right.assetRowId);
+}
+export function readInputNavigationWindowCandidateDiffMessageIds(db, sessionId, window) {
+    return db
+        .all(windowCandidateDiffMessageIdsQuery(sessionId, window))
+        .map((row) => row.messageId);
 }
 export function readInputNavigationWindowDiffRowIds(db, sessionId, messageIds, window) {
     if (messageIds.length === 0)

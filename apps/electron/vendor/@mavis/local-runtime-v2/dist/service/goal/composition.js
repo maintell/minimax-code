@@ -1,3 +1,4 @@
+import { resolveCompactionTokenBudget } from '@mavis/context-manager';
 import { GoalRequestAccounting } from './accounting/request-accounting.js';
 import { GoalTokenCharging } from './accounting/token-charging.js';
 import { GoalAdmission } from './admission/admission.js';
@@ -21,19 +22,7 @@ export function composeGoalHostModules(input) {
     const turnContext = new GoalTurnContextRegistry();
     const turnHistory = new GoalTurnHistory();
     const usageRecoveryRetention = new GoalUsageRecoveryRetention(deps.nowMs);
-    const gates = new GoalDependencyGates({
-        isSessionBusy: (sessionId) => deps.isSessionBusy?.(sessionId) ??
-            deps.turnTimingReader.getBySession(sessionId) !== undefined,
-        hasPendingQuestionnaire: deps.hasPendingQuestionnaire,
-        hasPendingPermission: deps.hasPendingPermission,
-        hasAutomationOwnerConflict: deps.hasAutomationOwnerConflict,
-        listUnfinishedBackgroundTasks: deps.listUnfinishedBackgroundTasks,
-        ...(deps.listFinishedBackgroundTasks
-            ? { listFinishedBackgroundTasks: deps.listFinishedBackgroundTasks }
-            : {}),
-        goalTurns: (goalId) => goalTurnMembership(goalId, turnHistory, input.getStore()),
-        isGoalVerifierChildSession: deps.isGoalVerifierChildSession,
-    }, { report: deps.reportFailure, format: deps.formatError }, input.backgroundWaits);
+    const gates = createGoalDependencyGates(deps, input, turnHistory);
     let lifecycle;
     let settlement;
     let continuation;
@@ -60,6 +49,7 @@ export function composeGoalHostModules(input) {
         armContinuationRearm: (goal) => continuation.armExplicitResetRearm(goal),
         drainContinuationRearm: (drainInput) => continuation.drainContinuationRearm(drainInput),
     });
+    const resolveContextWindow = createGoalContextWindowResolver(deps, input.getStore);
     continuation = new GoalContinuation({
         store: input.getStore,
         timeAccounting,
@@ -69,6 +59,7 @@ export function composeGoalHostModules(input) {
         turnTimingReader: deps.turnTimingReader,
         promptSnapshots: deps.promptSnapshots,
         internalTurnPromptReads: deps.internalTurnPromptReads,
+        ...(resolveContextWindow ? { resolveContextWindow } : {}),
         runtime: {
             isEnabled: input.isEnabled,
             nowMs: deps.nowMs,
@@ -116,7 +107,7 @@ export function composeGoalHostModules(input) {
             loadObjectiveImages: deps.loadObjectiveImages,
             // A fresh trusted reset time from this Turn's own error wins; otherwise a
             // failed manual resume falls back to the schedule it interrupted.
-            readUsageRecoveryHint: (turnId) => deps.readUsageRecoveryHint?.(turnId) ??
+            readUsageRecoveryHint: async (turnId, failureContext) => (await deps.readUsageRecoveryHint?.(turnId, failureContext)) ??
                 usageRecoveryRetention.read(turnContext.getBinding(turnId)?.binding),
         },
     });
@@ -157,6 +148,7 @@ export function composeGoalHostModules(input) {
             reportFailure: deps.reportFailure,
             formatError: deps.formatError,
             effectiveLimits: (goal) => resolveThreadGoalBudgetLimits(goal, input.configGetter),
+            ...(resolveContextWindow ? { contextWindowOf: resolveContextWindow } : {}),
         },
     });
     const admission = new GoalAdmission({
@@ -219,5 +211,53 @@ function goalTurnMembership(goalId, turnHistory, store) {
             return ledgerTurns.has(turnId);
         },
     };
+}
+function createGoalContextWindowResolver(deps, getStore) {
+    const resolveLimits = deps.resolveContextWindowLimits;
+    if (!resolveLimits)
+        return undefined;
+    return async (goal) => {
+        try {
+            const limits = await resolveLimits(goal.sessionId);
+            if (!limits || !Number.isFinite(limits.contextWindow) || limits.contextWindow <= 0) {
+                return undefined;
+            }
+            const maxOut = limits.configuredMaxOutputTokens;
+            const compactionTriggerAt = deps.configGetter?.().contextManagement?.compactionTriggerAt;
+            const budget = resolveCompactionTokenBudget({
+                contextWindow: limits.contextWindow,
+                configuredMaxOutputTokens: typeof maxOut === 'number' && maxOut > 0 ? maxOut : 0,
+                ...(compactionTriggerAt !== undefined ? { compactionTriggerAt } : {}),
+            });
+            const usedPromptTokens = getStore().readLatestPromptTokens?.(goal.goalId);
+            return {
+                ...(typeof usedPromptTokens === 'number' ? { usedPromptTokens } : {}),
+                limitTokens: limits.contextWindow,
+                autoCompactionTriggerTokens: budget.automaticTriggerAt,
+                autoCompactionEnabled: true,
+            };
+        }
+        catch {
+            return undefined;
+        }
+    };
+}
+function createGoalDependencyGates(deps, input, turnHistory) {
+    return new GoalDependencyGates({
+        isSessionBusy: (sessionId) => deps.isSessionBusy?.(sessionId) ??
+            deps.turnTimingReader.getBySession(sessionId) !== undefined,
+        hasPendingQuestionnaire: deps.hasPendingQuestionnaire,
+        hasPendingPermission: deps.hasPendingPermission,
+        hasAutomationOwnerConflict: deps.hasAutomationOwnerConflict,
+        listUnfinishedBackgroundTasks: deps.listUnfinishedBackgroundTasks,
+        ...(deps.listFinishedBackgroundTasks
+            ? { listFinishedBackgroundTasks: deps.listFinishedBackgroundTasks }
+            : {}),
+        ...(deps.hasPendingBackgroundTaskDelivery
+            ? { hasPendingBackgroundTaskDelivery: deps.hasPendingBackgroundTaskDelivery }
+            : {}),
+        goalTurns: (goalId) => goalTurnMembership(goalId, turnHistory, input.getStore()),
+        isGoalVerifierChildSession: deps.isGoalVerifierChildSession,
+    }, { report: deps.reportFailure, format: deps.formatError }, input.backgroundWaits);
 }
 //# sourceMappingURL=composition.js.map

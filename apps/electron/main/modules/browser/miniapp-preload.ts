@@ -2,9 +2,10 @@ require("./preload.js");
 import { ipcRenderer, contextBridge } from "electron";
 import { createMiniAppFilesAPI } from "./miniapp-files-preload.js";
 import { createMiniAppHostAPI } from "./miniapp-host-preload.js";
-import { miniAppPageFailure, isMiniAppSpeechAudioFormat, readMiniAppSpeechAudio, readMiniAppSpeechPartialMessage, MINIAPP_SPEECH_AUDIO_FORMAT, parseMiniAppSpeechTranscribeResponse, readMiniAppAgentObserveRequest, readMiniAppAgentObservedEvent, parseMiniAppAgentObserveResult, parseMiniAppAgentAgentsResult, parseMiniAppAgentSessionsResult, readMiniAppAgentSessionRequest, parseMiniAppAgentSessionResult, miniAppDeprecationWarning, readMiniAppAgentRunEvent, parseMiniAppAgentRunResult, isMiniAppAgentFailureRetryable, MINIAPP_SURFACE_ID_ARGUMENT_PREFIX, MINIAPP_COMPOSER_MAX_TEXT_LENGTH, parseMiniAppComposerAppendResult, readMiniAppAgentRunRequest, readMiniAppAgentReplyRequest, parseMiniAppAgentReplyResult, readMiniAppAgentAnswerRequest, readMiniAppAgentOpenRequest, parseMiniAppAgentOpenResult, parseMiniAppAgentModelsResult, readMiniAppAgentCreateRequest, parseMiniAppAgentCreateResult, MINIAPP_TOOL_REQUEST_MAX_NAMES, hasMiniAppCapability, hasMiniAppCapabilityOnAnySurface, isMiniAppPageFailure, parseMiniAppWindowResult, parseMiniAppWindowPatch } from "@mavis/shared/miniapp-surface";
+import { miniAppPageFailure, isMiniAppSpeechAudioFormat, readMiniAppSpeechAudio, readMiniAppSpeechPartialMessage, MINIAPP_SPEECH_AUDIO_FORMAT, parseMiniAppSpeechTranscribeResponse, readMiniAppAgentObserveRequest, readMiniAppAgentObservedEvent, parseMiniAppAgentObserveResult, parseMiniAppAgentAgentsResult, parseMiniAppAgentSessionsResult, readMiniAppAgentSessionRequest, parseMiniAppAgentSessionResult, miniAppDeprecationWarning, readMiniAppAgentRunEvent, parseMiniAppAgentRunResult, readMiniAppSessionRunRequest, readMiniAppSessionRunEvent, parseMiniAppSessionRunResult, isMiniAppAgentFailureRetryable, MINIAPP_SURFACE_ID_ARGUMENT_PREFIX, MINIAPP_COMPOSER_MAX_TEXT_LENGTH, parseMiniAppComposerAppendResult, readMiniAppAgentRunRequest, readMiniAppAgentReplyRequest, parseMiniAppAgentReplyResult, readMiniAppAgentAnswerRequest, readMiniAppAgentOpenRequest, parseMiniAppAgentOpenResult, parseMiniAppAgentModelsResult, readMiniAppAgentCreateRequest, parseMiniAppAgentCreateResult, MINIAPP_TOOL_REQUEST_MAX_NAMES, hasMiniAppCapability, hasMiniAppCapabilityOnAnySurface, isMiniAppPageFailure, parseMiniAppWindowResult, parseMiniAppWindowPatch } from "@mavis/shared/miniapp-surface";
 const MINIAPP_COMPOSER_APPEND = 'miniapp:composer-append';
 const MINIAPP_AGENT_RUN = 'miniapp:agent-run';
+const MINIAPP_SESSION_RUN = 'miniapp:session-run';
 const MINIAPP_AGENT_CANCEL = 'miniapp:agent-cancel';
 const MINIAPP_DEPRECATED_API = 'miniapp:deprecated-api';
 const MINIAPP_AGENT_EVENT = 'miniapp:agent-event';
@@ -247,11 +248,12 @@ function warnDeprecatedGlobal(id) {
     }
 }
 /**
- * One turn-following request (`run` or `answer`): forwards only this request's events and
- * keeps `requestId` cancellable until Main settles it. With `onEvent` the request is subscribed
- * and settles on its event channel, after its last event.
+ * One turn-following request (`agent.run`, `agent.answer`, `session.run`): forwards only this
+ * request's events and keeps `requestId` cancellable until Main settles it. With `onEvent` the
+ * request is subscribed and settles on its event channel, after its last event. `read` / `parse`
+ * are the request's own contract: `session.run` carries no asks and no pending question.
  */
-async function invokeAgentTurn(channel, requestId, payload, options) {
+async function invokeAgentTurn(turn, requestId, payload, options) {
     // Two turns sharing one id would also share its event stream.
     if (inFlightAgentRequests.has(requestId))
         throw agentFailureError('busy');
@@ -260,14 +262,14 @@ async function invokeAgentTurn(channel, requestId, payload, options) {
     // Without `onEvent` Main does not subscribe the run, so the runtime does not count this
     // page as able to answer the run's asks.
     const observe = onEvent !== undefined;
-    const invoke = () => ipcRenderer.invoke(channel, { requestId, ...payload, observe });
+    const invoke = () => ipcRenderer.invoke(turn.channel, { requestId, ...payload, observe });
     let response;
     try {
         if (onEvent) {
             response = await followAgentStream({
                 requestId,
                 onEvent,
-                read: readMiniAppAgentRunEvent,
+                read: turn.read,
                 invoke,
                 // The turn may already have been submitted; never retry implicitly.
                 lost: 'result_unknown',
@@ -285,10 +287,46 @@ async function invokeAgentTurn(channel, requestId, payload, options) {
     finally {
         inFlightAgentRequests.delete(requestId);
     }
-    const result = parseMiniAppAgentRunResult(response);
+    const result = turn.parse(response);
     if (!result.ok)
         throw agentFailureError(result);
     return result.result;
+}
+const AGENT_TURN = {
+    read: readMiniAppAgentRunEvent,
+    parse: parseMiniAppAgentRunResult,
+};
+// AbortSignal cannot cross contextBridge, so cancellation is an explicit id-based call; one table
+// serves every page request, so `agent.cancel` and `session.cancel` take each other's ids.
+function cancelAgentRequest(requestId) {
+    if (!inFlightAgentRequests.has(requestId))
+        return;
+    ipcRenderer.send(MINIAPP_AGENT_CANCEL, { requestId });
+}
+/** `session.run`: identity and the target chat are resolved by Main from this tab. */
+async function runSession(input, options) {
+    const fields = (input && typeof input === 'object' ? input : {});
+    // `model` / `agent` are read only so that naming either is refused, not silently dropped.
+    const request = readMiniAppSessionRunRequest({
+        text: fields.text,
+        sessionId: fields.sessionId,
+        whenBusy: fields.whenBusy,
+        model: fields.model,
+        agent: fields.agent,
+        requestId: fields.requestId ?? `${agentRequestPrefix}-${++agentRequestSequence}`,
+    });
+    if (!request)
+        throw agentFailureError('invalid_request');
+    const { requestId, text, sessionId, whenBusy } = request;
+    return invokeAgentTurn({
+        channel: MINIAPP_SESSION_RUN,
+        read: readMiniAppSessionRunEvent,
+        parse: parseMiniAppSessionRunResult,
+    }, requestId, {
+        text,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(whenBusy !== undefined ? { whenBusy } : {}),
+    }, options);
 }
 /**
  * Every `agent.*` / `session.*` rejection, whether Main answered it or the preload settled it
@@ -378,7 +416,7 @@ if (process.isMainFrame) {
                 if (!request)
                     throw agentFailureError('invalid_request');
                 const { requestId, text, sessionId, model, agent, whenBusy } = request;
-                return invokeAgentTurn(MINIAPP_AGENT_RUN, requestId, {
+                return invokeAgentTurn({ channel: MINIAPP_AGENT_RUN, ...AGENT_TURN }, requestId, {
                     text,
                     ...(sessionId !== undefined ? { sessionId } : {}),
                     ...(model ? { model } : {}),
@@ -386,12 +424,7 @@ if (process.isMainFrame) {
                     ...(whenBusy !== undefined ? { whenBusy } : {}),
                 }, options);
             },
-            // AbortSignal cannot cross contextBridge, so cancellation is an explicit id-based call.
-            cancel(requestId) {
-                if (!inFlightAgentRequests.has(requestId))
-                    return;
-                ipcRenderer.send(MINIAPP_AGENT_CANCEL, { requestId });
-            },
+            cancel: cancelAgentRequest,
             async reply(input) {
                 const request = readMiniAppAgentReplyRequest(input);
                 if (!request)
@@ -419,7 +452,7 @@ if (process.isMainFrame) {
                 if (!request)
                     throw agentFailureError('invalid_request');
                 const { requestId, sessionId, questionId, answers, model } = request;
-                return invokeAgentTurn(MINIAPP_AGENT_ANSWER, requestId, { sessionId, questionId, answers, ...(model ? { model } : {}) }, options);
+                return invokeAgentTurn({ channel: MINIAPP_AGENT_ANSWER, ...AGENT_TURN }, requestId, { sessionId, questionId, answers, ...(model ? { model } : {}) }, options);
             },
             // Shows one of this plugin's own sessions in the host chat's side panel.
             async open(sessionId) {
@@ -463,6 +496,8 @@ if (process.isMainFrame) {
             list: listAgentSessions,
             get: getAgentSession,
             observe: observeAgent,
+            run: runSession,
+            cancel: cancelAgentRequest,
         },
         // Only `request`: listing and calling tools is Node `context.tool`.
         tool: {

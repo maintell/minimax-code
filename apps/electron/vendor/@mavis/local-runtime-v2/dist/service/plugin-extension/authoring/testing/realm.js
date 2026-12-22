@@ -18,6 +18,7 @@ const SLOT_SCRIPT = new vm.Script(`Object.defineProperty(globalThis, '__mcodeTes
  */
 export class TestRealm {
     options;
+    islandStamps = new WeakSet();
     context;
     boundary;
     slot;
@@ -26,8 +27,11 @@ export class TestRealm {
     });
     constructor(options) {
         this.options = options;
+        const elements = createElementRuntime(noCallbacks, {
+            stamp: (node) => this.islandStamps.add(node),
+        });
         const modules = new Map([
-            ...sdkModules(createElementRuntime(noCallbacks)),
+            ...sdkModules(elements),
             [options.specifiers.moduleUnderTest, options.moduleUnderTest],
         ]);
         const { context, boundary, globals } = createHardenedContext('mcode-extension:test', {
@@ -49,6 +53,9 @@ export class TestRealm {
         this.context = context;
         this.boundary = boundary;
         this.slot = SLOT_SCRIPT.runInContext(context);
+    }
+    isOwnIsland(candidate) {
+        return this.islandStamps.has(this.boundary.toHost(candidate));
     }
     /** Runs the bundle body; its `test()` calls register the cases. */
     load(code, filename) {

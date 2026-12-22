@@ -73,7 +73,49 @@ export function validateFeishuBindCredentials(credentials, clientName) {
     }
     return { appId, appSecret, mode: normalizeMode(requestedMode) };
 }
+export const FEISHU_ACCOUNTS_BASE_URL = 'https://accounts.feishu.cn';
+export const LARK_ACCOUNTS_BASE_URL = 'https://accounts.larksuite.com';
+export const FEISHU_OPEN_API_ORIGIN = 'https://open.feishu.cn';
+export const LARK_OPEN_API_ORIGIN = 'https://open.larksuite.com';
+export const FEISHU_OPEN_API_BASE_URL = `${FEISHU_OPEN_API_ORIGIN}/open-apis`;
+const LARK_OPEN_API_BASE_URL = `${LARK_OPEN_API_ORIGIN}/open-apis`;
+/** Normalize brand or domain tokens (`feishu`, `lark`, `larksuite.com`, `open.larksuite.com`, etc.). */
+export function normalizeFeishuBrand(value) {
+    if (typeof value !== 'string')
+        return undefined;
+    const normalized = value.trim().toLowerCase();
+    if (!normalized)
+        return undefined;
+    if (normalized === 'lark' || normalized.includes('larksuite.com'))
+        return 'lark';
+    if (normalized === 'feishu' || normalized.includes('feishu.cn'))
+        return 'feishu';
+    return undefined;
+}
+function resolveFeishuBrand(value) {
+    return normalizeFeishuBrand(value) ?? 'feishu';
+}
+export function feishuOpenApiOrigin(brand) {
+    return brand === 'lark' ? LARK_OPEN_API_ORIGIN : FEISHU_OPEN_API_ORIGIN;
+}
+function feishuOpenApiBaseUrl(brand) {
+    return brand === 'lark' ? LARK_OPEN_API_BASE_URL : FEISHU_OPEN_API_BASE_URL;
+}
+export function resolveFeishuOpenApiOrigin(options) {
+    if (options?.openApiBaseUrl?.trim()) {
+        return options.openApiBaseUrl.trim().replace(/\/$/u, '');
+    }
+    return feishuOpenApiOrigin(options?.brand);
+}
+export function resolveFeishuApiBaseUrl(options) {
+    if (options?.apiBaseUrl?.trim()) {
+        return options.apiBaseUrl.trim().replace(/\/$/u, '');
+    }
+    return feishuOpenApiBaseUrl(options?.brand);
+}
 export function sameWsCredentials(left, right) {
-    return left?.appId === right.appId && left.appSecret === right.appSecret;
+    return (left?.appId === right.appId &&
+        left.appSecret === right.appSecret &&
+        resolveFeishuBrand(left.brand) === resolveFeishuBrand(right.brand));
 }
 //# sourceMappingURL=feishu-adapter-utils.js.map

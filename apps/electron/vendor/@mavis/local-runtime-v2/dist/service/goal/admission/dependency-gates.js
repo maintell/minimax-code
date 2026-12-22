@@ -52,9 +52,10 @@ export class GoalDependencyGates {
     }
     /**
      * True while this Goal has an unfinished dependency: a subagent or workflow
-     * task that one of its own Goal Turns started. Background work started by an
-     * ordinary conversation Turn, or by a previous Goal in the Session, never
-     * holds this Goal.
+     * task that one of its own Goal Turns started, or a terminal background
+     * result still awaiting delivery into the Session. Background work started
+     * by an ordinary conversation Turn, or by a previous Goal in the Session,
+     * never holds this Goal.
      *
      * `'unreadable'` when the task list cannot be read: still a blocker (the
      * gate stays fail-closed), but one the Goal reports as such instead of
@@ -66,7 +67,35 @@ export class GoalDependencyGates {
         this.backgroundWaits.record(goalId, read);
         if (!read.readable)
             return 'unreadable';
-        return read.waitedTasks.length > 0;
+        if (read.waitedTasks.length > 0)
+            return true;
+        if (!this.callbacks.hasPendingBackgroundTaskDelivery)
+            return false;
+        try {
+            return await this.callbacks.hasPendingBackgroundTaskDelivery(sessionId);
+        }
+        catch (error) {
+            this.report(sessionId, 'thread_goal_background_delivery_guard_failed', error);
+            return false;
+        }
+    }
+    /**
+     * Best-effort count of ended background delegations started by this Goal's
+     * Turns. Used only as informational context for no-progress nudges; never
+     * blocks admission or prompt rendering.
+     */
+    async countFinishedBackgroundWork(sessionId, goalId) {
+        if (!this.callbacks.listFinishedBackgroundTasks)
+            return 0;
+        try {
+            const turns = this.callbacks.goalTurns(goalId);
+            const finished = await this.callbacks.listFinishedBackgroundTasks(sessionId, GOAL_DEPENDENCY_TASK_KINDS);
+            return finished.filter((task) => isGoalTask(task, turns) && isBackgroundDelegation(task))
+                .length;
+        }
+        catch {
+            return 0;
+        }
     }
     /**
      * The waited list is exactly the gate's dependency set. The finished count

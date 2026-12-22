@@ -1,5 +1,5 @@
 import { OFFSCREEN_BOUNDS, nowMs } from "./embedded-browser-manager-helpers";
-import { resolveDetachedWindowMinSize } from "./miniapp-window-handle";
+import { resolveDetachedWindowMinSize, syncMiniAppWindowClickThrough, setMiniAppWindowChecklistOpen } from "./miniapp-window-handle";
 /**
  * Whether a pop-out window is on screen: shown and not minimized. A minimized or hidden one
  * counts as hidden for memory management, like a hidden panel page.
@@ -80,8 +80,7 @@ userActivated = true, reveal = true) {
     bindDetachedWindow(host, tab, window);
     try {
         // Not a constructor option: Electron only exposes click-through as a method.
-        if (declaredWindow?.clickThrough)
-            window.setIgnoreMouseEvents(true, { forward: true });
+        syncMiniAppWindowClickThrough(tab, { window, resetPagePatch: true });
         await attachPageToWindow(host, tab, window, signal);
     }
     catch (error) {
@@ -128,6 +127,7 @@ export function releaseDetachedWindow(tab) {
     const window = tab.detachedWindow;
     if (!window || window.isDestroyed())
         return undefined;
+    setMiniAppWindowChecklistOpen(tab, false);
     const boundsPersistence = tab.detachedWindowBoundsPersistence;
     // Moves to the kept window instead of being disposed with the tab's state.
     delete tab.detachedWindowBoundsPersistence;
@@ -148,6 +148,7 @@ export async function adoptDetachedWindow(host, tab, kept, signal) {
         tab.detachedWindowBoundsPersistence = kept.boundsPersistence;
     bindDetachedWindow(host, tab, window);
     try {
+        syncMiniAppWindowClickThrough(tab, { window, resetPagePatch: true });
         await attachPageToWindow(host, tab, window, signal);
     }
     catch (error) {

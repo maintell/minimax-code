@@ -1,11 +1,14 @@
+import { resolveAssignmentTaskSession } from './boundary/index.js';
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 import { settleInBackground } from '../../infra/async/settle.js';
+import { usesSshDefaultModel } from './permission/task-preparation.js';
 import { AssignmentService } from './orchestration/assignment.service.js';
 import { AssignmentReportService } from './orchestration/report.service.js';
 import { AssignmentUpdateService } from './orchestration/update.service.js';
 import { AssignmentActivityService } from './orchestration/activity.service.js';
 import { AssignmentStateView } from './state/assignment-state-view.js';
-import { findOwningTaskSessionId } from './orchestration/session-ancestry.js';
+import { findOwningTaskSessionId } from './boundary/session-ancestry.js';
+import { AssignmentAttentionWakeService } from './report-inbox/attention-wake.service.js';
 import { ClosedTaskBackgroundService } from './closed-task-background.service.js';
 import { rememberingAssignmentReviews } from './text-review/memo-gate.js';
 import { passedReads, withheldTaskMessages } from './text-review/task-read.js';
@@ -25,6 +28,7 @@ export function initializeAssignments(input, publishUpdate) {
     };
     let updates;
     let service;
+    const attentionWake = new AssignmentAttentionWakeService(options);
     const closedTaskBackground = new ClosedTaskBackgroundService(options);
     // Every task change refreshes its live status.
     const changed = (id) => {
@@ -35,7 +39,7 @@ export function initializeAssignments(input, publishUpdate) {
     const activity = new AssignmentActivityService(options, changed, (close) => service.closeHung(close));
     // Bunny's materialized task state (spec 9.6), fed by the same projections `assignment.updated` carries.
     const stateView = new AssignmentStateView({
-        sessions: options.sessions,
+        sessions: { get: (id, assignment) => resolveAssignmentTaskSession(options, id, assignment) },
         tasks: options.tasks,
         status: (session, assignment) => service.status(session, assignment),
         nowMs: options.nowMs,
@@ -50,9 +54,12 @@ export function initializeAssignments(input, publishUpdate) {
     updates = new AssignmentUpdateService({
         sessions: options.sessions,
         tasks: options.tasks,
+        ...(options.remote ? { remote: options.remote } : {}),
         status: (session, assignment) => service.status(session, assignment),
         events: options.events,
         publish: (status) => {
+            if (options.worklines.isDeletedSpaceTask?.(status.session.sessionId))
+                return;
             stateView.observe(status);
             publishUpdate(status);
         },
@@ -69,6 +76,10 @@ export function initializeAssignments(input, publishUpdate) {
             }
         })();
     };
+    const extractQuestionDetail = (request) => {
+        const req = request;
+        return req?.title ?? req?.steps?.[0]?.question;
+    };
     const unsubscribe = options.events.subscribe({
         next: (event) => {
             if (event.type === 'session.start')
@@ -84,20 +95,51 @@ export function initializeAssignments(input, publishUpdate) {
                 event.type === 'session.error' ||
                 event.type === 'session.abort')
                 release(event.payload.sessionId, (id) => service.release(id));
-            if (event.type === 'questionnaire.ask' && options.tasks.assignerOf(event.payload.sessionId))
-                release(event.payload.sessionId, (id) => service.waiting(id));
+            if (event.type === 'questionnaire.ask') {
+                release(event.payload.sessionId, async (id) => {
+                    const owner = await findOwningTaskSessionId(options, id);
+                    if (!owner)
+                        return;
+                    await service.waiting(owner);
+                    if (event.payload.deliveryReason !== 'recovery') {
+                        const detail = extractQuestionDetail(event.payload.request);
+                        await attentionWake.notifyWaiting({
+                            taskSessionId: owner,
+                            requesterSessionId: id,
+                            requestId: event.payload.requestId,
+                            waitKind: 'answer',
+                            ...(detail ? { detail } : {}),
+                        });
+                    }
+                });
+            }
             // A subagent waiting for approval blocks the task above it, which then gives up its slot.
             if (event.type === 'permission.ask')
                 release(event.payload.sessionId, async (id) => {
                     const owner = await findOwningTaskSessionId(options, id);
-                    if (owner)
+                    if (owner) {
                         await service.waiting(owner);
+                        const detail = [event.payload.toolName, event.payload.reason]
+                            .filter(Boolean)
+                            .join(': ');
+                        await attentionWake.notifyWaiting({
+                            taskSessionId: owner,
+                            requesterSessionId: id,
+                            requestId: event.payload.requestId,
+                            waitKind: 'approval',
+                            ...(detail ? { detail } : {}),
+                        });
+                    }
                 });
         },
     });
     return {
         service,
         stateView,
+        ingestRemote: (signal) => reports.ingestRemote(signal),
+        remoteSlotReleased: (sessionId, state) => state === 'waiting' ? service.waiting(sessionId) : service.release(sessionId),
+        remoteTurnStarted: (sessionId, startedAtMs, turnId) => service.started(sessionId, startedAtMs, turnId),
+        mark: changed,
         /** Where background results of a closed Bunny task go instead of its Session (6.1). */
         closedTaskBackground,
         /**
@@ -145,8 +187,9 @@ export function initializeAssignments(input, publishUpdate) {
                 reports.close(),
                 updates.close(),
                 service.close(),
-                closedTaskBackground.close(),
-                releasing,
+                await closedTaskBackground.close(),
+                await attentionWake.close(),
+                await releasing,
             ]);
         },
     };
@@ -180,6 +223,10 @@ function withAssignmentByokContext(writes, input) {
                         ? await input.taskModel(caller.agentName, dispatch.model)
                         : dispatch.model;
                     modelResolved = true;
+                    if (usesSshDefaultModel(dispatch, model)) {
+                        model = undefined;
+                        return false;
+                    }
                     return (await writes.isByokModel?.(model)) === true;
                 }
                 catch {

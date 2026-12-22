@@ -14,6 +14,10 @@ const ON_SCREEN_MIN_VISIBLE_PX = 40;
  * entry still carries its manifest declaration from construction.
  */
 const appliedFlags = new WeakMap();
+/** Last mouse-ignoring policy sent to the native OS window (`false` at window creation). */
+const nativeClickThrough = new WeakMap();
+/** Pop-out windows whose Host permission checklist currently covers the page. */
+const checklistOpenWindows = new WeakSet();
 /** Tabs with a mode switch in flight; every other handle call reports `busy`. */
 const switchingTabs = new WeakSet();
 /** Minimum content size of a popped-out window: the manifest declaration, else the Host default. */
@@ -125,7 +129,10 @@ function applyToWindow(tab, window, fields, userActivated) {
         window.setAlwaysOnTop(fields.alwaysOnTop);
     const flags = appliedFlags.get(window) ?? {};
     if (fields.clickThrough !== undefined) {
-        window.setIgnoreMouseEvents(fields.clickThrough, { forward: true });
+        if (!checklistOpenWindows.has(window)) {
+            window.setIgnoreMouseEvents(fields.clickThrough, { forward: true });
+            nativeClickThrough.set(window, fields.clickThrough);
+        }
         flags.clickThrough = fields.clickThrough;
     }
     if (fields.skipTaskbar !== undefined) {
@@ -237,4 +244,49 @@ export function presentMiniAppWindowMinimized(window) {
     // macOS; showing it inactive first is the safe path on both, at the cost of a brief flash.
     window.showInactive();
     window.minimize();
+}
+/**
+ * Reconciles the native window's `setIgnoreMouseEvents` state with the current manifest and
+ * page patch (clearing stale page patches when a new run or adopted page takes over the window).
+ */
+export function syncMiniAppWindowClickThrough(tab, options) {
+    const window = options?.window && !options.window.isDestroyed() ? options.window : liveWindow(tab);
+    if (!window)
+        return;
+    if (options?.resetPagePatch) {
+        const flags = appliedFlags.get(window);
+        if (flags && 'clickThrough' in flags) {
+            delete flags.clickThrough;
+        }
+    }
+    const desired = appliedFlags.get(window)?.clickThrough ?? tab.miniApp?.window?.clickThrough ?? false;
+    const effective = checklistOpenWindows.has(window) ? false : desired;
+    const current = nativeClickThrough.get(window) ?? false;
+    if (effective !== current) {
+        window.setIgnoreMouseEvents(effective, { forward: true });
+        nativeClickThrough.set(window, effective);
+    }
+}
+/**
+ * Suspends OS click-through while the pop-out window's Host permission checklist covers the page,
+ * so clicks on the prompt buttons are not forwarded through a `clickThrough` Mini App window.
+ */
+export function setMiniAppWindowChecklistOpen(tab, open) {
+    const window = liveWindow(tab);
+    if (!window)
+        return;
+    const desired = appliedFlags.get(window)?.clickThrough ?? tab.miniApp?.window?.clickThrough ?? false;
+    if (open) {
+        if (checklistOpenWindows.has(window))
+            return;
+        checklistOpenWindows.add(window);
+        if ((nativeClickThrough.get(window) ?? false) || desired) {
+            window.setIgnoreMouseEvents(false, { forward: true });
+            nativeClickThrough.set(window, false);
+        }
+        return;
+    }
+    if (!checklistOpenWindows.delete(window))
+        return;
+    syncMiniAppWindowClickThrough(tab);
 }

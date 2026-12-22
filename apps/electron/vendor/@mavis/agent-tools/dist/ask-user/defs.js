@@ -100,6 +100,7 @@ export const LocalAskUserToolDef = {
         '- Request user input, takeover, or final-action confirmation required by the current workflow.',
         '- Resolve discoverable uncertainty first. Respect requests not to ask ordinary clarifying questions; required confirmations still apply.',
         '- Do not ask a choice that a dedicated user-action card already collects (for example, whether to install, enable, or connect a plugin).',
+        '- When `show_widget` is available, do not ask which format to answer in (text, card, document, page) or about a parameter the answer can switch between (a model, a size, a region, a budget): pick the format that fits, assume the common case, say so, and put the alternatives in the card as switches. Still ask when the goal itself is unclear.',
         '',
         '**Interaction**',
         '',

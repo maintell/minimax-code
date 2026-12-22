@@ -348,9 +348,11 @@ export const MINIAPP_PAGE_CAPABILITIES = Object.freeze([
     'host.ui.getState',
     'host.ui.subscribe',
     'message.append',
+    'session.cancel',
     'session.get',
     'session.list',
     'session.observe',
+    'session.run',
     'speech.transcribe',
     'tool',
     'tool.request',
@@ -384,6 +386,7 @@ export const MINIAPP_NODE_CAPABILITIES = Object.freeze([
     'session.get',
     'session.list',
     'session.observe',
+    'session.run',
     'tool',
     'tool.call',
     'tool.list',
@@ -827,6 +830,35 @@ export function readMiniAppAgentOpenSessionReply(value) {
     }
     return null;
 }
+/**
+ * Page `session.run` payload with its (page-chosen or preload-generated) `requestId`; null when
+ * malformed or when it names a `model` / `agent`. `whenBusy` is allowed without `sessionId`, which
+ * targets the host chat.
+ */
+export function readMiniAppSessionRunRequest(value) {
+    if (!value || typeof value !== 'object')
+        return null;
+    const input = value;
+    if (input.model !== undefined || input.agent !== undefined)
+        return null;
+    const { text, sessionId, requestId, whenBusy } = input;
+    const observe = readMiniAppAgentObserveFlag(input.observe);
+    if (typeof text !== 'string' || text.length > MINIAPP_AGENT_MAX_TEXT_LENGTH)
+        return null;
+    if (!isMiniAppAgentRequestId(requestId) || observe === null)
+        return null;
+    if (!isOptionalNonEmptyString(sessionId))
+        return null;
+    if (whenBusy !== undefined && !isMiniAppAgentWhenBusy(whenBusy))
+        return null;
+    return {
+        requestId,
+        text,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(whenBusy !== undefined ? { whenBusy } : {}),
+        observe,
+    };
+}
 /** Bounds one list result crossing a process boundary. */
 export const MINIAPP_AGENT_MAX_SESSIONS = 100;
 function isMiniAppAgentSessionStatus(value) {
@@ -1023,34 +1055,44 @@ function readRunOutcome(input) {
 }
 /** Allowlist copy of one run event; unknown `type`s and malformed events return null. */
 export function readMiniAppAgentRunEvent(value) {
-    return readAgentStreamEvent(value, false);
+    return readAgentStreamEvent(value, 'run');
+}
+/**
+ * Allowlist copy of one `session.run` event: no asks, no observer `title`, and
+ * `turn.started.model` may be absent.
+ */
+export function readMiniAppSessionRunEvent(value) {
+    return readAgentStreamEvent(value, 'session-run');
 }
 /**
  * Allowlist copy of one observer event: no `run.queued` or asks, `turn.started.model` may be
  * absent, and the lifecycle events may carry `title`.
  */
 export function readMiniAppAgentObservedEvent(value) {
-    return readAgentStreamEvent(value, true);
+    return readAgentStreamEvent(value, 'observed');
 }
-function readAgentStreamEvent(value, observed) {
+function readAgentStreamEvent(value, kind) {
     if (!value || typeof value !== 'object' || Array.isArray(value))
         return null;
     const input = value;
+    const observed = kind === 'observed';
     if (input.type === 'run.queued')
         return observed ? null : readRunQueuedEvent(input);
     const { sessionId } = input;
     if (!isNonEmptyString(sessionId))
         return null;
     if (input.type === 'question.requested') {
-        return observed ? null : readQuestionRequestedEvent(sessionId, input);
+        return kind === 'run' ? readQuestionRequestedEvent(sessionId, input) : null;
     }
     if (input.type === 'permission.requested') {
-        return observed ? null : readPermissionRequestedEvent(sessionId, input);
+        return kind === 'run' ? readPermissionRequestedEvent(sessionId, input) : null;
     }
     const { turnId, title } = input;
     if (!isNonEmptyString(turnId))
         return null;
     if (observed && title !== undefined && typeof title !== 'string')
+        return null;
+    if (kind === 'session-run' && title !== undefined)
         return null;
     // Only an observer's lifecycle events carry the session title.
     const titled = observed && typeof title === 'string' ? { title } : {};
@@ -1059,8 +1101,8 @@ function readAgentStreamEvent(value, observed) {
             const model = readMiniAppAgentModelSelection(input.model);
             if (model)
                 return { type: 'turn.started', sessionId, turnId, model, ...titled };
-            // An observer's `turn.started` omits a model the Host could not read.
-            return observed && input.model === undefined
+            // Only an `agent.run` stream always knows the model; the others omit one the Host could not read.
+            return kind !== 'run' && input.model === undefined
                 ? { type: 'turn.started', sessionId, turnId, ...titled }
                 : null;
         }
@@ -1149,6 +1191,18 @@ export function parseMiniAppAgentRunResult(value) {
         }
     }
     return { ok: false, code: 'result_unknown' };
+}
+/**
+ * Same envelope rules as `parseMiniAppAgentRunResult`. A `pendingQuestion` is not part of the
+ * `session.run` contract, so a result carrying one is `result_unknown`.
+ */
+export function parseMiniAppSessionRunResult(value) {
+    const response = parseMiniAppAgentRunResult(value);
+    if (!response.ok)
+        return response;
+    if (response.result.pendingQuestion !== undefined)
+        return { ok: false, code: 'result_unknown' };
+    return response;
 }
 /** Same envelope rules as `parseMiniAppAgentRunResult`; a reply has no result payload. */
 export function parseMiniAppAgentReplyResult(value) {
@@ -1248,6 +1302,6 @@ function isPlainRecord(value) {
     return prototype === Object.prototype || prototype === null;
 }
 export { MINIAPP_SURFACE_ID_ARGUMENT_PREFIX, MINIAPP_SURFACE_WINDOW_BOOLEAN_FIELDS, MINIAPP_SURFACE_WINDOW_DIMENSION_FIELDS, MINIAPP_SURFACE_WINDOW_DIMENSION_MAX, MINIAPP_SURFACE_WINDOW_DIMENSION_MIN, MINIAPP_SURFACE_WINDOW_FIELDS, MINIAPP_WINDOW_ERROR_CODES, parseMiniAppWindowPatch, parseMiniAppWindowResult, parseMiniAppWindowState, validateMiniAppSurfaceWindow, } from './miniapp-window.js';
-export { MINIAPP_AGENT_CAPABILITIES, MINIAPP_AGENT_GRANTS, MINIAPP_CAPABILITY_BY_GROUP, MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS, MINIAPP_DEVICE_ACCESS_ITEMS, MINIAPP_LEGACY_AGENT_ACCESS, MINIAPP_PERMISSION_DOMAINS, MINIAPP_SESSION_GRANTS, MINIAPP_STORED_PERMISSION_KEY, MINIAPP_SWITCH_BY_CAPABILITY, currentMiniAppPermissionId, describeMiniAppPermission, isMiniAppAgentCapability, isMiniAppAgentGrant, isMiniAppLegacyAgentAccess, isMiniAppDeviceAccessItem, isMiniAppPermissionItem, judgeMiniAppPermission, miniAppPermissionId, miniAppPermissionVerdict, parseMiniAppPermissionId, parseMiniAppPermissionList, parseMiniAppPermissionSubmitRequest, settableMiniAppPermissionStates, isMiniAppSessionGrant, storedMiniAppPermissionKey, } from './miniapp-permissions.js';
+export { MINIAPP_AGENT_CAPABILITIES, MINIAPP_AGENT_GRANTS, MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS, MINIAPP_DEVICE_ACCESS_ITEMS, MINIAPP_LEGACY_AGENT_ACCESS, MINIAPP_PERMISSION_DOMAINS, MINIAPP_SESSION_GRANTS, MINIAPP_STORED_PERMISSION_KEY, MINIAPP_SWITCH_BY_CAPABILITY, currentMiniAppPermissionId, describeMiniAppPermission, isMiniAppAgentCapability, isMiniAppAgentGrant, isMiniAppLegacyAgentAccess, isMiniAppDeviceAccessItem, isMiniAppPermissionItem, judgeMiniAppPermission, miniAppCapabilityForGrant, miniAppPermissionId, miniAppPermissionVerdict, parseMiniAppPermissionId, parseMiniAppPermissionList, parseMiniAppPermissionSubmitRequest, settableMiniAppPermissionStates, isMiniAppSessionGrant, storedMiniAppPermissionKey, } from './miniapp-permissions.js';
 export { parseMiniAppAutostartState, } from './miniapp-autostart.js';
 //# sourceMappingURL=miniapp-surface.js.map

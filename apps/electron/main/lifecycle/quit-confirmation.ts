@@ -68,13 +68,45 @@ function requestRendererConfirmation(window) {
         }
     });
 }
-/** ConfirmModal owns the normal flow; native UI is only an unresponsive-renderer fallback. */
-export async function confirmQuitWithRunningTasks(window) {
-    if (!window || window.isDestroyed())
+async function confirmActiveConnectorWorkBeforeQuit(window, activeConnectorWorkCount) {
+    if (activeConnectorWorkCount <= 0)
         return true;
+    const isEn = getIsEn();
+    const options = {
+        type: 'warning',
+        title: isEn ? 'Quit application?' : '退出应用？',
+        message: isEn
+            ? 'A cloud chat is running tasks on this computer'
+            : '云端对话正在这台电脑上运行任务',
+        detail: isEn
+            ? 'Quitting now will interrupt running commands or background tasks. Quit anyway?'
+            : '现在退出将中断正在执行的命令或后台任务，确定要退出吗？',
+        buttons: isEn ? ['Cancel', 'Quit Application'] : ['取消', '退出应用'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+    };
+    if (!window || window.isDestroyed()) {
+        return (await dialog.showMessageBox(options)).response === 1;
+    }
+    if (window.isMinimized())
+        window.restore();
+    window.show();
+    window.focus();
+    return (await dialog.showMessageBox(window, options)).response === 1;
+}
+/** ConfirmModal owns the normal flow; native UI is only an unresponsive-renderer fallback. */
+export async function confirmQuitWithRunningTasks(window, quitOptions = {}) {
+    const activeConnectorWorkCount = quitOptions.getActiveConnectorWorkCount?.() ?? 0;
+    if (!window || window.isDestroyed()) {
+        return confirmActiveConnectorWorkBeforeQuit(null, activeConnectorWorkCount);
+    }
     const confirmed = await requestRendererConfirmation(window);
-    if (confirmed !== undefined)
-        return confirmed;
+    if (confirmed !== undefined) {
+        if (!confirmed)
+            return false;
+        return confirmActiveConnectorWorkBeforeQuit(window, activeConnectorWorkCount);
+    }
     const isEn = getIsEn();
     const options = {
         type: 'warning',

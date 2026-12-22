@@ -128,3 +128,5 @@ export let isInternalBuild = productBuildIdentity.isInternalBuild;
 export let isInsideBuild = productBuildIdentity.isInsideBuild;
 // 录制器仅在本地、测试、预发和 internal 预览包中启用；公开生产包与 inside 包关闭。
 export let isTrackingRecorderBuild = !isInsideBuild && (!isProd || isInternalBuild);
+// Compute Env 连接器仅在本地开发、test 包与 internal 内测包中启用；公开生产包、inside 包与普通预发包关闭。
+export let isComputeConnectorBuild = !isInsideBuild && (isDev || isTest || isInternalBuild);

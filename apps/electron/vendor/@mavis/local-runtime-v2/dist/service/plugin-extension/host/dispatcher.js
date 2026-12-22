@@ -1,5 +1,5 @@
 import { jsonEqual } from '@mavis/shared/plugin-extension';
-import { collectHandles, deepFreeze, errorPlaceholder, guardLayerTree, } from './render/tree-guard.js';
+import { collectHandles, collectIslands, deepFreeze, errorPlaceholder, guardLayerTree, } from './render/tree-guard.js';
 /**
  * Layer fold (two.md §1.3) on the main thread. Layers run in a Worker through `run`; `next` comes
  * back here, so one chain may span several Workers in per-plugin isolation. Failure semantics:
@@ -210,7 +210,13 @@ class RenderFold {
         st.nextCalled = true;
         st.awaitingNext = true;
         const resume = frame.budget.pause();
-        const inner = this.at(frame.index + 1, pinEnvelope(frame.input, raw));
+        const pinned = pinEnvelope(frame.input, raw);
+        const layer = this.d.layers[frame.index];
+        const nextProps = layer && this.d.sanitizeNextProps && pinned.props !== frame.input.props
+            ? this.d.sanitizeNextProps(layer, frame.input.props, pinned.props)
+            : pinned.props;
+        const nextEvent = nextProps === pinned.props ? pinned : deepFreeze({ ...pinned, props: nextProps });
+        const inner = this.at(frame.index + 1, nextEvent);
         st.inner = this.track(st, inner);
         try {
             return await inner;
@@ -236,12 +242,20 @@ class RenderFold {
         const allowed = st.innerOk ? collectHandles(st.innerValue) : new Map();
         const guarded = guardLayerTree(out.tree, layer.plugin, new Set(out.own), {
             allowed,
+            allowedIslands: st.innerOk ? collectIslands(st.innerValue) : new Map(),
+            ownIslands: out.ownIslands ?? [],
             ...(this.d.consumeForeignOncePerCount ? { consumeOncePerCount: true } : {}),
         });
         if (guarded.forged > 0) {
             this.d.onFailure(layer, {
                 code: 'EXTENSION_HANDLE_FORGED',
                 message: `${guarded.forged} subtree(s) carried a handle this layer did not issue`,
+            });
+        }
+        if (guarded.forgedIslands > 0) {
+            this.d.onFailure(layer, {
+                code: 'EXTENSION_ISLAND_FORGED',
+                message: `${guarded.forgedIslands} Island(s) changed plugin, key or module, or were not drawn by this layer or its next()`,
             });
         }
         st.outcome = st.innerOk && jsonEqual(guarded.tree, st.innerValue) ? 'passthrough' : 'returned';

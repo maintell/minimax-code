@@ -23,7 +23,7 @@ export function parseBrowserConfig(raw) {
 }
 /**
  * `browser.compactInspect`: compact `inspect`/semantic `query` text for the
- * model plus the short Browser description and builtin Skill. On unless
+ * model plus the short Browser tool description. On unless
  * config.yaml says `browser.compactInspect: false`; a set
  * `ARCHON_BROWSER_COMPACT_INSPECT` wins over config.yaml (`1`/`true`/`on`
  * enables, `0`/`false`/`off` disables; any other value keeps config.yaml).

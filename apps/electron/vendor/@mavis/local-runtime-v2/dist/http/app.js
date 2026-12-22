@@ -156,7 +156,9 @@ export function ownerCapabilitiesForServices(services) {
             services?.bunnyMessageReactions,
             services?.bunnyReadStates,
         ].some(Boolean),
+        assignmentExecutor: Boolean(services?.assignmentExecutor),
         sessionActivity: Boolean(services?.sessionActivity),
+        genUi: Boolean(services?.genUi),
     };
 }
 function inferOwnerCapabilities(services) {

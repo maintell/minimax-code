@@ -67,14 +67,14 @@ const configuredDomainUrl = process.env.NEXT_PUBLIC_DOMAIN_URL;
 export let DOMAIN_URL = configuredDomainUrl ||
     (isEn
         ? isProd
-            ? 'https://agent.minimax.io'
+            ? 'https://code.minimax.io'
             : isStaging
                 ? 'https://matrix-overseas-pre.xaminim.com'
                 : isDev
                     ? 'https://matrix-overseas-test.xaminim.com'
                     : 'https://matrix-overseas-test.xaminim.com'
         : isProd
-            ? 'https://agent.minimax.cn'
+            ? 'https://code.minimax.cn'
             : isStaging
                 ? 'https://matrix-pre.xaminim.com'
                 : isDev
@@ -115,6 +115,7 @@ export let IPC_CHANNELS = {
     WINDOW_MAXIMIZED_CHANGED: 'window:maximized-changed',
     WINDOW_IS_FULL_SCREEN: 'window:is-full-screen',
     WINDOW_FULL_SCREEN_CHANGED: 'window:full-screen-changed',
+    WINDOW_SET_BUTTON_VISIBILITY: 'window:set-button-visibility',
     DEVTOOLS_OPEN: 'devtools:open',
     DEVTOOLS_TOGGLE: 'devtools:toggle',
     DEVELOPER_OPTIONS_GET: 'developer-options:get',
@@ -150,6 +151,7 @@ export let IPC_CHANNELS = {
     PROXY_FETCH_DEBUG_EVENT: 'proxy:fetch-debug:event',
     DIALOG_SELECT_DIRECTORY: 'dialog:select-directory',
     DIALOG_SELECT_FILE: 'dialog:select-file',
+    DIALOG_PREVIEW_TRANSFERRED_PPTX: 'dialog:preview-transferred-pptx',
     DIALOG_SELECT_HANDOFF_PATHS: 'dialog:select-handoff-paths',
     DIALOG_INSPECT_HANDOFF_PATHS: 'dialog:inspect-handoff-paths',
     DIALOG_SAVE_FILE: 'dialog:save-file',
@@ -225,6 +227,7 @@ export let IPC_CHANNELS = {
     DESKTOP_STORAGE_USAGE_SCAN: 'desktop:storage-usage:scan',
     DESKTOP_STORAGE_USAGE_MEASURE_PATHS: 'desktop:storage-usage:measure-paths',
     NOTIFICATION_SHOW: 'notification:show',
+    NOTIFICATION_TASK_VIEWED: 'notification:task-viewed',
     NOTIFICATION_CLICK: 'notification:click',
     // FilePanel embedded browser
     BROWSER_TELEMETRY_REPORT: 'browser-telemetry:report',
@@ -263,7 +266,7 @@ export let IPC_CHANNELS = {
     EMBEDDED_BROWSER_ACK_COMMENT_EVENTS: 'embedded-browser:ack-comment-events',
     EMBEDDED_BROWSER_COMMENT_BRIDGE_EVENT: 'embedded-browser:comment-bridge-event',
     EMBEDDED_BROWSER_AGENT_CURSOR_EVENT: 'embedded-browser:agent-cursor-event',
-    /** Page preload -> Main: a Ctrl/Cmd key the page left unhandled (page-first host shortcuts). */
+    /** Page preload -> Main: a shortcut key the page left unhandled (page-first host shortcuts). */
     EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY: 'embedded-browser:page-shortcut-key',
     EMBEDDED_BROWSER_OPEN_EXTERNAL: 'embedded-browser:open-external',
     EMBEDDED_BROWSER_LIST_LOCAL_SERVERS: 'embedded-browser:list-local-servers',
@@ -285,6 +288,10 @@ export let IPC_CHANNELS = {
     /** main → renderer: Cmd/Ctrl+F was pressed inside a Browser page. */
     EMBEDDED_BROWSER_FIND_REQUESTED: 'embedded-browser:find-requested',
     EMBEDDED_BROWSER_TAB_RECOVERED: 'embedded-browser:tab-recovered',
+    /** renderer → main: Chromium DevTools for a Browser tab, in a window of its own. */
+    EMBEDDED_BROWSER_OPEN_DEVTOOLS: 'embedded-browser:open-devtools',
+    /** main → renderer: a page asks the host to toggle comments or focus the composer. */
+    EMBEDDED_BROWSER_COMMENT_HOST_REQUEST: 'embedded-browser:comment-host-request',
     // Plugin-owned Mini App surfaces
     MINIAPP_LIST: 'miniapp:list',
     MINIAPP_OPEN: 'miniapp:open',
@@ -315,6 +322,7 @@ export let IPC_CHANNELS = {
     MINIAPP_POPOUT_CHECKLIST_READ: 'miniapp:popout-checklist-read',
     MINIAPP_POPOUT_CHECKLIST_SUBMIT: 'miniapp:popout-checklist-submit',
     MINIAPP_POPOUT_CHECKLIST_CHANGED: 'miniapp:popout-checklist-changed',
+    MINIAPP_POPOUT_CHECKLIST_OPEN: 'miniapp:popout-checklist-open',
     // Main -> Host renderer: the Host put Mini App pages (and maybe the backend) to sleep.
     MINIAPP_SLEPT: 'miniapp:slept',
     MINIAPP_COMPOSER_APPEND: 'miniapp:composer-append',
@@ -338,6 +346,7 @@ export let IPC_CHANNELS = {
     MINIAPP_TOOL_PERMISSION_CANCEL: 'miniapp:tool-permission-cancel',
     MINIAPP_TOOL_REQUEST: 'miniapp:tool-request',
     MINIAPP_AGENT_RUN: 'miniapp:agent-run',
+    MINIAPP_SESSION_RUN: 'miniapp:session-run',
     MINIAPP_AGENT_CANCEL: 'miniapp:agent-cancel',
     MINIAPP_AGENT_EVENT: 'miniapp:agent-event',
     MINIAPP_AGENT_REPLY: 'miniapp:agent-reply',
@@ -403,8 +412,12 @@ export let IPC_CHANNELS = {
     // Renderer -> Main: take the window's latest undelivered clipboard detection
     SHARE_LINK_CONSUME_PENDING_DETECTION: 'share:consume-pending-detection',
     DEEPLINK_TAKE_WORKSPACE_OPEN: 'deeplink:take-workspace-open',
+    DEEPLINK_TAKE_BUNNY_OPEN: 'deeplink:take-bunny-open',
+    DEEPLINK_COMPLETE_BUNNY_OPEN: 'deeplink:complete-bunny-open',
+    BUNNY_CREATE_DESKTOP_SHORTCUT: 'bunny:create-desktop-shortcut',
     DEEPLINK_TAKE_PLUGIN_TRY: 'deeplink:take-plugin-try',
     DEEPLINK_TAKE_PLUGIN_MARKETPLACE: 'deeplink:take-plugin-marketplace',
+    DEEPLINK_TAKE_CONNECTION_SETTINGS: 'deeplink:take-connection-settings',
     FILE_READ: 'file:read',
     FILE_STAGE_ATTACHMENT: 'file:stage-attachment',
     FILE_WRITE: 'file:write',
@@ -497,6 +510,7 @@ export let IPC_CHANNELS = {
     RUNTIME_SET_RUNAWAY_GUARD_CONFIG: 'runtime:set-runaway-guard-config',
     RUNTIME_SET_ACCOUNT_HOLD_POLICY: 'runtime:set-account-hold-policy',
     RUNTIME_SET_PROMPT_SUGGESTION_POLICY: 'runtime:set-prompt-suggestion-policy',
+    RUNTIME_SET_GEN_UI_POLICY: 'runtime:set-gen-ui-policy',
     RUNTIME_SET_ADVISOR_POLICY: 'runtime:set-advisor-policy',
     RUNTIME_SET_BUNNY_POLICY: 'runtime:set-bunny-policy',
     RUNTIME_SET_TOOL_RESULT_COMPACTION_CONFIG: 'runtime:set-tool-result-compaction-config',
@@ -637,6 +651,12 @@ export let IPC_CHANNELS = {
     RC_RESOLVE_UNBIND: 'rc:resolve-unbind',
     RC_PUBLISH_SESSION_COMPOSER_MODE: 'rc:publish-session-composer-mode',
     RC_SESSION_COMPOSER_MODE_CHANGED: 'rc:session-composer-mode-changed',
+    // Compute Connector (cloud session local sandbox provider)
+    COMPUTE_CONNECTOR_GET_STATUS: 'compute-connector:get-status',
+    COMPUTE_CONNECTOR_UPDATE_SETTINGS: 'compute-connector:update-settings',
+    COMPUTE_CONNECTOR_SELECT_WORKSPACE_DIR: 'compute-connector:select-workspace-dir',
+    COMPUTE_CONNECTOR_STATUS_CHANGED: 'compute-connector:status-changed',
+    // 应用生命周期
     APP_BEFORE_QUIT: 'app:before-quit',
     APP_QUIT_CONFIRMATION_REQUEST: 'app:quit-confirmation-request',
     APP_QUIT_CONFIRMATION_RESULT: 'app:quit-confirmation-result',

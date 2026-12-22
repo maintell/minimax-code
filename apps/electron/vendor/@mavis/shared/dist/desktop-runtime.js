@@ -49,6 +49,23 @@ export const RUNTIME_FEATURE_MODEL_ACCESS_AUTHORING = 'model-access.authoring';
  * per-Session `/memory` policy controls it. Older hosts do not assemble Memory V2.
  */
 export const RUNTIME_FEATURE_MEMORY_V2 = 'memory.v2';
+/**
+ * Sub-Agent Follow model tier (`agent.md` `modelMode: follow`) on the SSH host. An older host
+ * stores the tier nowhere: the save succeeds and the Agent still runs Auto. Desktop reads the
+ * same value as `APP_SERVER_FEATURE_AGENT_MODEL_FOLLOW` and does not offer Follow without it.
+ */
+export const RUNTIME_FEATURE_AGENT_MODEL_FOLLOW = 'agent.model.follow';
+/** Lists live heads and checks out remote refs as local tracking branches. */
+export const RUNTIME_FEATURE_GIT_REMOTE_BRANCHES = 'workspace.git.remote-branches';
+/**
+ * Remote Bunny assignment executor served by the SSH host (external tasks + outbox).
+ * Desktop checks this feature before dispatching Bunny assignments over the peer channel.
+ */
+export const RUNTIME_FEATURE_ASSIGNMENT_EXECUTOR = 'assignment.executor.v1';
+/** Earlier executors count only the task session, even though their events include child asks. */
+export const RUNTIME_FEATURE_ASSIGNMENT_TASK_QUESTIONS = 'assignment.executor.task-questions';
+/** This executor understands a Bunny mode resolved on the dispatching Desktop. */
+export const RUNTIME_FEATURE_ASSIGNMENT_PERMISSION_SNAPSHOT = 'assignment.executor.permission-snapshot';
 export function isDesktopSshRemoteBuildEnv(value) {
     return value === 'dev' || value === 'test' || value === 'staging' || value === 'prod';
 }

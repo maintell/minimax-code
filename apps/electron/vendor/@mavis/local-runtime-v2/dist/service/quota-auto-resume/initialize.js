@@ -9,6 +9,8 @@ export function initializeQuotaAutoResume(input) {
         desktopHost: input.desktopHost,
         quota: input.quota,
         usesBuiltinAccountModel: input.usesBuiltinAccountModel,
+        isMiniAppRunning: (pluginId) => runtime?.isMiniAppRunning ? runtime.isMiniAppRunning(pluginId) : false,
+        ...(input.onStateChanged ? { onStateChanged: input.onStateChanged } : {}),
         ...(input.logger ? { logger: input.logger } : {}),
         ...(input.timers ? { timers: input.timers } : {}),
         ...(input.random ? { random: input.random } : {}),

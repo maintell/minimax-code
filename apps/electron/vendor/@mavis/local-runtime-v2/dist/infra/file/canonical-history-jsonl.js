@@ -1,7 +1,8 @@
-import { appendJsonl, createJsonlReadCache, publishJsonlIfAbsent, readJsonl, readJsonlIncrementally, writeJsonlAtomically, } from './jsonl.js';
+import { appendJsonl, createJsonlReadCache, forEachJsonlRecord, publishJsonlIfAbsent, readJsonl, readJsonlIncrementally, writeJsonlAtomically, } from './jsonl.js';
 import { decodeCanonicalHistoryArtifact, } from './canonical-history-artifact.js';
 import { assertJsonCompatible, isPlainRecord } from './canonical-history-json-value.js';
-import { computeRevision, extendRevisionHash, revisionDigest, } from './canonical-history-revision.js';
+import { isCompactionBoundary as isCompactionBoundaryRecord } from './canonical-history-compaction-marker.js';
+import { computeRevision, createRevisionHasher, extendRevisionHash, revisionDigest, } from './canonical-history-revision.js';
 export { selectCanonicalHistorySource } from './canonical-history-source.js';
 // Only records decoded from file contents and recursively frozen here are trusted.
 const ownedEnvelopes = new WeakSet();
@@ -404,9 +405,7 @@ export class CanonicalHistoryJsonlDataSource {
         if (status === 'published')
             return status;
         try {
-            const existing = await readStrictEnvelopeFile(snapshotPath);
-            if (revisionOfNormalized(existing) !== revision)
-                throw new Error('revision differs');
+            await assertSnapshotFileRevision(snapshotPath, revision);
         }
         catch (error) {
             throw new Error(`Canonical history snapshot conflict: ${snapshotPath}`, {
@@ -431,21 +430,37 @@ async function readStrictEnvelopeFile(filePath) {
     return readJsonl(filePath, decodeCanonicalHistoryEnvelope);
 }
 async function assertFileRevision(filePath, expectedRevision, description) {
-    const staged = await readStrictHistory(filePath);
-    if (revisionOfNormalized(staged) !== expectedRevision) {
+    const state = newSequenceState();
+    const hasher = createRevisionHasher();
+    const count = await forEachJsonlRecord(filePath, decodeCanonicalHistoryEnvelope, (envelope, index) => {
+        validateSequenceRecord(envelope, index, state);
+        hasher.add(envelope);
+    });
+    const inspection = sequenceInspection(state, count);
+    if (inspection.status !== 'settled') {
+        sequenceError(count, `history ends before tool results: ${inspection.pendingToolCallIds.join(',')}`);
+    }
+    if (hasher.digest() !== expectedRevision) {
         throw new Error(`Canonical ${description} verification failed`);
     }
 }
 async function assertActiveFileRevision(filePath, expectedRevision, description) {
-    const staged = await readStrictEnvelopeFile(filePath);
-    inspectCanonicalHistorySequence(staged);
-    if (revisionOfNormalized(staged) !== expectedRevision) {
+    const state = newSequenceState();
+    const hasher = createRevisionHasher();
+    await forEachJsonlRecord(filePath, decodeCanonicalHistoryEnvelope, (envelope, index) => {
+        validateSequenceRecord(envelope, index, state);
+        hasher.add(envelope);
+    });
+    if (hasher.digest() !== expectedRevision) {
         throw new Error(`Canonical ${description} verification failed`);
     }
 }
 async function assertSnapshotFileRevision(filePath, expectedRevision) {
-    const staged = await readStrictEnvelopeFile(filePath);
-    if (revisionOfNormalized(staged) !== expectedRevision) {
+    const hasher = createRevisionHasher();
+    await forEachJsonlRecord(filePath, decodeCanonicalHistoryEnvelope, (envelope) => {
+        hasher.add(envelope);
+    });
+    if (hasher.digest() !== expectedRevision) {
         throw new Error('Canonical snapshot verification failed');
     }
 }
@@ -835,87 +850,7 @@ function readToolCallId(block, blockIndex, messageIndex, seen) {
     return [id];
 }
 function isCompactionBoundary(message, index) {
-    if (message.role === 'compactionSummary') {
-        if (!isNativeCompactionSummary(message)) {
-            sequenceError(index, 'legacy compaction summary is malformed');
-        }
-        return true;
-    }
-    if (!Object.hasOwn(message, 'archonCompaction'))
-        return false;
-    const marker = message['archonCompaction'];
-    if (message.role !== 'user' || !isPlainRecord(marker)) {
-        sequenceError(index, 'Archon compaction boundary is malformed');
-    }
-    if (marker['schemaVersion'] === 2) {
-        assertGenerationCompactionMarker(marker, index);
-        return true;
-    }
-    if (!isArchonCompactionMarker(marker)) {
-        sequenceError(index, 'Archon compaction boundary is malformed');
-    }
-    return true;
-}
-function assertGenerationCompactionMarker(marker, index) {
-    const generation = safeInteger(marker['generation'], 1);
-    const parent = marker['parentSnapshot'];
-    if (marker['schemaVersion'] !== 2 ||
-        generation === undefined ||
-        !isPlainRecord(parent) ||
-        !isValidParentSnapshot(parent)) {
-        sequenceError(index, 'Archon compaction boundary is malformed');
-    }
-    const parentGeneration = safeInteger(parent['generation'], 0);
-    if (parentGeneration === undefined || parentGeneration + 1 !== generation) {
-        sequenceError(index, 'Archon compaction generation chain is malformed');
-    }
-}
-function isValidParentSnapshot(parent) {
-    return (safeInteger(parent['generation'], 0) !== undefined &&
-        typeof parent['compactionId'] === 'string' &&
-        parent['compactionId'].length > 0 &&
-        typeof parent['revision'] === 'string' &&
-        /^sha256:[a-f0-9]{64}$/u.test(parent['revision']));
-}
-function safeInteger(value, minimum) {
-    return typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum
-        ? value
-        : undefined;
-}
-function isNativeCompactionSummary(message) {
-    if (typeof message['summary'] !== 'string')
-        return false;
-    const hasTokens = Object.hasOwn(message, 'tokensBefore');
-    const hasTimestamp = Object.hasOwn(message, 'timestamp');
-    if (!hasTokens && !hasTimestamp)
-        return true;
-    const tokensBefore = message['tokensBefore'];
-    return (hasTokens === hasTimestamp &&
-        typeof tokensBefore === 'number' &&
-        Number.isSafeInteger(tokensBefore) &&
-        tokensBefore >= 0 &&
-        typeof message['timestamp'] === 'number' &&
-        Number.isFinite(message['timestamp']));
-}
-function isArchonCompactionMarker(value) {
-    if (!isPlainRecord(value) || typeof value['summary'] !== 'string')
-        return false;
-    if (value['schemaVersion'] === 1)
-        return true;
-    if (value['version'] !== 2 || !Array.isArray(value['recentUserQueries']))
-        return false;
-    const queriesValid = value['recentUserQueries'].every((query) => isPlainRecord(query) &&
-        typeof query['text'] === 'string' &&
-        query['text'].trim().length > 0 &&
-        (query['timestampMs'] === undefined ||
-            (typeof query['timestampMs'] === 'number' && Number.isFinite(query['timestampMs']))));
-    if (!queriesValid || value['todoState'] === undefined)
-        return queriesValid;
-    return (Array.isArray(value['todoState']) &&
-        value['todoState'].every((item) => isPlainRecord(item) &&
-            nonEmptyString(item['content']) !== undefined &&
-            nonEmptyString(item['status']) !== undefined &&
-            nonEmptyString(item['priority']) !== undefined));
+    return isCompactionBoundaryRecord(message, index, sequenceError);
 }
 function requirePlainRecord(value, context) {
     if (!isPlainRecord(value))

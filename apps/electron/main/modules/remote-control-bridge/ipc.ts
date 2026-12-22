@@ -163,6 +163,9 @@ function buildDefaultProxy(logger, bridge) {
         getWebSocketHeaders,
         wsFactory: createRemoteControlWebSocketFactory({
             logger,
+            netWebSocket: net?.WebSocket,
+            getDefaultSession: () => session?.defaultSession,
+            getDirectSession: getDirectRemoteControlSession,
             resolveProxy: (probeUrl) => session?.defaultSession?.resolveProxy(probeUrl) ?? Promise.resolve('DIRECT'),
         }),
         // Reverse loop: main can't sign GET /desktop/bindings, so ask the renderer to
@@ -185,9 +188,32 @@ function buildDefaultProxy(logger, bridge) {
         }),
     });
 }
+const RC_DIRECT_WS_PARTITION = 'rc-ws-direct';
 let activeProxy = null;
 let activeLogger = null;
 let teardownHooks = [];
+let directWebSocketSessionPromise = null;
+function getDirectRemoteControlSession() {
+    if (typeof session?.fromPartition !== 'function') {
+        return Promise.resolve(undefined);
+    }
+    if (!directWebSocketSessionPromise) {
+        try {
+            const directSession = session.fromPartition(RC_DIRECT_WS_PARTITION, { cache: false });
+            directWebSocketSessionPromise = Promise.resolve(directSession.setProxy({ mode: 'direct' }))
+                .then(() => directSession)
+                .catch((err) => {
+                directWebSocketSessionPromise = null;
+                throw err;
+            });
+        }
+        catch (err) {
+            directWebSocketSessionPromise = null;
+            return Promise.reject(err);
+        }
+    }
+    return directWebSocketSessionPromise;
+}
 export function getRemoteControlProxy() {
     return activeProxy;
 }
@@ -498,6 +524,7 @@ export function teardownRemoteControlBridgeIPC() {
     teardownHooks = [];
     activeProxy = null;
     activeLogger = null;
+    directWebSocketSessionPromise = null;
     setRemoteAccessEnabled(false);
     if (!rc)
         return;

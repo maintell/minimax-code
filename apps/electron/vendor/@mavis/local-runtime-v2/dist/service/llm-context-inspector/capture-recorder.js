@@ -1,15 +1,21 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { Buffer } from 'node:buffer';
+import { promisify } from 'node:util';
+import { gunzip as gunzipCallback } from 'node:zlib';
 import { createProviderResponseAssembler, } from './provider-response-reassembler.js';
 const CAPTURED_SCOPE = 'agent';
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_REQUEST_READ_BYTES = 64 * 1024 * 1024;
+const gunzipAsync = promisify(gunzipCallback);
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const ACTIVE_LOGICAL_CALL = new AsyncLocalStorage();
 export function wrapResolvedFetchForCapture(baseFetch) {
     return async (input, init) => {
         const active = ACTIVE_LOGICAL_CALL.getStore();
         if (active) {
-            active.response = createProviderResponseAssembler(active.apiId, MAX_PAYLOAD_BYTES);
-            active.acceptRequest(readRequestPayload(init?.body));
+            const payload = await readRequestPayload(input, init, active.limits);
+            active.response = createProviderResponseAssembler(active.apiId, active.limits.maxPayloadBytes);
+            active.acceptRequest(payload);
         }
         return baseFetch(input, init);
     };
@@ -26,6 +32,10 @@ export function createLlmCaptureRecorder(options) {
     const toolOwners = new Map();
     let agentEventSource;
     let unsubscribeAgent;
+    const limits = {
+        maxPayloadBytes: options.maxPayloadBytes ?? MAX_PAYLOAD_BYTES,
+        maxRequestReadBytes: options.maxRequestReadBytes ?? MAX_REQUEST_READ_BYTES,
+    };
     return {
         wrapLogicalStreamFn(inner, settings) {
             if (settings.scope !== CAPTURED_SCOPE)
@@ -42,7 +52,8 @@ export function createLlmCaptureRecorder(options) {
                     startedAtMs,
                     captureEpoch: capture.epoch,
                     apiId,
-                    response: createProviderResponseAssembler(apiId, MAX_PAYLOAD_BYTES),
+                    limits,
+                    response: createProviderResponseAssembler(apiId, limits.maxPayloadBytes),
                     acceptRequest(request) {
                         active.attemptStartedAtMs = options.nowMs();
                         active.firstEventAtMs = undefined;
@@ -238,14 +249,99 @@ function bindExpectedTools(owners, callId, tools) {
         owners.set(tool.toolCallId, { callId, toolName: tool.toolName });
     }
 }
-function readRequestPayload(body) {
-    if (typeof body !== 'string')
+async function readRequestPayload(input, init, limits) {
+    try {
+        const body = init?.body;
+        const encodings = readContentEncodings(input, init);
+        if (typeof body === 'string') {
+            return readStringRequestPayload(body, encodings, limits);
+        }
+        const binary = readBinaryBody(body);
+        if (!binary)
+            return { state: 'CAPTURE_FAILED' };
+        if (encodings.length === 0) {
+            if (binary.byteLength > limits.maxRequestReadBytes) {
+                return { state: 'OMITTED_TOO_LARGE', byteLength: binary.byteLength };
+            }
+            return decodeUtf8RequestPayload(binary, limits.maxPayloadBytes);
+        }
+        if (isSingleGzipEncoding(encodings)) {
+            return await decompressGzipRequestPayload(binary, limits);
+        }
+        return { state: 'CAPTURE_FAILED' };
+    }
+    catch {
+        return { state: 'CAPTURE_FAILED' };
+    }
+}
+function readStringRequestPayload(body, encodings, limits) {
+    if (encodings.length > 0)
         return { state: 'CAPTURE_FAILED' };
     const byteLength = byteLengthOf(body);
-    if (byteLength > MAX_REQUEST_READ_BYTES || byteLength > MAX_PAYLOAD_BYTES) {
+    if (byteLength > limits.maxRequestReadBytes || byteLength > limits.maxPayloadBytes) {
         return { state: 'OMITTED_TOO_LARGE', byteLength };
     }
     return { state: 'AVAILABLE', json: body, byteLength };
+}
+function readBinaryBody(body) {
+    if (body instanceof ArrayBuffer)
+        return new Uint8Array(body);
+    if (ArrayBuffer.isView(body)) {
+        return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    }
+    return undefined;
+}
+function readContentEncodings(input, init) {
+    const requestHeaders = input instanceof Request ? input.headers : undefined;
+    const initHeaders = init?.headers;
+    if (!requestHeaders && initHeaders === undefined)
+        return [];
+    const merged = new Headers(requestHeaders);
+    if (initHeaders !== undefined) {
+        new Headers(initHeaders).forEach((value, key) => merged.set(key, value));
+    }
+    const raw = merged.get('content-encoding');
+    if (!raw)
+        return [];
+    return raw
+        .split(',')
+        .map((token) => token.trim().toLowerCase())
+        .filter(isNonIdentityEncoding);
+}
+function isNonIdentityEncoding(token) {
+    return token.length > 0 && token !== 'identity';
+}
+function isSingleGzipEncoding(encodings) {
+    return encodings.length === 1 && (encodings[0] === 'gzip' || encodings[0] === 'x-gzip');
+}
+async function decompressGzipRequestPayload(compressed, limits) {
+    if (compressed.byteLength > limits.maxRequestReadBytes) {
+        return { state: 'OMITTED_TOO_LARGE' };
+    }
+    try {
+        const decompressed = await gunzipAsync(compressed, {
+            maxOutputLength: limits.maxPayloadBytes,
+        });
+        return decodeUtf8RequestPayload(decompressed, limits.maxPayloadBytes);
+    }
+    catch (error) {
+        return isBufferTooLargeError(error)
+            ? { state: 'OMITTED_TOO_LARGE' }
+            : { state: 'CAPTURE_FAILED' };
+    }
+}
+function decodeUtf8RequestPayload(bytes, maxPayloadBytes) {
+    const byteLength = bytes.byteLength;
+    if (byteLength > maxPayloadBytes) {
+        return { state: 'OMITTED_TOO_LARGE', byteLength };
+    }
+    const json = UTF8_FATAL_DECODER.decode(bytes);
+    return { state: 'AVAILABLE', json, byteLength };
+}
+function isBufferTooLargeError(error) {
+    return (typeof error === 'object' &&
+        error !== null &&
+        Reflect.get(error, 'code') === 'ERR_BUFFER_TOO_LARGE');
 }
 function byteLengthOf(value) {
     try {

@@ -38,7 +38,7 @@ export function evaluateLocalPermissionCheck(input) {
  * live in `buildLocalPolicyDenyReason` so bypass mode can let the
  * engine's allow-list / cloud gateway decide.
  */
-function buildLocalBypassImmuneDenyReason(toolName, input, workspaceDir) {
+export function buildLocalBypassImmuneDenyReason(toolName, input, workspaceDir) {
     const networkShare = findNetworkShareAccess(toolName, input, workspaceDir);
     if (networkShare) {
         return (`Local hard safety policy blocked ${toolName}: direct access to the network share ` +
@@ -76,6 +76,12 @@ export function buildLocalPolicyDenyReason(toolName, input) {
         }
         return ('Local permission check requires approval: website_deploy publishes files to a public endpoint ' +
             'on this device network context.');
+    }
+    // Deleting a site is permanent and cannot be undone, so it asks the same way
+    // publishing does. Unpublish and republish stay reversible and do not.
+    if (toolName === 'website_lifecycle' && input.action === 'delete') {
+        return ('Local permission check requires approval: website_lifecycle delete removes a published ' +
+            'website permanently.');
     }
     const values = collectPermissionPathOrCommandStrings(toolName, input);
     const sensitive = values.find(containsSensitiveLocalPath);

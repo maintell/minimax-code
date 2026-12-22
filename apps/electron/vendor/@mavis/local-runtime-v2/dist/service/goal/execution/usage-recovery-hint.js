@@ -25,6 +25,7 @@
  *     value is dropped rather than rounded into a guess.
  */
 import { normalizeUsageRecoveryAtMs, THREAD_GOAL_USAGE_RECOVERY_MAX_HORIZON_MS } from '@mavis/goal';
+const DEFAULT_SUBSCRIPTION_QUOTA_READ_TIMEOUT_MS = 3_000;
 /**
  * Upper bound on parked hints.
  *
@@ -268,5 +269,63 @@ function isIterableHeaders(value) {
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/**
+ * @internal Exported for focused unit testing of subscription window recovery math.
+ *
+ * Derive a trustworthy recovery instant from the signed-in account's Token Plan
+ * quota snapshot when the upstream quota response omitted reset headers (for
+ * example an Open Platform 429/2056 error body).
+ */
+export function resolveSubscriptionQuotaRecoveryAtMs(result, nowMs) {
+    if (result.status !== 'available')
+        return undefined;
+    const { fiveHour, weekly } = result.windows;
+    const exhaustedWindows = [fiveHour, weekly].filter((win) => win.remainingPercent === 0);
+    if (exhaustedWindows.length === 0)
+        return undefined;
+    const exhaustedResetSeconds = [];
+    for (const win of exhaustedWindows) {
+        if (typeof win.resetSeconds !== 'number' ||
+            !Number.isFinite(win.resetSeconds) ||
+            win.resetSeconds <= 0) {
+            // Do not schedule an early recovery when another exhausted window omitted its reset time.
+            return undefined;
+        }
+        exhaustedResetSeconds.push(win.resetSeconds);
+    }
+    const maxResetSeconds = Math.max(...exhaustedResetSeconds);
+    return normalizeUsageRecoveryAtMs(nowMs + Math.ceil(maxResetSeconds) * 1_000, nowMs);
+}
+/**
+ * Best-effort fallback for builtin platform models whose quota error carried no
+ * reset header: reads the account quota windows with a bounded timeout and
+ * fails open to manual resume on any error or non-exhausted snapshot.
+ */
+export async function readBuiltinQuotaUsageRecoveryAtMs(input) {
+    const { modelKey, subscriptionQuota, usesBuiltinAccountModel } = input;
+    if (!modelKey || !subscriptionQuota || !usesBuiltinAccountModel?.(modelKey)) {
+        return undefined;
+    }
+    const timeoutMs = input.timeoutMs ?? DEFAULT_SUBSCRIPTION_QUOTA_READ_TIMEOUT_MS;
+    let timer;
+    try {
+        const result = await Promise.race([
+            subscriptionQuota.read(modelKey, { bypassCache: true }),
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve(undefined), timeoutMs);
+            }),
+        ]);
+        if (!result)
+            return undefined;
+        return resolveSubscriptionQuotaRecoveryAtMs(result, input.nowMs());
+    }
+    catch {
+        return undefined;
+    }
+    finally {
+        if (timer !== undefined)
+            clearTimeout(timer);
+    }
 }
 //# sourceMappingURL=usage-recovery-hint.js.map

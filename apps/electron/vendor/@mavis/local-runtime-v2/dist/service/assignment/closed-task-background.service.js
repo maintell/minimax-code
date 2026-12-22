@@ -1,3 +1,4 @@
+import { resolveAssignmentTaskSession } from './boundary/index.js';
 import { randomUUID } from 'node:crypto';
 import { backgroundTaskNotificationReceiptId } from '@mavis/agent-tools/desktop';
 import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
@@ -131,10 +132,10 @@ export class ClosedTaskBackgroundService {
         return (await this.closedAssignment(ownerSessionId)) !== undefined;
     }
     async closedAssignment(sessionId) {
-        if (!(await this.options.sessions.get(sessionId)))
-            return undefined;
         const assignment = await this.options.tasks.get(sessionId);
         if (!assignment?.completion || !isAssignedByBunny(assignment))
+            return undefined;
+        if (!(await resolveAssignmentTaskSession(this.options, sessionId, assignment)))
             return undefined;
         return reopensOnBackgroundResult(assignment.completion) ? undefined : assignment;
     }
@@ -212,7 +213,10 @@ export class ClosedTaskBackgroundService {
                     await this.flushWake(target, ownerSessionId, wake);
             }
             catch (error) {
-                this.options.logger.warn({ sessionId: ownerSessionId, error: error instanceof Error ? error.message : String(error) }, 'Closed-task background wake failed and will be retried');
+                this.options.logger.warn({
+                    sessionId: ownerSessionId,
+                    error: error instanceof Error ? error.message : String(error),
+                }, 'Closed-task background wake failed and will be retried');
             }
         }
     }
@@ -263,11 +267,14 @@ export class ClosedTaskBackgroundService {
         });
         const received = new Set(confirmed?.map(({ clientRequestId }) => clientRequestId));
         // Older releases stored all task IDs in the primary receipt, with no per-task aliases.
-        const legacyTaskIds = new Set(confirmed?.flatMap(({ clientRequestId }) => clientRequestId.startsWith(legacyPrefix) ? clientRequestId.slice(legacyPrefix.length).split(',') : []));
-        const finished = pending.finished.filter((task) => !legacyTaskIds.has(task.taskId) && !received.has(backgroundTaskNotificationReceiptId(task.taskId)));
+        const legacyTaskIds = new Set(confirmed?.flatMap(({ clientRequestId }) => clientRequestId.startsWith(legacyPrefix)
+            ? clientRequestId.slice(legacyPrefix.length).split(',')
+            : []));
+        const finished = pending.finished.filter((task) => !legacyTaskIds.has(task.taskId) &&
+            !received.has(backgroundTaskNotificationReceiptId(task.taskId)));
         if (finished.length === 0)
             return true;
-        const session = await this.options.sessions.get(ownerSessionId);
+        const session = await resolveAssignmentTaskSession(this.options, ownerSessionId, assignment);
         const title = session?.title?.trim() || ownerSessionId;
         const taskIds = finished.map((task) => task.taskId);
         const replyChannel = assignment.originChannel;

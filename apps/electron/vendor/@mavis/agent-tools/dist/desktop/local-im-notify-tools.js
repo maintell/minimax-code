@@ -1,6 +1,6 @@
 /**
  * `listIMBots` / `sendIMMsg` — proactive IM notification through the bots this
- * device already bound (Feishu / Telegram / WeChat).
+ * device already bound (Feishu / Telegram / WeChat / QQ).
  *
  * The tool layer owns everything that can be decided without the channel
  * subsystem: the flat `content` schema, strict per-type validation, and the
@@ -45,7 +45,7 @@ export const LOCAL_IM_NOTIFY_TOOL_CODES = {
     fileOutsideWorkspace: 'FILE_OUTSIDE_WORKSPACE',
     sendFailed: 'SEND_FAILED',
 };
-const LIST_DESCRIPTION = 'List the IM bots bound on this device (Feishu, Telegram, WeChat), one entry per bot. ' +
+const LIST_DESCRIPTION = 'List the IM bots bound on this device (Feishu, Telegram, WeChat, QQ), one entry per bot. ' +
     'Each entry has bot_id, platform, content_type (the content.type sendIMMsg needs for that platform), bot_name when the platform reports one, ' +
     'agent (the internal Agent name), agent_display_name when the host resolves a different display name for it, ' +
     'private.sendable with a reason when a private message cannot be sent right now, and groups. ' +
@@ -65,7 +65,7 @@ const SEND_DESCRIPTION = [
     'Feishu renders headings, lists, code blocks, tables, coloured text, text tags and Feishu emoji; task lists (- [ ]) are not supported.',
     'telegram_rich (Telegram) needs markdown. Telegram renders headings, lists, code blocks, tables, highlight, hidden text and collapsible blocks.',
     'Do not write a <footer> block yourself; the source line is appended for you.',
-    'text (WeChat) needs text and is delivered as plain text.',
+    'text (WeChat, QQ) needs text and is delivered as plain text.',
     'Write the notification in the language of the request it answers.',
     '',
     'files are files inside the workspace of the current session, absolute or relative to it; each one is sent as its own message after the content.',

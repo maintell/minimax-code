@@ -1,163 +1,124 @@
-// Agent-facing Extension authoring declarations, generated from sdk/author; do not edit.
-// The host provides these virtual modules; no package is installed or resolved from disk.
-// Keep the .ts filename: dependency packaging excludes .d.ts files.
-// init and preview copy these declarations to .minimax-plugin/types/mcode-plugin-extension/index.d.ts.
-
+// Generated from sdk/author for host-provided virtual modules; do not edit.
+// Packaging excludes .d.ts files; init and preview copy this asset to .minimax-plugin/types/mcode-plugin-extension/index.d.ts.
 declare module '@minimax/mcode-plugin-extension' {
-  type SPACING_TOKENS = readonly [
-      "1",
-      "1.5",
-      "2",
-      "3",
-      "4",
-      "5",
-      "6"
-  ];
+  type SPACING_TOKENS = readonly ["1", "1.5", "2", "3", "4", "5", "6"];
   export type SpacingToken = (SPACING_TOKENS)[number];
-  type SIZE_TOKENS = readonly [
-      "xs",
-      "sm",
-      "base",
-      "lg"
-  ];
+  type SIZE_TOKENS = readonly ["xs", "sm", "base", "lg"];
   export type SizeToken = (SIZE_TOKENS)[number];
-  type WEIGHT_TOKENS = readonly [
-      "default",
-      "medium",
-      "semibold"
-  ];
+  type WEIGHT_TOKENS = readonly ["default", "medium", "semibold"];
   export type WeightToken = (WEIGHT_TOKENS)[number];
-  type TONE_TOKENS = readonly [
-      "primary",
-      "secondary",
-      "tertiary",
-      "accent",
-      "danger",
-      "success",
-      "warning"
-  ];
+  type TONE_TOKENS = readonly ["primary", "secondary", "tertiary", "accent", "danger", "success", "warning"];
   export type ToneToken = (TONE_TOKENS)[number];
   type HexColor = `#${string}`;
   type ColorValue = ToneToken | HexColor;
   type PercentWidth = `${number}%`;
-  type RADIUS_TOKENS = readonly [
-      "sm",
-      "md",
-      "lg",
-      "full"
-  ];
+  export type SignedPercent = `${number}%` | `-${number}%`;
+  export type DimensionValue = number | PercentWidth;
+  export type OffsetValue = number | SignedPercent;
+  export type OpacityValue = number;
+  export type ZIndexValue = number;
+  export type DisplayValue = "flex" | "none";
+  export type VisibilityValue = "visible" | "hidden";
+  export type PositionValue = "relative" | "absolute";
+  export type AlignSelfValue = "auto" | "start" | "center" | "end" | "stretch";
+  export type PortalTarget = "site";
+  export type PortalValue = boolean | PortalTarget;
+  type RADIUS_TOKENS = readonly ["sm", "md", "lg", "full"];
   export type RadiusToken = (RADIUS_TOKENS)[number];
-  type BOX_DIRECTIONS = readonly [
-      "row",
-      "column"
-  ];
+  type BOX_DIRECTIONS = readonly ["row", "column"];
   export type BoxDirection = (BOX_DIRECTIONS)[number];
-  type BOX_ALIGNS = readonly [
-      "start",
-      "center",
-      "end",
-      "stretch"
-  ];
+  type BOX_ALIGNS = readonly ["start", "center", "end", "stretch"];
   export type BoxAlign = (BOX_ALIGNS)[number];
-  type BOX_JUSTIFIES = readonly [
-      "start",
-      "center",
-      "end",
-      "between"
-  ];
+  type BOX_JUSTIFIES = readonly ["start", "center", "end", "between"];
   export type BoxJustify = (BOX_JUSTIFIES)[number];
-  type HOVER_DISPLAYS = readonly [
-      "show",
-      "hide"
-  ];
+  type HOVER_DISPLAYS = readonly ["flex", "none", "show", "hide"];
   export type HoverDisplay = (HOVER_DISPLAYS)[number];
-  type BUTTON_VARIANTS = readonly [
-      "default",
-      "plain"
-  ];
+  type BUTTON_VARIANTS = readonly ["default", "plain"];
   export type ButtonVariant = (BUTTON_VARIANTS)[number];
-  type BUTTON_ROLES = readonly [
-      "dismiss"
-  ];
+  type BUTTON_ROLES = readonly ["dismiss"];
   export type ButtonRole = (BUTTON_ROLES)[number];
   export const ICON_NAMES: readonly [
-      "plus",
-      "minus",
-      "check",
-      "close",
-      "search",
-      "refresh",
-      "settings",
-      "edit",
-      "trash",
-      "copy",
-      "link",
-      "external-link",
-      "file",
-      "folder",
-      "code",
-      "terminal",
-      "play",
-      "stop",
-      "kanban",
-      "list",
-      "info",
-      "warning",
-      "error",
-      "star",
-      "user",
-      "clock",
-      "calendar",
-      "bug",
-      "branch",
-      "plugin",
-      "chevron-right",
-      "chevron-down",
-      "more"
-  ];
+      "plus", "minus", "check", "close", "search", "refresh", "settings", "edit", "trash",
+      "copy", "link", "external-link", "file", "folder", "code", "terminal", "play", "stop",
+      "kanban", "list", "info", "warning", "error", "star", "user", "clock", "calendar", "bug",
+      "branch", "plugin", "chevron-right", "chevron-down", "more"
+    ];
   export type IconName = (typeof ICON_NAMES)[number];
   export const Icon: {
       readonly [N in IconName]: N;
   };
+  export type ElementName = "Box" | "Text" | "Markdown" | "Code" | "Tag" | "Button" | "Input" | "Select" | "Switch" | "Spinner" | "Progress" | "Link" | "Svg" | "Island";
   export const ELEMENT_NAMES: readonly [
-      "Box",
-      "Text",
-      "Markdown",
-      "Code",
-      "Tag",
-      "Button",
-      "Input",
-      "Select",
-      "Switch",
-      "Spinner",
-      "Progress",
-      "Link",
-      "Svg"
-  ];
-  export type ElementName = (typeof ELEMENT_NAMES)[number];
-  interface BoxPresentationProps {
+      "Box", "Text", "Markdown", "Code", "Tag", "Button", "Input", "Select", "Switch",
+      "Spinner", "Progress", "Link", "Svg", "Island"
+    ];
+  type IslandElementName = Exclude<ElementName, "Island">;
+  type HoverVisibilityRule = {
+      readonly display?: Exclude<HoverDisplay, "show" | "hide">;
+      readonly visibility?: VisibilityValue;
+  } | {
+      readonly display: "show" | "hide";
+      readonly visibility?: never;
+  };
+  export type BaseHoverProps = HoverVisibilityRule & {
+      readonly opacity?: OpacityValue;
+      readonly scope?: string;
+  };
+  export type BoxHoverProps = BaseHoverProps & {
+      readonly background?: ColorValue;
+      readonly border?: boolean;
+  };
+  export type TextHoverProps = BaseHoverProps & {
+      readonly tone?: ColorValue;
+      readonly background?: ColorValue;
+  };
+  export interface CommonLayoutProps {
+      readonly display?: DisplayValue;
+      readonly visibility?: VisibilityValue;
+      readonly opacity?: OpacityValue;
+      readonly position?: PositionValue;
+      readonly top?: OffsetValue;
+      readonly right?: OffsetValue;
+      readonly bottom?: OffsetValue;
+      readonly left?: OffsetValue;
+      readonly zIndex?: ZIndexValue;
+      readonly portal?: PortalValue;
+      readonly minWidth?: DimensionValue;
+      readonly maxWidth?: DimensionValue;
+      readonly minHeight?: DimensionValue;
+      readonly maxHeight?: DimensionValue;
+      readonly grow?: boolean;
+      readonly shrink?: boolean;
+      readonly alignSelf?: AlignSelfValue;
+      readonly margin?: SpacingToken;
+      readonly marginX?: SpacingToken;
+      readonly marginY?: SpacingToken;
+      readonly marginTop?: SpacingToken;
+      readonly marginRight?: SpacingToken;
+      readonly marginBottom?: SpacingToken;
+      readonly marginLeft?: SpacingToken;
+  }
+  export interface CommonStyleProps<THover = BaseHoverProps> extends CommonLayoutProps {
+      readonly width?: DimensionValue;
+      readonly height?: DimensionValue;
+      readonly hover?: THover;
+  }
+  interface BoxPresentationProps extends CommonStyleProps<BoxHoverProps> {
       readonly padding?: SpacingToken;
       readonly gap?: SpacingToken;
       readonly direction?: BoxDirection;
       readonly align?: BoxAlign;
       readonly justify?: BoxJustify;
       readonly wrap?: boolean;
-      readonly grow?: boolean;
       readonly border?: boolean;
       readonly radius?: RadiusToken;
       readonly background?: ColorValue;
-      readonly hover?: {
-          readonly background?: ToneToken;
-          readonly display?: HoverDisplay;
-      };
       readonly scope?: string;
-      readonly width?: PercentWidth;
-      readonly shrink?: boolean;
       readonly scrollX?: boolean;
       readonly paddingX?: SpacingToken;
       readonly paddingY?: SpacingToken;
   }
-  interface TextPresentationProps {
+  interface TextPresentationProps extends CommonStyleProps<TextHoverProps> {
       readonly size?: SizeToken;
       readonly weight?: WeightToken;
       readonly tone?: ColorValue;
@@ -167,20 +128,20 @@ declare module '@minimax/mcode-plugin-extension' {
       readonly tabular?: boolean;
       readonly maxLines?: number;
   }
-  interface MarkdownPresentationProps {
+  interface MarkdownPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly text: string;
       readonly dim?: boolean;
   }
-  interface CodePresentationProps {
+  interface CodePresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly source: string;
       readonly language?: string;
       readonly wrap?: boolean;
   }
-  interface TagPresentationProps {
+  interface TagPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly label: string;
       readonly tone?: ToneToken;
   }
-  interface ButtonPresentationProps {
+  interface ButtonPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly label: string;
       readonly tone?: ToneToken;
       readonly size?: SizeToken;
@@ -189,7 +150,7 @@ declare module '@minimax/mcode-plugin-extension' {
       readonly variant?: ButtonVariant;
       readonly role?: ButtonRole;
   }
-  interface InputPresentationProps {
+  interface InputPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly value?: string;
       readonly placeholder?: string;
       readonly label?: string;
@@ -200,35 +161,36 @@ declare module '@minimax/mcode-plugin-extension' {
       readonly value: string;
       readonly label: string;
   }
-  interface SelectPresentationProps {
+  interface SelectPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly value?: string;
       readonly options: readonly SelectOption[];
       readonly label?: string;
   }
-  interface SwitchPresentationProps {
+  interface SwitchPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly checked: boolean;
       readonly label?: string;
   }
-  interface SpinnerPresentationProps {
+  interface SpinnerPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly label?: string;
   }
-  interface ProgressPresentationProps {
+  interface ProgressPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly label: string;
       readonly value?: number;
       readonly max?: number;
       readonly valueText?: string;
       readonly tone?: ColorValue;
   }
-  interface LinkPresentationProps {
+  interface LinkPresentationProps extends CommonStyleProps<BaseHoverProps> {
       readonly href: string;
       readonly label?: string;
       readonly size?: SizeToken;
   }
-  interface SvgPresentationProps {
+  interface SvgPresentationProps extends CommonLayoutProps {
       readonly source: string;
       readonly alt?: string;
       readonly width?: number | PercentWidth;
       readonly height?: number;
+      readonly hover?: BaseHoverProps;
   }
   export type Json = null | boolean | number | string | Json[] | {
       [key: string]: Json;
@@ -267,8 +229,71 @@ declare module '@minimax/mcode-plugin-extension' {
       readonly plugin: string;
       readonly tree: RenderTree;
   }
+  export type FloatingSiteProps = Readonly<Record<string, never>>;
+  export type FloatingRow = AbovePromptRow;
+  export interface FloatingListSiteProps {
+      readonly rows: readonly FloatingRow[];
+  }
   export interface AbovePromptListSiteProps {
       readonly rows: readonly AbovePromptRow[];
+  }
+  type SPINNER_MODES = readonly ["requesting", "thinking", "tool-use", "responding"];
+  export type SpinnerMode = (SPINNER_MODES)[number];
+  export interface SpinnerSiteProps {
+      readonly word: string;
+      readonly message: string | null;
+      readonly suffix: string;
+      readonly mode: SpinnerMode;
+  }
+  export type UserMessageOrigin = {
+      readonly kind: "user";
+  } | {
+      readonly kind: "plugin";
+      readonly plugin: string;
+  };
+  export interface UserMessageSiteProps {
+      readonly text: string;
+      readonly origin: UserMessageOrigin;
+      readonly isExpanded: boolean;
+  }
+  export interface AssistantMessageSiteProps {
+      readonly text: string;
+      readonly isFirstOfReply: boolean;
+  }
+  export interface ToolUseSiteProps {
+      readonly toolCallId: string;
+      readonly tool: string;
+      readonly server?: string;
+      readonly input: Json;
+      readonly isRunning: boolean;
+      readonly isErrored: boolean;
+      readonly isInterrupted: boolean;
+      readonly isExpanded?: boolean;
+      readonly output?: Json;
+  }
+  export interface ToolResultSiteProps {
+      readonly toolCallId: string;
+      readonly tool: string;
+      readonly server?: string;
+      readonly output: Json;
+      readonly isErrored: boolean;
+      readonly isExpanded?: boolean;
+  }
+  export interface ToolGroupCall {
+      readonly toolCallId: string;
+      readonly tool: string;
+      readonly server?: string;
+      readonly input: Json;
+      readonly isRunning: boolean;
+      readonly isErrored: boolean;
+      readonly isInterrupted: boolean;
+      readonly output?: Json;
+  }
+  export interface ToolGroupSiteProps {
+      readonly calls: readonly ToolGroupCall[];
+      readonly isActive: boolean;
+      readonly isExpanded: boolean;
+      readonly isCallsOnly: boolean;
   }
   export interface ExtensionCommandSpec {
       readonly name: string;
@@ -278,6 +303,25 @@ declare module '@minimax/mcode-plugin-extension' {
   export interface ExtensionCommandItem extends ExtensionCommandSpec {
       readonly pluginId: string;
       readonly displayName?: string;
+  }
+  export interface IslandPointerEvent {
+      readonly type: "down" | "move" | "up" | "enter" | "leave";
+      readonly x: number;
+      readonly y: number;
+      readonly fine?: {
+          readonly x: number;
+          readonly y: number;
+      };
+      readonly button?: "left" | "middle" | "right";
+      readonly shift?: true;
+      readonly alt?: true;
+      readonly ctrl?: true;
+  }
+  export interface IslandKeyEvent {
+      readonly key: string;
+      readonly ctrl?: true;
+      readonly shift?: true;
+      readonly meta?: true;
   }
   interface Disposable$1 {
       dispose(): void;
@@ -521,72 +565,39 @@ declare module '@minimax/mcode-plugin-extension' {
   export type PluginState<S extends StateSpec = RegisteredStateSpec> = string extends keyof S ? UntypedPluginState : TypedPluginState<S>;
   export function defineState<const S extends StateSpec>(spec: S): StateDeclaration<S>;
   type EXTENSION_ERROR_CODES = readonly [
-      "ARGUMENT_INVALID",
-      "HOOK_MODULES_INVALID",
-      "HOOK_MODULE_EXPORT_INVALID",
-      "HOOK_MODULES_UNSUPPORTED_FORMAT",
-      "MODS_NOT_SUPPORTED_YET",
-      "EXTENSION_PACKAGE_INVALID",
-      "EXTENSION_PACKAGE_SKIPPED",
-      "EXTENSION_NAME_MISMATCH",
-      "EXTENSION_EVENT_UNSUPPORTED",
-      "EXTENSION_MATCHER_INVALID",
-      "EXTENSION_DUPLICATE_ENTRY",
-      "EXTENSION_REGISTER_SHAPE_INVALID",
-      "EXTENSION_REGISTER_FAILED",
-      "EXTENSION_ENTRY_MISMATCH",
-      "EXTENSION_CALL_SHAPE_INVALID",
-      "EXTENSION_COMMAND_NAME_INVALID",
-      "EXTENSION_STATE_SHAPE_INVALID",
-      "EXTENSION_RENDER_SIDE_EFFECT",
-      "EXTENSION_SHADOWING",
-      "CALL_NOT_DECLARED",
-      "EXTENSION_IMPORT_FORBIDDEN",
-      "EXTENSION_COMPILE_FAILED",
-      "EXTENSION_PREVIEW_NOT_ACTIVE",
-      "EXTENSION_NAME_RESERVED",
-      "EXTENSION_DISABLED",
-      "STATE_WRITE_IN_RENDER",
-      "PERMISSION_REQUIRED",
-      "PERMISSION_DENIED",
-      "CANCELLED",
-      "PROMPT_READ_UNAVAILABLE",
-      "AGENT_CONCURRENCY_LIMIT",
-      "AGENT_UNKNOWN_TYPE",
-      "AGENT_START_FAILED",
-      "MCP_SERVER_AMBIGUOUS",
-      "MCP_CALL_RATE_LIMITED",
-      "HTTP_FETCH_RATE_LIMITED",
-      "HTTP_FETCH_FAILED",
-      "HTTP_FETCH_TIMEOUT",
-      "HTTP_RESPONSE_TOO_LARGE",
-      "GESTURE_QUEUE_FULL",
-      "EXTENSION_CANDIDATE_DRIFTED",
-      "EXTENSION_CORE_PROPS_INVALID",
-      "INVOCATION_SETTLED",
-      "ACTIVATION_RETIRED",
-      "VIEW_LEASE_HELD",
-      "EXTENSION_NEXT_TWICE",
-      "EXTENSION_ROWS_INVALID",
-      "THEME_PALETTE_REJECTED",
-      "EXTENSION_SVG_REFUSED",
-      "COMMAND_NAME_RESERVED",
-      "COMMAND_NAME_TAKEN",
-      "COMMAND_LIMIT_REACHED",
-      "COMMAND_PAUSED",
-      "COMMAND_RETIRED",
-      "COMMAND_ANSWER_INVALID",
-      "COMMAND_TIMEOUT",
-      "COMMAND_UNHANDLED",
-      "COMMAND_FAILED",
-      "COMMAND_TEXT_TRUNCATED"
-  ];
+      "ARGUMENT_INVALID", "HOOK_MODULES_INVALID", "HOOK_MODULE_EXPORT_INVALID",
+      "HOOK_MODULES_UNSUPPORTED_FORMAT", "MODS_NOT_SUPPORTED_YET", "EXTENSION_PACKAGE_INVALID",
+      "EXTENSION_PACKAGE_SKIPPED", "EXTENSION_NAME_MISMATCH", "EXTENSION_EVENT_UNSUPPORTED",
+      "EXTENSION_MATCHER_INVALID", "EXTENSION_DUPLICATE_ENTRY",
+      "EXTENSION_REGISTER_SHAPE_INVALID", "EXTENSION_REGISTER_FAILED",
+      "EXTENSION_ENTRY_MISMATCH", "EXTENSION_CALL_SHAPE_INVALID",
+      "EXTENSION_COMMAND_NAME_INVALID", "EXTENSION_STATE_SHAPE_INVALID",
+      "EXTENSION_RENDER_SIDE_EFFECT", "EXTENSION_SHADOWING", "CALL_NOT_DECLARED",
+      "EXTENSION_IMPORT_FORBIDDEN", "EXTENSION_COMPILE_FAILED", "EXTENSION_PREVIEW_NOT_ACTIVE",
+      "EXTENSION_NAME_RESERVED", "EXTENSION_DISABLED", "STATE_WRITE_IN_RENDER",
+      "PERMISSION_REQUIRED", "PERMISSION_DENIED", "CANCELLED", "PROMPT_READ_UNAVAILABLE",
+      "AGENT_CONCURRENCY_LIMIT", "AGENT_UNKNOWN_TYPE", "AGENT_START_FAILED",
+      "MCP_SERVER_AMBIGUOUS", "MCP_CALL_RATE_LIMITED", "HTTP_FETCH_RATE_LIMITED",
+      "HTTP_FETCH_FAILED", "HTTP_FETCH_TIMEOUT", "HTTP_RESPONSE_TOO_LARGE",
+      "GESTURE_QUEUE_FULL", "EXTENSION_CANDIDATE_DRIFTED", "EXTENSION_CORE_PROPS_INVALID",
+      "INVOCATION_SETTLED", "ACTIVATION_RETIRED", "VIEW_LEASE_HELD", "EXTENSION_NEXT_TWICE",
+      "EXTENSION_ROWS_INVALID", "THEME_PALETTE_REJECTED", "EXTENSION_SVG_REFUSED",
+      "COMMAND_NAME_RESERVED", "COMMAND_NAME_TAKEN", "COMMAND_LIMIT_REACHED", "COMMAND_PAUSED",
+      "COMMAND_RETIRED", "COMMAND_ANSWER_INVALID", "COMMAND_TIMEOUT", "COMMAND_UNHANDLED",
+      "COMMAND_FAILED", "COMMAND_TEXT_TRUNCATED", "EXTENSION_ISLAND_MODULE_NOT_LITERAL",
+      "EXTENSION_ISLAND_MODULE_NOT_RELATIVE", "EXTENSION_ISLAND_MODULE_OUTSIDE_PACKAGE",
+      "EXTENSION_ISLAND_MODULE_NOT_FOUND", "EXTENSION_ISLAND_FILE_TOO_LARGE",
+      "EXTENSION_ISLAND_BUNDLE_TOO_LARGE", "EXTENSION_ISLAND_FORBIDDEN_IMPORT",
+      "EXTENSION_ISLAND_EXPORT_INVALID", "EXTENSION_ISLAND_FORGED",
+      "EXTENSION_ISLAND_DUPLICATE_KEY", "EXTENSION_ISLAND_PROPS_INVALID"
+    ];
   export type ExtensionErrorCode = (EXTENSION_ERROR_CODES)[number];
   export type ElementCallback<Args extends unknown[] = [
   ]> = (...args: Args) => void | Promise<unknown>;
   type ElementKey = string | number;
   type RenderChild = RenderNode | RenderTree | number | boolean | null | undefined;
   type RenderChildren = RenderChild | readonly RenderChildren[];
+  export type PortalAnchor = "site" | RenderChildren;
   type TextChild = string | number | boolean | null | undefined;
   type TextChildren = TextChild | readonly TextChildren[];
   export interface BoxProps extends BoxPresentationProps {
@@ -644,6 +655,28 @@ declare module '@minimax/mcode-plugin-extension' {
   export interface SvgProps extends SvgPresentationProps {
       readonly key?: ElementKey;
   }
+  export interface IslandProps {
+      readonly key: string;
+      readonly module: string;
+      readonly props?: Readonly<Record<string, Json>>;
+      readonly width?: number | PercentWidth;
+      readonly height?: number | PercentWidth;
+      readonly grow?: boolean;
+  }
+  export type IslandElements = {
+      readonly [N in IslandElementName]: (props: ElementPropsMap[N]) => RenderCatalogElement;
+  };
+  export interface IslandSurface<S = unknown> {
+      readonly elements: IslandElements;
+      readonly state: S | undefined;
+      readonly columns: number;
+      readonly rows: number;
+      setState(next: S): void;
+      every(ms: number, fn: () => void | Promise<unknown>): () => void;
+      onPointer(fn: (event: IslandPointerEvent) => void | Promise<unknown>): () => void;
+      onKey(fn: (event: IslandKeyEvent) => void | Promise<unknown>): () => void;
+      post(data: Json): void;
+  }
   export interface ElementPropsMap {
       Box: BoxProps;
       Text: TextProps;
@@ -658,55 +691,49 @@ declare module '@minimax/mcode-plugin-extension' {
       Progress: ProgressProps;
       Link: LinkProps;
       Svg: SvgProps;
+      Island: IslandProps;
   }
   export type ExtensionSurface = "desktop" | "web" | "tui";
-  export interface EntryMatcher {
-      readonly id: string;
-      readonly title: string;
-      readonly icon?: IconName;
-  }
   export type AbovePromptSiteProps = Readonly<Record<string, never>>;
   export type PaneSiteProps = Readonly<Record<string, never>>;
+  type SiteEntry<P, R> = {
+      props: P;
+      result: R;
+  };
+  type IslandSiteEntry<P, R> = {
+      props: P;
+      result: R;
+      readonly islands: true;
+  };
   export interface ExtensionSites {
-      "above-prompt": {
-          matcher: never;
-          props: AbovePromptSiteProps;
-          result: "band";
-      };
-      "above-prompt-list": {
-          matcher: never;
-          props: AbovePromptListSiteProps;
-          result: "band";
-      };
-      backdrop: {
-          matcher: never;
-          props: BackdropSiteProps;
-          result: "band";
-      };
-      pane: {
-          matcher: never;
-          props: PaneSiteProps;
-          result: "pane";
-      };
+      "above-prompt": IslandSiteEntry<AbovePromptSiteProps, "band">;
+      "above-prompt-list": SiteEntry<AbovePromptListSiteProps, "band">;
+      floating: IslandSiteEntry<FloatingSiteProps, "band">;
+      "floating-list": SiteEntry<FloatingListSiteProps, "band">;
+      backdrop: SiteEntry<BackdropSiteProps, "band">;
+      pane: IslandSiteEntry<PaneSiteProps, "pane">;
+      spinner: IslandSiteEntry<SpinnerSiteProps, "host">;
+      "user-message": IslandSiteEntry<UserMessageSiteProps, "host">;
+      "assistant-message": IslandSiteEntry<AssistantMessageSiteProps, "host">;
+      "tool-use": IslandSiteEntry<ToolUseSiteProps, "host">;
+      "tool-result": IslandSiteEntry<ToolResultSiteProps, "host">;
+      "tool-group": IslandSiteEntry<ToolGroupSiteProps, "host">;
   }
   export type ExtensionSlot = keyof ExtensionSites;
-  export type RenderSlot = {
-      [S in ExtensionSlot]: ExtensionSites[S]["result"] extends "tree" ? S : never;
-  }[ExtensionSlot];
   export type BandSite = {
       [S in ExtensionSlot]: ExtensionSites[S]["result"] extends "band" ? S : never;
   }[ExtensionSlot];
+  export type HostRenderSite = {
+      [S in ExtensionSlot]: ExtensionSites[S]["result"] extends "host" ? S : never;
+  }[ExtensionSlot];
   export type UiRenderSite = BandSite;
   export type SiteProps<S extends ExtensionSlot> = ExtensionSites[S]["props"];
-  export type SiteMatcher<S extends ExtensionSlot> = ExtensionSites[S]["matcher"];
   export type SlotEvent<S extends ExtensionSlot = ExtensionSlot> = S extends ExtensionSlot ? {
       readonly slot: S;
       readonly key: string;
       readonly surface: ExtensionSurface;
       readonly props: Readonly<SiteProps<S>>;
   } : never;
-  export type RenderNext<S extends ExtensionSlot> = (e?: SlotEvent<S>) => Promise<RenderTree>;
-  export type RenderHook<S extends ExtensionSlot> = (ctx: ExtensionContext, e: SlotEvent<S>, next: RenderNext<S>) => RenderTree | Promise<RenderTree>;
   export interface AbovePromptRenderOptions {
       readonly frameless?: boolean;
       readonly overlay?: boolean;
@@ -722,6 +749,9 @@ declare module '@minimax/mcode-plugin-extension' {
   } : S extends "above-prompt-list" ? {
       readonly site: S;
       readonly props: AbovePromptListSiteProps;
+  } : S extends "floating-list" ? {
+      readonly site: S;
+      readonly props: FloatingListSiteProps;
   } : {
       readonly site: S;
   };
@@ -737,6 +767,23 @@ declare module '@minimax/mcode-plugin-extension' {
       readonly id: string;
   }
   export type PaneRenderHook = (ctx: ExtensionContext, e: PaneRenderEvent, next: () => Promise<RenderTree>) => UiDrawing | Promise<UiDrawing>;
+  export type HostRenderMatcher<S extends HostRenderSite = HostRenderSite> = S extends "spinner" ? {
+      readonly site: S;
+      readonly mode?: SpinnerMode;
+  } : S extends "tool-use" | "tool-result" ? {
+      readonly site: S;
+      readonly tool?: string;
+      readonly server?: string;
+  } : {
+      readonly site: S;
+  };
+  export interface HostRenderEvent<S extends HostRenderSite = HostRenderSite> {
+      readonly site: S;
+      readonly key: string;
+      readonly props: Readonly<SiteProps<S>>;
+  }
+  export type HostRenderNext<S extends HostRenderSite = HostRenderSite> = (e?: HostRenderEvent<S>) => Promise<RenderTree>;
+  export type HostRenderHook<S extends HostRenderSite = HostRenderSite> = (ctx: ExtensionContext, e: HostRenderEvent<S>, next: HostRenderNext<S>) => UiDrawing | Promise<UiDrawing>;
   export interface ToolMatcher {
       readonly tool?: string;
       readonly server?: string;
@@ -810,6 +857,40 @@ declare module '@minimax/mcode-plugin-extension' {
   export interface CommandRunResult {
       readonly text?: string;
   }
+  export type IslandSite = {
+      [S in ExtensionSlot]: ExtensionSites[S] extends {
+          readonly islands: true;
+      } ? S : never;
+  }[ExtensionSlot];
+  export interface UiMessageEvent {
+      readonly sessionId: string;
+      readonly site: IslandSite;
+      readonly id?: string;
+      readonly key?: string;
+      readonly element: string;
+      readonly module: string;
+      readonly data: Json;
+  }
+  export interface UiMessageMatcher {
+      readonly element?: string;
+  }
+  export interface UiMessageResult {
+      readonly props?: Readonly<Record<string, Json>>;
+  }
+  export type UiFaultPhase = "load" | "render" | "run";
+  export interface UiFaultEvent {
+      readonly sessionId: string;
+      readonly site: IslandSite;
+      readonly id?: string;
+      readonly key?: string;
+      readonly element: string;
+      readonly module: string;
+      readonly phase: UiFaultPhase;
+      readonly reason: string;
+  }
+  export interface UiFaultMatcher {
+      readonly element?: string;
+  }
   export interface ExtensionObserveEvents {
       "session.start": {
           event: SessionStartEvent;
@@ -844,6 +925,15 @@ declare module '@minimax/mcode-plugin-extension' {
           matcher: CommandRunMatcher;
           result: CommandRunResult;
       };
+      "ui.message": {
+          event: UiMessageEvent;
+          matcher: UiMessageMatcher;
+          result: UiMessageResult;
+      };
+      "ui.fault": {
+          event: UiFaultEvent;
+          matcher: UiFaultMatcher;
+      };
   }
   export type ObserveEventName = keyof ExtensionObserveEvents;
   export type ObserveEvent<E extends ObserveEventName> = Readonly<ExtensionObserveEvents[E]["event"]>;
@@ -868,7 +958,7 @@ declare module '@minimax/mcode-plugin-extension' {
   export interface On {
       <S extends UiRenderSite>(event: "ui.render", matcher: UiRenderMatcher<S>, hook: UiRenderHook<S>): void;
       (event: "ui.render", matcher: PaneRenderMatcher, hook: PaneRenderHook): void;
-      <S extends RenderSlot>(slot: S, matcher: SiteMatcher<S>, hook: RenderHook<S>): void;
+      <S extends HostRenderSite>(event: "ui.render", matcher: HostRenderMatcher<S>, hook: HostRenderHook<S>): void;
       <E extends ObserveEventsWithoutRequiredMatcher>(event: E, hook: ObserveHook<E>): void;
       <E extends ObserveEventsWithMatcher>(event: E, matcher: ExtensionObserveEvents[E]["matcher"], hook: ObserveHook<E>): void;
   }
@@ -876,32 +966,20 @@ declare module '@minimax/mcode-plugin-extension' {
   export { Disposable$1 as Disposable, };
   export {};
 }
-
 declare module '@minimax/mcode-plugin-extension/ui' {
-  import { BoxAlign, BoxDirection, BoxJustify, BoxProps, ButtonProps, ButtonRole, ButtonVariant, CodeProps, ElementCallback, Handle, HoverDisplay, ICON_NAMES, Icon, IconName, InputProps, Json, LinkProps, MarkdownProps, ProgressProps, RadiusToken, RenderCatalogElement, RenderElement, RenderHostNode, RenderNode, RenderTree, SelectOption, SelectProps, SizeToken, SpacingToken, SpinnerProps, SvgProps, SwitchProps, TagProps, TextProps, ToneToken, WeightToken } from '@minimax/mcode-plugin-extension';
-  export { BoxProps, ButtonProps, CodeProps, ElementCallback, ICON_NAMES, Icon, IconName, InputProps, LinkProps, MarkdownProps, ProgressProps, SelectOption, SelectProps, SpinnerProps, SvgProps, SwitchProps, TagProps, TextProps };
-  export const Box: (props: BoxProps) => RenderCatalogElement, Text: (props: TextProps) => RenderCatalogElement, Markdown: (props: MarkdownProps) => RenderCatalogElement, Code: (props: CodeProps) => RenderCatalogElement, Tag: (props: TagProps) => RenderCatalogElement, Button: (props: ButtonProps) => RenderCatalogElement, Input: (props: InputProps) => RenderCatalogElement, Select: (props: SelectProps) => RenderCatalogElement, Switch: (props: SwitchProps) => RenderCatalogElement, Spinner: (props: SpinnerProps) => RenderCatalogElement, Progress: (props: ProgressProps) => RenderCatalogElement, Link: (props: LinkProps) => RenderCatalogElement, Svg: (props: SvgProps) => RenderCatalogElement;
+  import { AlignSelfValue, BaseHoverProps, BoxAlign, BoxDirection, BoxHoverProps, BoxJustify, BoxProps, ButtonProps, ButtonRole, ButtonVariant, CodeProps, CommonLayoutProps, CommonStyleProps, DimensionValue, DisplayValue, ElementCallback, ElementName, ElementPropsMap, Handle, HoverDisplay, ICON_NAMES, Icon, IconName, InputProps, IslandElements, IslandKeyEvent, IslandPointerEvent, IslandProps, IslandSurface, Json, LinkProps, MarkdownProps, OffsetValue, OpacityValue, PortalAnchor, PortalTarget, PortalValue, PositionValue, ProgressProps, RadiusToken, RenderCatalogElement, RenderElement, RenderHostNode, RenderNode, RenderTree, SelectOption, SelectProps, SignedPercent, SizeToken, SpacingToken, SpinnerProps, SvgProps, SwitchProps, TagProps, TextHoverProps, TextProps, ToneToken, VisibilityValue, WeightToken, ZIndexValue } from '@minimax/mcode-plugin-extension';
+  export { AlignSelfValue, BaseHoverProps, BoxHoverProps, BoxProps, ButtonProps, CodeProps, CommonLayoutProps, CommonStyleProps, DimensionValue, DisplayValue, ElementCallback, ICON_NAMES, Icon, IconName, InputProps, IslandElements, IslandKeyEvent, IslandPointerEvent, IslandProps, IslandSurface, LinkProps, MarkdownProps, OffsetValue, OpacityValue, PortalAnchor, PortalTarget, PortalValue, PositionValue, ProgressProps, SelectOption, SelectProps, SignedPercent, SpinnerProps, SvgProps, SwitchProps, TagProps, TextHoverProps, TextProps, VisibilityValue, ZIndexValue };
+  export type IslandElementName = Exclude<ElementName, "Island">;
+  export type AuthorSite = "above-prompt" | "above-prompt-list" | "backdrop" | "pane" | "floating" | "floating-list" | "spinner" | "user-message" | "assistant-message" | "tool-use" | "tool-result" | "tool-group";
+  export const SITE_ELEMENTS: Readonly<Record<AuthorSite, readonly ElementName[]>>;
+  type RenderChild = RenderNode | RenderTree | number | boolean | null | undefined;
+  type RenderChildren = RenderChild | readonly RenderChildren[];
+  export const Box: (props: BoxProps) => RenderCatalogElement, Text: (props: TextProps) => RenderCatalogElement, Markdown: (props: MarkdownProps) => RenderCatalogElement, Code: (props: CodeProps) => RenderCatalogElement, Tag: (props: TagProps) => RenderCatalogElement, Button: (props: ButtonProps) => RenderCatalogElement, Input: (props: InputProps) => RenderCatalogElement, Select: (props: SelectProps) => RenderCatalogElement, Switch: (props: SwitchProps) => RenderCatalogElement, Spinner: (props: SpinnerProps) => RenderCatalogElement, Progress: (props: ProgressProps) => RenderCatalogElement, Link: (props: LinkProps) => RenderCatalogElement, Svg: (props: SvgProps) => RenderCatalogElement, Island: (props: IslandProps) => RenderCatalogElement, createPortal: (children?: RenderChildren, anchor?: PortalAnchor) => RenderCatalogElement | null;
   export {};
 }
-
 declare module '@minimax/mcode-plugin-extension/jsx-runtime' {
-  import { BoxAlign, BoxDirection, BoxJustify, BoxProps, ButtonProps, ButtonRole, ButtonVariant, CodeProps, ElementCallback, ElementPropsMap, Handle, HoverDisplay, InputProps, Json, LinkProps, MarkdownProps, ProgressProps, RadiusToken, RenderCatalogElement, RenderElement, RenderHostNode, RenderNode, RenderTree, SelectOption, SelectProps, SizeToken, SpacingToken, SpinnerProps, SvgProps, SwitchProps, TagProps, TextProps, ToneToken, WeightToken } from '@minimax/mcode-plugin-extension';
-  type ELEMENT_NAMES = readonly [
-      "Box",
-      "Text",
-      "Markdown",
-      "Code",
-      "Tag",
-      "Button",
-      "Input",
-      "Select",
-      "Switch",
-      "Spinner",
-      "Progress",
-      "Link",
-      "Svg"
-  ];
-  type ElementName = (ELEMENT_NAMES)[number];
+  import { AlignSelfValue, BaseHoverProps, BoxAlign, BoxDirection, BoxHoverProps, BoxJustify, BoxProps, ButtonProps, ButtonRole, ButtonVariant, CodeProps, CommonLayoutProps, CommonStyleProps, DimensionValue, DisplayValue, ElementCallback, ElementName, ElementPropsMap, Handle, HoverDisplay, InputProps, IslandProps, Json, LinkProps, MarkdownProps, OffsetValue, OpacityValue, PortalTarget, PortalValue, PositionValue, ProgressProps, RadiusToken, RenderCatalogElement, RenderElement, RenderHostNode, RenderNode, RenderTree, SelectOption, SelectProps, SignedPercent, SizeToken, SpacingToken, SpinnerProps, SvgProps, SwitchProps, TagProps, TextHoverProps, TextProps, ToneToken, VisibilityValue, WeightToken, ZIndexValue } from '@minimax/mcode-plugin-extension';
+  type ICON_NAMES = typeof import('@minimax/mcode-plugin-extension').ICON_NAMES;
   type CatalogIntrinsicElements = {
       [N in ElementName]: ElementPropsMap[N];
   };
@@ -924,26 +1002,10 @@ declare module '@minimax/mcode-plugin-extension/jsx-runtime' {
   export { JSX, };
   export {};
 }
-
 declare module '@minimax/mcode-plugin-extension/jsx-dev-runtime' {
-  import { BoxAlign, BoxDirection, BoxJustify, BoxProps, ButtonProps, ButtonRole, ButtonVariant, CodeProps, ElementCallback, ElementPropsMap, Handle, HoverDisplay, InputProps, Json, LinkProps, MarkdownProps, ProgressProps, RadiusToken, RenderCatalogElement, RenderElement, RenderHostNode, RenderNode, RenderTree, SelectOption, SelectProps, SizeToken, SpacingToken, SpinnerProps, SvgProps, SwitchProps, TagProps, TextProps, ToneToken, WeightToken } from '@minimax/mcode-plugin-extension';
+  import { AlignSelfValue, BaseHoverProps, BoxAlign, BoxDirection, BoxHoverProps, BoxJustify, BoxProps, ButtonProps, ButtonRole, ButtonVariant, CodeProps, CommonLayoutProps, CommonStyleProps, DimensionValue, DisplayValue, ElementCallback, ElementName, ElementPropsMap, Handle, HoverDisplay, InputProps, IslandProps, Json, LinkProps, MarkdownProps, OffsetValue, OpacityValue, PortalTarget, PortalValue, PositionValue, ProgressProps, RadiusToken, RenderCatalogElement, RenderElement, RenderHostNode, RenderNode, RenderTree, SelectOption, SelectProps, SignedPercent, SizeToken, SpacingToken, SpinnerProps, SvgProps, SwitchProps, TagProps, TextHoverProps, TextProps, ToneToken, VisibilityValue, WeightToken, ZIndexValue } from '@minimax/mcode-plugin-extension';
   import { JSX } from '@minimax/mcode-plugin-extension/jsx-runtime';
-  type ELEMENT_NAMES = readonly [
-      "Box",
-      "Text",
-      "Markdown",
-      "Code",
-      "Tag",
-      "Button",
-      "Input",
-      "Select",
-      "Switch",
-      "Spinner",
-      "Progress",
-      "Link",
-      "Svg"
-  ];
-  type ElementName = (ELEMENT_NAMES)[number];
+  type ICON_NAMES = typeof import('@minimax/mcode-plugin-extension').ICON_NAMES;
   type JsxElementType = ElementName | ((props: never) => RenderTree);
   export const jsx: (type: JsxElementType, props: Readonly<Record<string, unknown>> | null, key?: string | number) => RenderTree, jsxs: (type: JsxElementType, props: Readonly<Record<string, unknown>> | null, key?: string | number) => RenderTree, Fragment: (props: {
       readonly children?: unknown;
@@ -952,25 +1014,8 @@ declare module '@minimax/mcode-plugin-extension/jsx-dev-runtime' {
   export { JSX, };
   export {};
 }
-
 declare module '@minimax/mcode-plugin-extension/testing' {
-  import { AbovePromptListSiteProps, AbovePromptRenderOptions, AbovePromptRow, AbovePromptSiteProps, AgentInfo, AgentSpawnResult, AgentSpawnSpec, BackdropSiteProps, BandSite, ClockCallback, CommandRunEvent, CommandRunMatcher, CommandRunResult, Disposable as Disposable$1, ExtensionAgent, ExtensionClock, ExtensionCommandItem, ExtensionCommandSpec, ExtensionCommands, ExtensionContext, ExtensionHttp, ExtensionModel, ExtensionObserveEvents, ExtensionPrompt, ExtensionSession, ExtensionSites, ExtensionSlot, ExtensionStateRegistry, ExtensionStore, ExtensionSurface, ExtensionTheme, ExtensionThemeAnchor, ExtensionThemeAnchors, ExtensionThemeBackdrop, ExtensionThemeGlass, ExtensionThemeModeColors, ExtensionThemeSet, ExtensionUi, Handle, HttpFetchInit, HttpFetchResponse, Json, McpCallOptions, McpContent, McpResult, ModelCompleteReason, ModelCompleteRequest, ModelCompleteResult, ModelUsage, ObserveEvent, ObserveEventName, ObserveHook, On, PaneOpenOptions, PaneRenderEvent, PaneRenderHook, PaneRenderMatcher, PaneSiteProps, PluginState, PromptAttachment, PromptFillMode, PromptFillReason, PromptFillResult, PromptSuggestReason, PromptSuggestResult, Register, RegisteredStateSpec, RenderCatalogElement, RenderElement, RenderHook, RenderHostNode, RenderNext, RenderNode, RenderSlot, RenderTree, SessionContextPart, SessionContextUsage, SessionMeasureEvent, SessionStartEvent, SessionUsage, SiteMatcher, SiteProps, SlotEvent, StateFieldSpec, StateSpec, StateValue, StoreChange, ToastOptions, ToolCallEvent, ToolMatcher, ToolResultEvent, TurnCompleteEvent, TurnStartEvent, TypedPluginState, UiCloseEvent, UiCloseMatcher, UiDrawing, UiRenderEvent, UiRenderHook, UiRenderMatcher, UiRenderNext, UiRenderSite, UntypedPluginState, WidenState } from '@minimax/mcode-plugin-extension';
-  type ELEMENT_NAMES = readonly [
-      "Box",
-      "Text",
-      "Markdown",
-      "Code",
-      "Tag",
-      "Button",
-      "Input",
-      "Select",
-      "Switch",
-      "Spinner",
-      "Progress",
-      "Link",
-      "Svg"
-  ];
-  type ElementName = (ELEMENT_NAMES)[number];
+  import { AbovePromptListSiteProps, AbovePromptRenderOptions, AbovePromptRow, AbovePromptSiteProps, AgentInfo, AgentSpawnResult, AgentSpawnSpec, AssistantMessageSiteProps, BackdropSiteProps, BandSite, ClockCallback, CommandRunEvent, CommandRunMatcher, CommandRunResult, Disposable as Disposable$1, ElementName, ExtensionAgent, ExtensionClock, ExtensionCommandItem, ExtensionCommandSpec, ExtensionCommands, ExtensionContext, ExtensionHttp, ExtensionModel, ExtensionObserveEvents, ExtensionPrompt, ExtensionSession, ExtensionSites, ExtensionSlot, ExtensionStateRegistry, ExtensionStore, ExtensionSurface, ExtensionTheme, ExtensionThemeAnchor, ExtensionThemeAnchors, ExtensionThemeBackdrop, ExtensionThemeGlass, ExtensionThemeModeColors, ExtensionThemeSet, ExtensionUi, FloatingListSiteProps, FloatingRow, FloatingSiteProps, Handle, HostRenderEvent, HostRenderHook, HostRenderMatcher, HostRenderNext, HostRenderSite, HttpFetchInit, HttpFetchResponse, IslandKeyEvent, IslandPointerEvent, IslandSite, Json, McpCallOptions, McpContent, McpResult, ModelCompleteReason, ModelCompleteRequest, ModelCompleteResult, ModelUsage, ObserveEvent, ObserveEventName, ObserveHook, On, PaneOpenOptions, PaneRenderEvent, PaneRenderHook, PaneRenderMatcher, PaneSiteProps, PluginState, PromptAttachment, PromptFillMode, PromptFillReason, PromptFillResult, PromptSuggestReason, PromptSuggestResult, Register, RegisteredStateSpec, RenderCatalogElement, RenderElement, RenderHostNode, RenderNode, RenderTree, SessionContextPart, SessionContextUsage, SessionMeasureEvent, SessionStartEvent, SessionUsage, SiteProps, SlotEvent, SpinnerMode, SpinnerSiteProps, StateFieldSpec, StateSpec, StateValue, StoreChange, ToastOptions, ToolCallEvent, ToolGroupCall, ToolGroupSiteProps, ToolMatcher, ToolResultEvent, ToolResultSiteProps, ToolUseSiteProps, TurnCompleteEvent, TurnStartEvent, TypedPluginState, UiCloseEvent, UiCloseMatcher, UiDrawing, UiFaultEvent, UiFaultMatcher, UiFaultPhase, UiMessageEvent, UiMessageMatcher, UiMessageResult, UiRenderEvent, UiRenderHook, UiRenderMatcher, UiRenderNext, UiRenderSite, UntypedPluginState, UserMessageOrigin, UserMessageSiteProps, WidenState } from '@minimax/mcode-plugin-extension';
   export type TestMcpHandler = (server: string, tool: string, args: Json | undefined) => McpResult | Promise<McpResult>;
   export type TestHttpHandler = (request: {
       readonly url: string;
@@ -1018,15 +1063,19 @@ declare module '@minimax/mcode-plugin-extension/testing' {
       readonly clock?: "fake" | "real";
       readonly state?: Readonly<Record<string, Json>>;
   }
-  export type UiRenderMountOptions<S extends UiRenderSite | "pane" = UiRenderSite | "pane"> = MountCommon & {
+  export type UiRenderMountOptions<S extends UiRenderSite | "pane" | HostRenderSite = UiRenderSite | "pane" | HostRenderSite> = MountCommon & {
       readonly site: S;
       readonly mods?: readonly Register[];
   } & (S extends "pane" ? {
       readonly id: string;
   } : {
       readonly id?: never;
-  }) & (S extends "above-prompt-list" ? {
-      readonly props?: SiteProps<"above-prompt-list">;
+  }) & (S extends HostRenderSite ? {
+      readonly key?: string;
+      readonly props: SiteProps<S>;
+      readonly core?: (e: SlotEvent<S>) => RenderTree | Promise<RenderTree>;
+  } : S extends "above-prompt-list" | "floating-list" ? {
+      readonly props?: SiteProps<S>;
   } : {
       readonly props?: never;
   });
@@ -1093,8 +1142,12 @@ declare module '@minimax/mcode-plugin-extension/testing' {
   }
   export interface FoundNode {
       readonly node: RenderCatalogElement | RenderHostNode;
-      readonly path: readonly number[];
+      readonly path: readonly number[] | string;
   }
+  export type IslandTarget = string | {
+      readonly plugin?: string;
+      readonly key: string;
+  };
   export interface WaitForOptions {
       readonly timeoutMs?: number;
   }
@@ -1109,11 +1162,17 @@ declare module '@minimax/mcode-plugin-extension/testing' {
   }
   export type TestFunction = () => void | Promise<void>;
   export interface ExtensionTesting {
-      mount<S extends UiRenderSite | "pane">(options: UiRenderMountOptions<S>): Promise<MountedSite<S>>;
+      mount<S extends UiRenderSite | "pane" | HostRenderSite>(options: UiRenderMountOptions<S>): Promise<MountedSite<S>>;
       mount<S extends ExtensionSlot>(options: MountOptions<S>): Promise<MountedSite<S>>;
       find(site: MountedSite, query: NodeQuery): FoundNode | undefined;
       findAll(site: MountedSite, query: NodeQuery): FoundNode[];
       press(site: MountedSite, target?: FoundNode | NodeQuery, value?: Json): Promise<void>;
+      pointer(site: MountedSite, target: IslandTarget, event: IslandPointerEvent): Promise<void>;
+      key(site: MountedSite, target: IslandTarget, event: IslandKeyEvent): Promise<void>;
+      resizeIsland(site: MountedSite, target: IslandTarget, size: {
+          readonly columns: number;
+          readonly rows: number;
+      }): Promise<void>;
       waitFor<T>(assertion: () => T | Promise<T>, options?: WaitForOptions): Promise<T>;
       completeAgent(site: MountedSite, completion: TestAgentCompletion): Promise<void>;
       listCommands(site: MountedSite): Promise<readonly ExtensionCommandItem[]>;
@@ -1123,8 +1182,11 @@ declare module '@minimax/mcode-plugin-extension/testing' {
       expect(actual: unknown): Matchers;
   }
   export const mount: {
-      <S extends UiRenderSite | "pane">(options: UiRenderMountOptions<S>): Promise<MountedSite<S>>;
+      <S extends UiRenderSite | "pane" | HostRenderSite>(options: UiRenderMountOptions<S>): Promise<MountedSite<S>>;
       <S extends ExtensionSlot>(options: MountOptions<S>): Promise<MountedSite<S>>;
-  }, find: (site: MountedSite, query: NodeQuery) => FoundNode | undefined, findAll: (site: MountedSite, query: NodeQuery) => FoundNode[], press: (site: MountedSite, target?: FoundNode | NodeQuery, value?: Json) => Promise<void>, waitFor: <T>(assertion: () => T | Promise<T>, options?: WaitForOptions) => Promise<T>, completeAgent: (site: MountedSite, completion: TestAgentCompletion) => Promise<void>, listCommands: (site: MountedSite) => Promise<readonly ExtensionCommandItem[]>, runCommand: (site: MountedSite, name: string, args?: string) => Promise<CommandRunResult>, unmount: (site: MountedSite) => Promise<void>, test: (name: string, fn: TestFunction) => void, expect: (actual: unknown) => Matchers;
+  }, find: (site: MountedSite, query: NodeQuery) => FoundNode | undefined, findAll: (site: MountedSite, query: NodeQuery) => FoundNode[], press: (site: MountedSite, target?: FoundNode | NodeQuery, value?: Json) => Promise<void>, pointer: (site: MountedSite, target: IslandTarget, event: IslandPointerEvent) => Promise<void>, key: (site: MountedSite, target: IslandTarget, event: IslandKeyEvent) => Promise<void>, resizeIsland: (site: MountedSite, target: IslandTarget, size: {
+      readonly columns: number;
+      readonly rows: number;
+  }) => Promise<void>, waitFor: <T>(assertion: () => T | Promise<T>, options?: WaitForOptions) => Promise<T>, completeAgent: (site: MountedSite, completion: TestAgentCompletion) => Promise<void>, listCommands: (site: MountedSite) => Promise<readonly ExtensionCommandItem[]>, runCommand: (site: MountedSite, name: string, args?: string) => Promise<CommandRunResult>, unmount: (site: MountedSite) => Promise<void>, test: (name: string, fn: TestFunction) => void, expect: (actual: unknown) => Matchers;
   export {};
 }

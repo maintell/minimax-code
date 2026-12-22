@@ -93,6 +93,7 @@ function handoffModelPorts(options) {
     if (!options)
         return {};
     return {
+        modelConfig: options.config,
         recommendation: createHandoffRecommendationModelPort(options),
         summary: createHandoffSummaryModelPort(options),
     };

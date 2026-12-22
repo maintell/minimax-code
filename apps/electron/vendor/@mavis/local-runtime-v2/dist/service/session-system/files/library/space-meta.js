@@ -13,7 +13,7 @@ export function spaceMetaOf(space, options) {
         goal: space.objective,
         linked_projects: [...space.projects],
         'context-path': 'context.md',
-        status: options.status ?? 'active',
+        status: options.status ?? (space.deletedAtMs != null ? 'deleted' : 'active'),
         synced_at_ms: options.syncedAtMs,
     };
 }

@@ -26,8 +26,10 @@ export class BunnyTurnSilenceObserver {
             provenance: input.message.provenance,
             origin: input.message.message.origin,
         });
-        if (isUserSourcedWakeReason(reason))
+        if (isUserSourcedWakeReason(reason)) {
             this.silenceFactsFor(input).consumedUserInput = true;
+            this.options.userSteeringConsumed?.({ sessionId: input.sessionId, turnId: input.turnId });
+        }
         if (isImportantUpdate(reason))
             this.silenceFactsFor(input).importantUpdate = true;
     }
@@ -174,7 +176,7 @@ function turnKey(context) {
     return `${context.sessionId}\0${context.turnId}`;
 }
 function isImportantUpdate(reason) {
-    return (reason !== undefined &&
-        ['task_report', 'cron', 'self_reminder', 'background_task'].includes(reason));
+    // 任务回报可以产生正文和未读，只有定时提醒和待处理事项需要主动通知。
+    return reason === 'cron' || reason === 'self_reminder' || reason === 'attention';
 }
 //# sourceMappingURL=bunny-turn-silence.js.map

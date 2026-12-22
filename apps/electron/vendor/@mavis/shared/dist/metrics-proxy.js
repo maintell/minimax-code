@@ -697,7 +697,7 @@ function resolveDesktopDomainUrl(options) {
         return configuredDomainUrl;
     if (options.isEn) {
         if (options.isProd)
-            return 'https://agent.minimax.io';
+            return 'https://code.minimax.io';
         if (options.isStaging)
             return 'https://matrix-overseas-pre.xaminim.com';
         if (options.isDev)
@@ -705,7 +705,7 @@ function resolveDesktopDomainUrl(options) {
         return 'https://matrix-overseas-test.xaminim.com';
     }
     if (options.isProd)
-        return 'https://agent.minimax.cn';
+        return 'https://code.minimax.cn';
     if (options.isStaging)
         return 'https://matrix-pre.xaminim.com';
     if (options.isDev)

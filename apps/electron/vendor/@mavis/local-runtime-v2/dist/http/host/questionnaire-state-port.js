@@ -42,7 +42,9 @@ export function createChannelQuestionnaireStatePort(host) {
 async function projectStateNotification(host, notification, handler) {
     const { record, state, dismissReason } = notification;
     const wasDelivered = !record.originChannelContext && host.wasDeliveredToTaskChannel?.(record.requestId) === true;
-    if (!record.originChannelContext && !wasDelivered && !(await renderedToTaskChannel(host, record))) {
+    if (!record.originChannelContext &&
+        !wasDelivered &&
+        !(await renderedToTaskChannel(host, record))) {
         // A desktop ask: no IM surface rendered it, so nothing may be projected.
         logger.info({ requestId: record.requestId, reason: 'no_origin_channel_context' }, 'Questionnaire state notification skipped: row has no IM reply target');
         return;

@@ -4,7 +4,7 @@ import { messageRows } from '../../../infra/db/schema/messages.js';
 import { readBunnyInitializedAt, readBunnyStoreCreatedAt, } from '../../../infra/db/bunny-store.js';
 import { bunnyMemoryCursors } from '../../../infra/db/schema/bunny-store.js';
 import { BUNNY_AGENT_NAME } from '../contracts.js';
-import { assignedByBunnyCondition, readAssignerBySession, readBunnyAssignedSessionIds, } from '../../session-system/index.js';
+import { assignedByBunnyCondition, readAssignerBySession, readBunnyAssignedSessionIds, readDeletedSpaceTaskSessionIds, } from '../../session-system/index.js';
 import { redactMemorySecrets } from '../../memory-system/secret-redactor.js';
 import { conversationToolEvent } from '../../coordinator-text/index.js';
 import { sourcesIn } from './format.js';
@@ -34,9 +34,12 @@ export class BunnyMemorySessionSource {
         this.nowMs = nowMs;
     }
     candidates() {
-        const assigned = readBunnyAssignedSessionIds(this.bunnyDb);
+        const deleted = readDeletedSpaceTaskSessionIds(this.bunnyDb);
+        const assigned = readBunnyAssignedSessionIds(this.bunnyDb).filter((id) => !deleted.has(id));
         return this.sourceRows(or(eq(sessions.agentName, BUNNY_AGENT_NAME), assignedByBunnyCondition(assigned)))
-            .filter((row) => this.afterInitialization(row.session) && bunnyMemorySourceKind(row))
+            .filter((row) => !deleted.has(row.session.sessionId) &&
+            this.afterInitialization(row.session) &&
+            bunnyMemorySourceKind(row))
             .map((row) => row.session);
     }
     /**

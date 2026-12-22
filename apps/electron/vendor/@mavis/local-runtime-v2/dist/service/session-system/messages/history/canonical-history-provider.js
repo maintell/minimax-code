@@ -45,7 +45,6 @@ async function verifyCompactionParentAllowingMissing(paths, activeRecords) {
  */
 export function createSessionSystemCanonicalHistoryProvider(options) {
     const files = options.files ?? createCanonicalHistoryFileAdapter({ reuseDecodedRecords: true });
-    const inspectionFiles = options.files ?? createCanonicalHistoryFileAdapter();
     const nowMs = options.nowMs ?? Date.now;
     const retryDelay = options.retryDelay ?? ((delayMs) => delay(delayMs));
     const ioLane = options.ioLane ?? createSessionHistoryIoLane();
@@ -172,7 +171,7 @@ export function createSessionSystemCanonicalHistoryProvider(options) {
         const located = await locations.inspectSession(sessionId);
         if (!located)
             throw new Error(`Session not found: ${sessionId}`);
-        const records = (await inspectionFiles.readTargetStrict(located.paths.messages)) ?? [];
+        const records = (await files.readTargetStrict(located.paths.messages)) ?? [];
         return historySnapshot(records, true);
     }
     async function ensureInitialized(sessionId, locationMode = 'resolve') {

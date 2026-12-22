@@ -8,6 +8,8 @@ export const QUOTA_AUTO_RESUME_STALE_MS = 24 * 60 * 60 * 1000;
  * the same arrival; without a spread they continue in the same millisecond.
  */
 export const QUOTA_AUTO_RESUME_JITTER_MAX_MS = 30_000;
+/** Short re-check backoff when a serial pre-flight quota read fails transiently. */
+export const QUOTA_AUTO_RESUME_TRANSIENT_RECHECK_MS = 60_000;
 /** The one key format both the observer and the service use for a Turn. */
 export function quotaAutoResumeTurnKey(turn) {
     return `${turn.sessionId}\0${turn.turnId}`;

@@ -4,7 +4,9 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, realpath, rmdir, stat, unlink } from 'node:fs/promises';
 import { replaceFileAtomically } from '../../../infra/file/jsonl.js';
 import { git } from '../../workspace/index.js';
-import { ASSIGNMENT_ERROR, executionLocationText } from '../../coordinator-text/index.js';
+import { SPACE_ARTIFACTS_DIR } from '../../session-system/index.js';
+import { ASSIGNMENT_ERROR, executionLocationText, worktreeSubPathMissing, } from '../../coordinator-text/index.js';
+import { assignmentEntryName, assignmentLink } from '../task-input.js';
 /**
  * The registered Project a Session belongs to, as a directory: the Project its creator named
  * (`projectWorkspaceDir`, written when the task runs in a directory inside it), else the
@@ -30,7 +32,10 @@ function newAssignmentWorktreeBranch(nowMs) {
     const stamp = `${String(date.getFullYear())}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
     return `feat/auto-${stamp}-${randomBytes(4).toString('hex')}`;
 }
-/** Creates `dir` and returns the directories that did not exist before, outermost first. */
+/**
+ * Creates `dir` and returns the directories that did not exist before, outermost first.
+ * @internal Exported only for focused tests.
+ */
 export async function claimDirectory(dir) {
     const first = await mkdir(dir, { recursive: true });
     if (first === undefined)
@@ -47,6 +52,7 @@ export async function claimDirectory(dir) {
  * Atomically writes a new file the call owns, e.g. a project task's `.link.json` pointer, and
  * returns what it created. A file already at `file` is left alone and not claimed. A failed
  * write gives back the (still empty) directories it created before throwing.
+ * @internal Exported only for focused tests.
  */
 export async function claimFile(file, contents) {
     const createdDirs = await claimDirectory(path.dirname(file));
@@ -61,7 +67,10 @@ export async function claimFile(file, contents) {
     }
     return { createdDirs, createdFiles: [file] };
 }
-/** Both claims together: a failed create gives back what either put on disk. */
+/**
+ * Both claims together: a failed create gives back what either put on disk.
+ * @internal Exported only for focused tests.
+ */
 export function mergeClaims(left, right) {
     return {
         ...left,
@@ -253,6 +262,7 @@ async function repositoryOf(directory) {
  * `claim` records the worktree and branch the create will make, computed from
  * the same repository root the record service gets as `workspaceDir`, so a
  * failed create removes exactly them and never a sub directory.
+ * @internal Exported only for focused tests.
  */
 export async function projectStart(directory, worktree, nowMs) {
     const repository = worktree ? await repositoryOf(directory) : undefined;
@@ -452,5 +462,41 @@ export async function resolveRegisteredProjectTarget(options, project) {
         });
     }
     return registeredTarget(registered, target, project);
+}
+export async function resolveTaskExecutionLocation(params) {
+    const { input, spaceDir, sessionId, project, nowMs } = params;
+    if (!project && input.worktree === true)
+        throw new Error('A worktree requires a Git project');
+    const taskEntry = path.join(spaceDir, SPACE_ARTIFACTS_DIR, assignmentEntryName(sessionId, input.title));
+    if (!project) {
+        const claim = { createdDirs: await claimDirectory(taskEntry) };
+        return {
+            project,
+            workspaceDir: taskEntry,
+            runLocation: undefined,
+            subPath: undefined,
+            claim,
+        };
+    }
+    const start = await projectStart(project.directory, input.worktree === true, nowMs());
+    const link = await claimFile(`${taskEntry}.link.json`, assignmentLink({
+        sessionId,
+        title: input.title,
+        path: project.directory,
+        runLocation: start.runLocation?.mode ?? 'current',
+        createdAtMs: nowMs(),
+    }));
+    return { project, ...start, claim: mergeClaims(start.claim, link) };
+}
+export async function enterTaskSubPath(sessions, session, subPath) {
+    if (!subPath)
+        return { session };
+    const dir = path.join(session.workspaceDir, subPath);
+    if (!(await isDirectory(dir)))
+        return { session, hint: worktreeSubPathMissing(subPath) };
+    const updated = await sessions.update(session.sessionId, { workspaceDir: dir });
+    if (!updated)
+        throw new Error('Assignment target was deleted');
+    return { session: updated };
 }
 //# sourceMappingURL=execution-location.js.map

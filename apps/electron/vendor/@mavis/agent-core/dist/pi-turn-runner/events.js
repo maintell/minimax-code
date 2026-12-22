@@ -467,6 +467,7 @@ export function subscribeEvents(agent, turn, history, nowMs) {
                 const steering = [
                     ...((await turn.input.getSteeringMessages?.(workClosed ? { boundary, workClosed } : { boundary, resendBatch: resending })) ?? []),
                 ];
+                const hasSteeredUserInput = steering.some((msg) => msg.role === 'user');
                 if (resending &&
                     boundary === 'mid-turn' &&
                     (await turn.input.shouldStopAfterSteering?.()) !== true) {
@@ -476,6 +477,8 @@ export function subscribeEvents(agent, turn, history, nowMs) {
                             llmCallPreemptedNotice({ timestamp: nowMs(), ...discarded }),
                             ...steering,
                         ]);
+                        if (hasSteeredUserInput)
+                            delete turn.preemption.priorReplyDelivered;
                         return;
                     }
                     catch (error) {
@@ -491,6 +494,8 @@ export function subscribeEvents(agent, turn, history, nowMs) {
                     }
                 }
                 enqueueSteering(agent, steering);
+                if (hasSteeredUserInput)
+                    delete turn.preemption.priorReplyDelivered;
                 if (steering.length > 0 || hasToolCalls || agent.hasQueuedMessages())
                     return;
                 if (!turn.input.tryBeginClose)
@@ -688,6 +693,7 @@ export function subscribeEvents(agent, turn, history, nowMs) {
             !event.parentToolCallId &&
             turn.input.llmPreemption?.deliversOnToolStart?.(event.toolName, event.args) === true) {
             turn.preemption.deliveredInCall = true;
+            turn.preemption.priorReplyDelivered = true;
         }
         try {
             const abandoned = event.type === 'message_update'
@@ -708,8 +714,16 @@ export function subscribeEvents(agent, turn, history, nowMs) {
                 if (discardMessage)
                     discardAssistantMessage(event);
             }
-            if (!discardMessage)
+            if (!discardMessage) {
+                if (event.type === 'message_end' &&
+                    event.message.role === 'assistant' &&
+                    event.message.stopReason !== 'aborted' &&
+                    event.message.stopReason !== 'error' &&
+                    event.message.content.some((block) => block.type === 'text' && block.text.trim().length > 0)) {
+                    turn.preemption.priorReplyDelivered = true;
+                }
                 await writeAgentEvent(event, observedAtMs);
+            }
         }
         catch (err) {
             turn.logger.error({

@@ -35,6 +35,11 @@ export class MergeRequestControllerBase {
         void req;
         throw new NotImplementedError('getMergeRequestChanges');
     }
+    async getMergeRequestFileContent(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getMergeRequestFileContent');
+    }
     async getMergeRequestMergeOptions(ctx, req) {
         void ctx;
         void req;

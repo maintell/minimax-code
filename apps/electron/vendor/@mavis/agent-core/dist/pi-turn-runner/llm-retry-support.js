@@ -645,16 +645,22 @@ export function createRetryBudget(callerSignal, deadlineAt) {
  * decides. A failing probe counts as online, so the charged budget still ends
  * the call.
  */
-export async function checkDeviceConnectivity(recovery, baseUrl, retryReason, signal) {
+export async function checkDeviceConnectivity(recovery, baseUrl, retryReason, signal, options) {
     if (!isLLMTransportRetryReason(retryReason))
         return 'online';
     if (signal?.aborted)
         return 'online';
     try {
         if (recovery.classifyConnectivity) {
-            return await recovery.classifyConnectivity(baseUrl, signal);
+            return options
+                ? await recovery.classifyConnectivity(baseUrl, signal, options)
+                : await recovery.classifyConnectivity(baseUrl, signal);
         }
-        return (await recovery.isOffline(baseUrl, signal)) ? 'offline' : 'online';
+        return (options
+            ? await recovery.isOffline(baseUrl, signal, options)
+            : await recovery.isOffline(baseUrl, signal))
+            ? 'offline'
+            : 'online';
     }
     catch {
         return 'online';

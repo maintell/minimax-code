@@ -1,6 +1,6 @@
 export { BUNNY_AGENT_NAME, BUNNY_LIBRARY_ROOT_AGENTS, BunnyBackupNotFoundError, BunnyTaskModelInvalidError, isBunnyPermissionMode, } from './contracts.js';
 export { BunnyWorklineService, readBunnyWorklines } from './orchestration/workline.service.js';
-export { renderScheduleSpaceLabel } from './orchestration/schedule-space-label.js';
+export { matchScheduleSpaceMarker, renderScheduleSpaceLabel, } from './orchestration/schedule-space-label.js';
 export { createBunnyScheduleOriginStore } from './schedule-origins.js';
 export { BunnyMessageReactionError, createBunnyMessageReactions, } from './reactions/message-reactions.js';
 export { bunnyMessageReactionResetOwner } from './reactions/reaction-reset.js';
@@ -11,6 +11,7 @@ export { projectBunnyGreetingOrigin } from './orchestration/greeting-origin.js';
 export { BunnyService } from './orchestration/bunny.service.js';
 export { bindBunnyMemoryTriggers } from './memory/triggers.js';
 export { BunnySpaceTidyService } from './space-tidy.service.js';
+export { BunnySpaceBriefRefresherService, } from './orchestration/space-brief-refresher.service.js';
 export { BunnyMemoryService } from './memory/memory.service.js';
 export { memoryFailure, memoryModelFailure } from './memory/validation.js';
 export { BunnyMemoryFileStore, bunnyMemoryRoot, memoryRelativePath } from './memory/file-store.js';

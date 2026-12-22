@@ -7,7 +7,6 @@ import logger from "../../../utils/logger";
 import { getMainWindow } from "../../../windows/mainWindow";
 import { isRegisteredMainRenderer } from "../../../windows/desktopRendererWindow";
 import { registerTransparentWindow } from "../../../windows/utils";
-import { holdWindowsTitlebarForBootOverlay } from "../../../windows/windows-titlebar";
 import { getDesktopConfig } from "../../../ipc/storage.ipc";
 import { getDesktopAppearanceState, onDesktopAppearanceCommitted } from "../../desktop-appearance";
 import { onDesktopLanguageCommitted } from "../../desktop-language";
@@ -17,6 +16,7 @@ import { pluginDetailsLinks } from "../details-link";
 import { readPluginAppearanceReducedMotion } from "../reduced-motion";
 import { pluginAppearanceBootOverlaySkipped } from "../startup-fault";
 import { BootOverlayController } from "./boot-overlay";
+import { attachWindowsBootWindowControls } from "./boot-window-controls";
 import { PageBridgeRouter } from "./bridge-router";
 import { PAGE_CHANNELS } from "./contract";
 import { pageWebPreferences, captureContents } from "./page-contents";
@@ -162,12 +162,24 @@ export function setupPluginAppearancePages(service) {
                 webPreferences: pageWebPreferences('boot', PRELOAD_PATH),
             });
         },
+        createWindowControls: process.platform === 'win32'
+            ? (window, handlers) => attachWindowsBootWindowControls(window, () => new WebContentsView({
+                webPreferences: {
+                    sandbox: true,
+                    contextIsolation: true,
+                    nodeIntegration: false,
+                    backgroundThrottling: false,
+                },
+            }), () => {
+                const current = appearance();
+                return { isDark: current.mode === 'dark', language: current.language };
+            }, handlers)
+            : undefined,
         setScope: (scope) => {
             scopes.boot = scope;
         },
         appearance,
         capture: (contents) => captureContents(contents),
-        holdTitlebar: (window) => holdWindowsTitlebarForBootOverlay(window),
         ...timers,
         log: (message) => logger.info(message),
     });

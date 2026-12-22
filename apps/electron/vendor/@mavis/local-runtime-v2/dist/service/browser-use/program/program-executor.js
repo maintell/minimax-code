@@ -88,6 +88,8 @@ class BrowserProgramRun {
     media = [];
     opController = new AbortController();
     initialStateJson;
+    /** Why the state this program started with is empty: the last one could not be saved. */
+    initialStateNotSaved;
     worker;
     opMs = 0;
     opsStarted = 0;
@@ -118,7 +120,9 @@ class BrowserProgramRun {
         this.request = request;
         this.stateStore = stateStore;
         this.limits = limits;
-        this.initialStateJson = stateStore.read(request.ctx.sessionId);
+        const stored = stateStore.read(request.ctx.sessionId);
+        this.initialStateJson = stored.json;
+        this.initialStateNotSaved = stored.notSaved;
         this.worker = limits.createWorker();
     }
     async run() {
@@ -400,9 +404,7 @@ class BrowserProgramRun {
     }
     report(message) {
         const guest = guestReport(message);
-        const stateNote = message && !this.stopNote
-            ? saveState(this.stateStore, this.request.ctx.sessionId, message, this.initialStateJson)
-            : undefined;
+        const state = this.saveState(message);
         const failure = this.hostFailure ?? guest.failure;
         return browserProgramToolResult({
             ok: this.hostFailure === undefined && guest.ok,
@@ -421,10 +423,33 @@ class BrowserProgramRun {
             opRoundTripMs: guest.opRoundTripMs,
             console: this.consoleText.trimEnd(),
             consoleTruncated: this.consoleTruncated,
-            ...(stateNote ? { stateNote } : {}),
+            ...state,
             ...this.releaseFields(),
             media: this.media,
         });
+    }
+    /** Saves the program's `state` (a stopped program saves none) and says what the result tells. */
+    saveState(message) {
+        const saved = message && !this.stopNote
+            ? saveState(this.stateStore, this.request.ctx.sessionId, message, this.initialStateJson)
+            : undefined;
+        // The empty state this program started with was reported; a program that left it empty does
+        // not report it again.
+        if (this.initialStateNotSaved !== undefined && saved?.unchanged === true) {
+            this.stateStore.clearSession(this.request.ctx.sessionId);
+        }
+        const stateNote = [
+            this.initialStateNotSaved === undefined
+                ? undefined
+                : `state started empty: the previous program's state was not saved (${this.initialStateNotSaved}).`,
+            saved?.notSaved?.note,
+        ]
+            .filter((note) => note !== undefined)
+            .join('\n');
+        return {
+            ...(stateNote ? { stateNote } : {}),
+            ...(saved?.notSaved ? { stateNotSaved: saved.notSaved.details } : {}),
+        };
     }
 }
 /** The key codes and `mouse:<button>` names a `releaseInput` op reports. */
@@ -436,20 +461,39 @@ function releasedNames(value) {
         ? released.filter((name) => typeof name === 'string')
         : [];
 }
-/** Saves the program's `state`; a note when it could not. */
+/**
+ * Saves the program's `state`. A state that cannot be saved (too large, or not JSON) empties the
+ * stored one, so the next program never reads an earlier value as if it were this one.
+ */
 function saveState(store, sessionId, message, initialStateJson) {
     const capture = message.state;
     if (!capture)
-        return undefined;
-    if (capture.error !== undefined)
-        return `state was not saved, the earlier state stays: ${capture.error}`;
-    if (capture.json === (initialStateJson ?? '{}'))
-        return undefined;
-    const bytes = Buffer.byteLength(capture.json, 'utf8');
-    if (bytes > BROWSER_PROGRAM_STATE_MAX_BYTES) {
-        return `state was not saved, the earlier state stays: it is ${bytes} bytes, over the ${BROWSER_PROGRAM_STATE_MAX_BYTES}-byte limit. Keep only what the next program needs.`;
+        return {};
+    let details;
+    if (capture.error !== undefined) {
+        details = { reason: capture.error };
     }
-    store.write(sessionId, capture.json);
-    return undefined;
+    else if (capture.json === (initialStateJson ?? '{}')) {
+        return { unchanged: true };
+    }
+    else {
+        const bytes = Buffer.byteLength(capture.json, 'utf8');
+        if (bytes <= BROWSER_PROGRAM_STATE_MAX_BYTES) {
+            store.write(sessionId, capture.json);
+            return {};
+        }
+        details = {
+            reason: `it is ${bytes} bytes, over the ${BROWSER_PROGRAM_STATE_MAX_BYTES}-byte limit`,
+            bytes,
+            limitBytes: BROWSER_PROGRAM_STATE_MAX_BYTES,
+        };
+    }
+    store.drop(sessionId, details.reason);
+    return {
+        notSaved: {
+            note: `state was not saved: ${details.reason}. The next program starts with an empty state; keep only what it needs in state.`,
+            details,
+        },
+    };
 }
 //# sourceMappingURL=program-executor.js.map

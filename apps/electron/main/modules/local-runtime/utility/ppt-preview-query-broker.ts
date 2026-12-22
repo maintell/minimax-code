@@ -60,14 +60,45 @@ export class MainPptPreviewQueryClient {
         });
     }
     listArtifacts(target, sessionId) {
+        return this.query(target, sessionId, undefined, ({ artifacts }) => {
+            if (!Array.isArray(artifacts) ||
+                !artifacts.every((a) => a &&
+                    typeof a === 'object' &&
+                    a.sessionId === sessionId &&
+                    typeof a.artifactId === 'string'))
+                throw new Error('Invalid PPT preview query result');
+            return artifacts;
+        });
+    }
+    hasUserFileReference(target, sessionId, filePath) {
+        return this.query(target, sessionId, filePath, (result) => result.referenced === true);
+    }
+    query(target, sessionId, filePath, decode) {
         if (!isPptPreviewSessionId(sessionId))
             return Promise.reject(new Error('Invalid PPT session'));
         return new Promise((resolve, reject) => {
             const requestId = randomUUID();
             const timer = setTimeout(() => this.fail(requestId, 'PPT preview query timed out'), 10000);
-            this.pending.set(requestId, { target, sessionId, timer, resolve, reject });
+            this.pending.set(requestId, {
+                target,
+                timer,
+                reject,
+                accept(result) {
+                    try {
+                        resolve(decode(result));
+                    }
+                    catch (error) {
+                        reject(error);
+                    }
+                },
+            });
             try {
-                target.postMessage({ type: 'ppt-preview-query', requestId, sessionId });
+                target.postMessage({
+                    type: 'ppt-preview-query',
+                    requestId,
+                    sessionId,
+                    ...(filePath !== undefined ? { filePath } : {}),
+                });
             }
             catch {
                 this.fail(requestId, 'PPT preview query connection closed');
@@ -107,17 +138,10 @@ export class MainPptPreviewQueryClient {
             return true;
         if (typeof result.error === 'string')
             this.fail(result.requestId, result.error);
-        else if (!Array.isArray(result.artifacts) ||
-            !result.artifacts.every((a) => a &&
-                typeof a === 'object' &&
-                a.sessionId === pending.sessionId &&
-                typeof a.artifactId === 'string')) {
-            this.fail(result.requestId, 'Invalid PPT preview query result');
-        }
         else {
             this.pending.delete(result.requestId);
             clearTimeout(pending.timer);
-            pending.resolve(result.artifacts);
+            pending.accept(result);
         }
         return true;
     }
@@ -143,7 +167,7 @@ export class MainPptPreviewQueryClient {
     }
 }
 
-/** Only a session list can cross this channel; there is no publication action payload. */
+/** Main can query session artifacts or check a single reference, never publish. */
 export class UtilityPptPreviewQueryServer {
     constructor(send) {
         this.send = send;
@@ -217,12 +241,31 @@ export class UtilityPptPreviewQueryServer {
         const reader = this.reader;
         if (!reader ||
             !isPptPreviewSessionId(request.sessionId) ||
-            Object.keys(request).some((k) => !['type', 'requestId', 'sessionId'].includes(k))) {
+            Object.keys(request).some((k) => !['type', 'requestId', 'sessionId', 'filePath'].includes(k))) {
             this.reply({
                 type: 'ppt-preview-query-result',
                 requestId,
                 error: 'Invalid or unavailable PPT preview query',
             });
+            return true;
+        }
+        if ('filePath' in request) {
+            const filePath = request.filePath;
+            const reply = (referenced) => {
+                if (this.reader === reader)
+                    this.reply({ type: 'ppt-preview-query-result', requestId, referenced });
+            };
+            if (!reader.hasUserFileReference ||
+                typeof filePath !== 'string' ||
+                filePath.length > 4096 ||
+                !/\.pptx$/iu.test(filePath)) {
+                reply(false);
+            }
+            else {
+                void reader
+                    .hasUserFileReference(request.sessionId, filePath)
+                    .then(reply, () => reply(false));
+            }
             return true;
         }
         void reader.listArtifacts(request.sessionId).then((artifacts) => {

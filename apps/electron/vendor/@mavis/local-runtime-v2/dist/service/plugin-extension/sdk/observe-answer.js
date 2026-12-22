@@ -1,3 +1,4 @@
+import { cloneIslandPlainJson, ISLAND_LIMITS } from '@mavis/shared/plugin-extension';
 /** Prefix of every refusal reason the permission gate gives the model (policy, hook, user). */
 export const DENIED_PREFIX = 'Permission denied';
 /**
@@ -42,5 +43,31 @@ export function answerFields(owned, turnStatus) {
         ...(owned.answer === undefined ? {} : truncateAnswer(owned.answer)),
         reason: owned.reason ?? TURN_STATUS_REASONS[String(turnStatus)] ?? 'error',
     };
+}
+/**
+ * What a `ui.message` hook answered, judged in the realm that ran it: nothing (no `props`) for
+ * `undefined`, `null` or an empty plain object; `{ props }` copied as plain JSON within the
+ * Island props budget; `{ invalid: true }` for anything else.
+ */
+export function uiMessageAnswer(value) {
+    if (value === undefined || value === null)
+        return undefined;
+    if (!isPlainMessageAnswer(value))
+        return { invalid: true };
+    const props = Object.hasOwn(value, 'props') ? value.props : undefined;
+    if (props === undefined)
+        return undefined;
+    if (typeof props !== 'object' || props === null || Array.isArray(props))
+        return { invalid: true };
+    const copy = cloneIslandPlainJson(props, ISLAND_LIMITS.maxPropsValues, ISLAND_LIMITS.maxPropsDepth, ISLAND_LIMITS.maxPropsChars);
+    return copy.ok ? { props: copy.value } : { invalid: true };
+}
+function isPlainMessageAnswer(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return false;
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== null && Object.getPrototypeOf(proto) !== null)
+        return false;
+    return Reflect.ownKeys(value).every((key) => key === 'props');
 }
 //# sourceMappingURL=observe-answer.js.map

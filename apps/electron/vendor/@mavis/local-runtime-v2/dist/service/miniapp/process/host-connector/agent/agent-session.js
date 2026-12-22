@@ -98,17 +98,19 @@ export function createHostAgentSession(input) {
             release?.();
         },
         /**
-         * Runs one `agent.*` request. `agent.run` / `agent.answer` follow a turn (admitted receipt,
-         * events, terminal); the others are short and mark dispatch so a quiesce drains them.
-         * Everything but `reply`, `models` and `agents` may wait for the user's grant, reported
-         * through `onWaiting`; those three only need the grant not to be denied and never wait.
+         * Runs one `agent.*` request. `agent.run` / `agent.answer` / `agent.sessionRun` follow a turn
+         * (admitted receipt, events, terminal); the others are short and mark dispatch so a quiesce
+         * drains them. Everything but `reply`, `models` and `agents` may wait for the user's grant,
+         * reported through `onWaiting`; those three only need the grant not to be denied and never
+         * wait.
          */
         async handle(frame, signal, markDispatched, onWaiting) {
             const request = decodeAgentRequest(frame.method, frame.params);
             const gateway = await admit(frame.id);
             if (!gateway)
                 return;
-            const attempts = grantAttempts(signal, onWaiting);
+            const detachSignal = input.detachSignalOf?.(frame.id);
+            const attempts = grantAttempts(detachSignal ? AbortSignal.any([signal, detachSignal]) : signal, onWaiting);
             if (isShortAgentRequest(request)) {
                 const caller = processCaller(identity);
                 await settleShortHostAgent({
@@ -153,7 +155,14 @@ export function createHostAgentSession(input) {
                 await respondError(frame.id, after);
                 return;
             }
-            await followHostAgentTurn(input, { id: frame.id, gateway, request, signal, attempts });
+            await followHostAgentTurn(input, {
+                id: frame.id,
+                gateway,
+                request,
+                signal,
+                ...(detachSignal ? { detachSignal } : {}),
+                attempts,
+            });
         },
     };
 }
@@ -253,7 +262,7 @@ async function observeHostAgent(input, observe) {
     const onEvent = (event) => {
         if (!open)
             return;
-        const projected = copyAgentRunEvent(event, true);
+        const projected = copyAgentRunEvent(event, 'observed');
         if (!projected)
             return;
         notifications =
@@ -412,26 +421,34 @@ function processCaller(identity) {
 async function runHostAgent(run) {
     let terminal = false;
     let notifications;
+    const { request } = run;
+    const kind = request.method === 'agent.sessionRun' ? 'session-run' : 'run';
     // The Gateway denies approvals of a run nobody listens to, so only an observing child gets one.
     const onEvent = (event) => {
         if (terminal)
             return;
-        const projected = copyAgentRunEvent(event);
+        const projected = copyAgentRunEvent(event, kind);
         if (!projected)
             return;
         notifications =
             run.notify({ v: 1, id: run.id, event: projected }, INTERACTION_EVENT_TYPES.has(projected.type)) ?? notifications;
     };
-    const options = {
-        signal: run.signal,
-        ...(run.request.observe ? { onEvent } : {}),
-    };
+    const options = { signal: run.signal, ...(request.observe ? { onEvent } : {}) };
     const caller = processCaller(run.identity);
     try {
-        const { request } = run;
-        const result = await run.attempts(() => request.method === 'agent.run'
-            ? run.gateway.run(caller, request.params, options)
-            : run.gateway.answer(caller, request.params, options));
+        const result = await run.attempts(() => {
+            switch (request.method) {
+                case 'agent.run':
+                    return run.gateway.run(caller, request.params, options);
+                case 'agent.answer':
+                    return run.gateway.answer(caller, request.params, options);
+                case 'agent.sessionRun':
+                    return run.gateway.sessionRun(caller, request.params, {
+                        ...options,
+                        ...(run.detachSignal ? { detachSignal: run.detachSignal } : {}),
+                    });
+            }
+        });
         return { v: 1, id: run.id, ok: true, result: projectAgentResult(result) };
     }
     catch (error) {

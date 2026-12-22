@@ -20,7 +20,11 @@ const CATEGORY_RANK = { attention: 0, error: 1, ended: 2, running: 3 };
  */
 export function renderTaskDelta(input) {
     const updates = new Map();
-    const rows = [...changedRows(input, updates), ...removedRows(input)];
+    const activeTasks = input.isDeletedSpaceTask
+        ? input.tasks.filter((task) => input.isDeletedSpaceTask(task.session.sessionId) !== true)
+        : input.tasks;
+    const effectiveInput = activeTasks === input.tasks ? input : { ...input, tasks: activeTasks };
+    const rows = [...changedRows(effectiveInput, updates), ...removedRows(effectiveInput, updates)];
     rows.sort((a, b) => CATEGORY_RANK[a.category] - CATEGORY_RANK[b.category] || b.at - a.at);
     const shown = rows.slice(0, MAX_TASK_ROWS);
     const counted = rows.slice(MAX_TASK_ROWS);
@@ -64,19 +68,28 @@ function changedRows(input, updates) {
     return rows;
 }
 /** A row for each delivered task the view no longer has: archived or deleted. */
-function removedRows(input) {
+function removedRows(input, updates) {
     if (input.partial)
         return [];
     const present = new Set(input.tasks.map(taskKey));
-    return [...(input.baseline ?? [])]
-        .filter(([key]) => key.startsWith(TASK_KEY) && !present.has(key))
-        .map(([key]) => ({
-        key,
-        fingerprint: null,
-        category: 'ended',
-        line: taskRemovedRow(key.slice(TASK_KEY.length)),
-        at: 0,
-    }));
+    const rows = [];
+    for (const [key] of input.baseline ?? []) {
+        if (!key.startsWith(TASK_KEY) || present.has(key))
+            continue;
+        const sessionId = key.slice(TASK_KEY.length);
+        if (input.isDeletedSpaceTask?.(sessionId) === true) {
+            updates.set(key, null);
+            continue;
+        }
+        rows.push({
+            key,
+            fingerprint: null,
+            category: 'ended',
+            line: taskRemovedRow(sessionId),
+            at: 0,
+        });
+    }
+    return rows;
 }
 function taskKey(task) {
     return `${TASK_KEY}${task.session.sessionId}`;

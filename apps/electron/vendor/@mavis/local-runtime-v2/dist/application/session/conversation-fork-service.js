@@ -1,4 +1,4 @@
-import { isConversationMutationEligibleSession, } from '../../service/session-system/index.js';
+import { isConversationMutationEligibleSession, isInvalidForkAssistantDisplayRow, } from '../../service/session-system/index.js';
 import { ForkServiceError, } from './conversation-fork-contracts.js';
 import { asRecoverableForkStage } from './conversation-fork-recovery.js';
 /**
@@ -192,7 +192,9 @@ export class ForkService {
     }
     async probeDisplayAssets(context) {
         const { request } = context.progress.manifest;
-        const throughMessageId = context.boundary.assistant.msg_id ?? request.assistantDisplayMessageId;
+        const throughMessageId = context.boundary.throughDisplayMessageId ??
+            context.boundary.assistant.msg_id ??
+            request.assistantDisplayMessageId;
         const displayProbe = request.sidePresentation ? undefined : this.deps.display.probePrefix;
         if (displayProbe) {
             const displayOwned = await displayProbe({
@@ -616,18 +618,20 @@ function canonicalHistoryBoundaryInput(boundary) {
     if (boundary.sideHistoryMessageId) {
         return { throughMessageId: boundary.sideHistoryMessageId };
     }
+    const generation = boundary.targetGeneration !== undefined ? { targetGeneration: boundary.targetGeneration } : {};
     if (boundary.assistantCanonicalMessageId) {
-        return { throughAssistantMessageId: boundary.assistantCanonicalMessageId };
+        return { ...generation, throughAssistantMessageId: boundary.assistantCanonicalMessageId };
     }
     if (boundary.beforeUserMessageId) {
-        return { beforeUserMessageId: boundary.beforeUserMessageId };
+        return { ...generation, beforeUserMessageId: boundary.beforeUserMessageId };
     }
-    return {};
+    return generation;
 }
 function hasCanonicalForkBoundary(boundary) {
-    return Boolean(boundary.sideHistoryMessageId ??
-        boundary.assistantCanonicalMessageId ??
-        boundary.beforeUserMessageId);
+    return (boundary.targetGeneration !== undefined ||
+        Boolean(boundary.sideHistoryMessageId ??
+            boundary.assistantCanonicalMessageId ??
+            boundary.beforeUserMessageId));
 }
 function isHistoricalCanonicalForkBoundary(boundary) {
     return !boundary.isLatestConversationMessage && hasCanonicalForkBoundary(boundary);
@@ -643,8 +647,9 @@ function hasForkOrigin(messages, sourceSessionId) {
         message.forkOrigin?.sourceSessionId === sourceSessionId);
 }
 function displayPrefixMessageIds(boundary) {
+    const throughIndex = boundary.throughDisplayIndex ?? boundary.assistantIndex;
     return boundary.messages
-        .slice(0, boundary.assistantIndex + 1)
+        .slice(0, throughIndex + 1)
         .flatMap((message) => (message.msg_id ? [message.msg_id] : []));
 }
 function displayCopyInput(context) {
@@ -652,7 +657,9 @@ function displayCopyInput(context) {
     return {
         sourceSessionId: context.source.sessionId,
         targetSessionId: context.child.sessionId,
-        throughMessageId: context.boundary.assistant.msg_id ?? request.assistantDisplayMessageId,
+        throughMessageId: context.boundary.throughDisplayMessageId ??
+            context.boundary.assistant.msg_id ??
+            request.assistantDisplayMessageId,
     };
 }
 function resolveChildTitle(request, suggestedTitle) {
@@ -720,10 +727,10 @@ async function probeAssetsBestEffort(probe, targetSessionId, assets) {
     }
 }
 function isUnsettled(message) {
-    return (message.source === 'optimistic' || message.source === 'streaming' || message.source === 'error');
+    return message.source === 'streaming' || isInvalidForkAssistantDisplayRow(message);
 }
 function isInvalidForkAssistant(message) {
-    return message.source === 'optimistic' || message.source === 'error';
+    return isInvalidForkAssistantDisplayRow(message);
 }
 function sameRequest(left, right) {
     return (left.operationId === right.operationId &&
@@ -739,7 +746,9 @@ function sameAssistantSelector(persisted, requested) {
     return requested === undefined || persisted === requested;
 }
 function resolveForkRequest(request, boundary) {
-    const assistantDisplayMessageId = boundary.assistant.msg_id;
+    const assistantDisplayMessageId = request.assistantDisplayMessageId ??
+        boundary.throughDisplayMessageId ??
+        boundary.assistant.msg_id;
     if (!assistantDisplayMessageId) {
         throw new ForkServiceError('assistant-not-found', 'Fork recovery assistant message identity is missing');
     }

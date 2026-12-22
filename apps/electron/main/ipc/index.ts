@@ -41,6 +41,7 @@ import { setupShareLinkIPC } from "./shareLink.ipc";
 import { setupMcodeToolsAssetsIPC, createSpacePreviewStaging } from "./mcodeToolsAssets.ipc";
 import { setupEmbeddedBrowserIPC } from "./embeddedBrowser.ipc";
 import { setupBrowserWebviewIPC } from "./browserWebview.ipc.js";
+import { setupGenUiSandboxIPC } from "./genUiSandbox.ipc.js";
 import { setupBrowserTelemetryIPC } from "./browserTelemetry.ipc.js";
 import { setupUiMetricsIPC } from "./uiMetrics.ipc.js";
 import { setupMiniAppIPC } from "./miniApp.ipc";
@@ -57,6 +58,7 @@ import { setupBrowserHistoryIPC } from "./browserHistory.ipc";
 import { setupFileIPC } from "./file.ipc";
 import { setupDevToolsIPC } from "./devtools.ipc";
 import { setupRemoteControlBridgeIPC } from "../modules/remote-control-bridge/ipc";
+import { setupComputeConnectorIPC } from "../modules/compute-connector/ipc";
 import { configureOSSSharedAuthSession } from "../modules/oss";
 import { setupFeedbackLogQueue } from "../modules/diagnostics/feedback-log-queue";
 import { refreshSharedRuntimeProjection, projectSharedAccessTokenLeaseToRuntime } from "../modules/auth/runtime-projection";
@@ -212,6 +214,7 @@ export async function setupAllIPC(options) {
         onAccessTokenInvalidated: resyncSharedRuntimeProjection,
     });
     let documentPreview;
+    let computeConnector;
     let htmlThumbnail;
     let disposePptQueries;
     let disposePptEditing;
@@ -224,6 +227,7 @@ export async function setupAllIPC(options) {
     let disposeMiniAppSpeech;
     let disposeMiniAppPopoutChecklist;
     let disposeBrowserWebview;
+    let disposeGenUiSandbox;
     let disposeBrowserTelemetry;
     let disposeBrowserHistory;
     let disposeUiMetrics;
@@ -250,6 +254,7 @@ export async function setupAllIPC(options) {
         setupPPTPreviewIPC();
         setupEmbeddedBrowserIPC();
         disposeBrowserWebview = setupBrowserWebviewIPC();
+        disposeGenUiSandbox = setupGenUiSandboxIPC();
         disposeBrowserTelemetry = setupBrowserTelemetryIPC();
         disposeUiMetrics = setupUiMetricsIPC();
         disposePptQueries = setupPptPreviewQueryIPC();
@@ -266,6 +271,15 @@ export async function setupAllIPC(options) {
         setupBrowserProfileImportIPC();
         disposeBrowserHistory = setupBrowserHistoryIPC();
         await setupRemoteControlBridgeIPC();
+        try {
+            computeConnector = await setupComputeConnectorIPC({
+                sharedAuthSession: options.sharedAuthSession,
+                appVersion: options.appVersion,
+            });
+        }
+        catch (connectorErr) {
+            console.warn('[IPC] compute-connector initialization failed, degrading gracefully:', connectorErr);
+        }
     }
     catch (setupError) {
         disposePluginAppearance();
@@ -280,6 +294,7 @@ export async function setupAllIPC(options) {
         disposeMiniAppTool?.();
         disposeMiniAppSpeech?.();
         disposeMiniAppPopoutChecklist?.();
+        disposeGenUiSandbox?.();
         disposeBrowserWebview?.();
         disposeBrowserTelemetry?.();
         disposeBrowserHistory?.();
@@ -290,6 +305,7 @@ export async function setupAllIPC(options) {
         try {
             await Promise.all([
                 ...(documentPreview ? [documentPreview.shutdown()] : []),
+                ...(computeConnector ? [computeConnector.shutdown()] : []),
                 ...(htmlThumbnail ? [htmlThumbnail.shutdown()] : []),
                 sshProjects.shutdown(),
                 spacePreviews.dispose(),
@@ -315,11 +331,13 @@ export async function setupAllIPC(options) {
         disposeMiniAppTool?.();
         disposeMiniAppSpeech?.();
         disposeMiniAppPopoutChecklist?.();
+        disposeGenUiSandbox?.();
         disposeBrowserWebview?.();
         disposeBrowserTelemetry?.();
         disposeBrowserHistory?.();
         disposeUiMetrics?.();
         disposeModelMenuPopup();
+        await computeConnector?.shutdown();
         disposeFeedbackLogQueue();
         disposeOSSSharedAuth();
         await htmlThumbnail?.shutdown();

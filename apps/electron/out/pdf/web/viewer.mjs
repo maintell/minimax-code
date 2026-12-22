@@ -20,6 +20,8 @@
  * JavaScript code in this page
  */
 
+import { scrollGridMatchIntoView } from "../build/pdf-text-grid.mjs";
+
 /******/ var __webpack_modules__ = ({
 
 /***/ 9306:
@@ -10777,6 +10779,7 @@ function getOriginalIndex(diffs, pos, len) {
 }
 class PDFFindController {
   #state = null;
+  #pausedExtraction = null;
   #updateMatchesCountOnProgress = true;
   #visitedPagesCount = 0;
   constructor({
@@ -10881,6 +10884,9 @@ class PDFFindController {
       return;
     }
     this._scrollMatches = false;
+    if (scrollGridMatchIntoView(element, MATCH_SCROLL_OFFSET_LEFT, MATCH_SCROLL_OFFSET_TOP)) {
+      return;
+    }
     const spot = {
       top: MATCH_SCROLL_OFFSET_TOP,
       left: selectedLeft + MATCH_SCROLL_OFFSET_LEFT
@@ -10888,6 +10894,8 @@ class PDFFindController {
     (0,ui_utils.scrollIntoView)(element, spot, true);
   }
   #reset() {
+    this.#pausedExtraction?.resolve();
+    this.#pausedExtraction = null;
     this._highlightMatches = false;
     this._scrollMatches = false;
     this._pdfDocument = null;
@@ -11075,9 +11083,12 @@ class PDFFindController {
     }
   }
   #extractText() {
+    this.#pausedExtraction?.resolve();
+    this.#pausedExtraction = null;
     if (this._extractTextPromises.length > 0) {
       return;
     }
+    const document = this._pdfDocument;
     let deferred = Promise.resolve();
     const textOptions = {
       disableNormalization: true
@@ -11088,8 +11099,15 @@ class PDFFindController {
         resolve
       } = Promise.withResolvers();
       this._extractTextPromises[i] = promise;
-      deferred = deferred.then(() => {
-        return this._pdfDocument.getPage(i + 1).then(pdfPage => pdfPage.getTextContent(textOptions)).then(textContent => {
+      // Mavis: pause between pages when the find bar closes. Keep the
+      // existing promises so that reopening does not start a second scan.
+      deferred = deferred.then(async () => {
+        while (this.#pausedExtraction && document === this._pdfDocument) {
+          await this.#pausedExtraction.promise;
+        }
+        if (document !== this._pdfDocument) return;
+        return document.getPage(i + 1).then(pdfPage => pdfPage.getTextContent(textOptions)).then(textContent => {
+          if (document !== this._pdfDocument) return;
           const strBuf = [];
           for (const textItem of textContent.items) {
             strBuf.push(textItem.str);
@@ -11100,6 +11118,7 @@ class PDFFindController {
           [this._pageContents[i], this._pageDiffs[i], this._hasDiacritics[i]] = normalize(strBuf.join(""));
           resolve();
         }, reason => {
+          if (document !== this._pdfDocument) return;
           console.error(`Unable to get text content for page ${i + 1}`, reason);
           this._pageContents[i] = "";
           this._pageDiffs[i] = null;
@@ -11148,7 +11167,7 @@ class PDFFindController {
         this._pendingFindMatches.add(i);
         this._extractTextPromises[i].then(() => {
           this._pendingFindMatches.delete(i);
-          this.#calculateMatch(i);
+          if (!this.#pausedExtraction) this.#calculateMatch(i);
         });
       }
     }
@@ -11246,7 +11265,11 @@ class PDFFindController {
         clearTimeout(this._findTimeout);
         this._findTimeout = null;
       }
-      if (this._resumePageIdx) {
+      if (this._pageContents.length < this._extractTextPromises.length) {
+        this.#pausedExtraction ??= Promise.withResolvers();
+        this._dirtyMatch = true;
+      }
+      if (this._resumePageIdx !== null) {
         this._resumePageIdx = null;
         this._dirtyMatch = true;
       }
@@ -17667,6 +17690,12 @@ class StructTreeLayerBuilder {
 
 class TextAccessibilityManager {
   #enabled = false;
+  #ordered = false;
+  #ensureTextOrder() {
+    if (this.#ordered) return;
+    this.#textChildren.sort(TextAccessibilityManager.#compareElementPositions);
+    this.#ordered = true;
+  }
   #textChildren = null;
   #textNodes = new Map();
   #waitingElements = new Map();
@@ -17707,7 +17736,12 @@ class TextAccessibilityManager {
     }
     this.#enabled = true;
     this.#textChildren = this.#textChildren.slice();
-    this.#textChildren.sort(TextAccessibilityManager.#compareElementPositions);
+    // Mavis: only aria-owns placement needs geometric order. Avoid forcing
+    // layout and measuring a dense page with no annotation to associate.
+    this.#ordered = false;
+    if (this.#textChildren.length < 2048 || this.#textNodes.size > 0) {
+      this.#ensureTextOrder();
+    }
     if (this.#textNodes.size > 0) {
       const textChildren = this.#textChildren;
       for (const [id, nodeIndex] of this.#textNodes) {
@@ -17786,6 +17820,7 @@ class TextAccessibilityManager {
     if (!children || children.length === 0) {
       return null;
     }
+    this.#ensureTextOrder();
     const index = (0,_ui_utils_js__WEBPACK_IMPORTED_MODULE_2__.binarySearchFirstItem)(children, node => TextAccessibilityManager.#compareElementPositions(element, node) < 0);
     const nodeIndex = Math.max(0, index - 1);
     const child = children[nodeIndex];

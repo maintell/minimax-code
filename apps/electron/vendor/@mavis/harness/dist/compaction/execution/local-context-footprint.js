@@ -1,7 +1,37 @@
 import { Buffer } from 'node:buffer';
-import { projectAgentMessagesForModel } from '@mavis/agent-core/pi-turn-runner';
+import { hasExternalRequestMediaRefs, projectAgentMessagesForModel, } from '@mavis/agent-core/pi-turn-runner';
 import { countProjectedReplayMessages, createDefaultTokenEstimator, } from '@mavis/context-manager';
 import { readCachedElementJsonBytes, readCachedSystemPromptJsonBytes, readCachedToolsSerialization, } from './footprint-serialization-cache.js';
+// Representative wire length of `mm_file://<file_id>` once the File API patcher replaces inline base64.
+const EXTERNALIZED_MEDIA_REF_STUB = 'mm_file://00000000000000000000000000000000';
+function projectExternalizedMediaWireStubs(messages) {
+    let anyChanged = false;
+    const next = messages.map((message) => {
+        const content = message.content;
+        if (!Array.isArray(content))
+            return message;
+        let msgChanged = false;
+        const nextBlocks = content.map((block) => {
+            if (!block ||
+                typeof block !== 'object' ||
+                block.type !== 'image' ||
+                typeof block.data !== 'string' ||
+                block.data.length <= EXTERNALIZED_MEDIA_REF_STUB.length) {
+                return block;
+            }
+            msgChanged = true;
+            return {
+                ...block,
+                data: EXTERNALIZED_MEDIA_REF_STUB,
+            };
+        });
+        if (!msgChanged)
+            return message;
+        anyChanged = true;
+        return { ...message, content: nextBlocks };
+    });
+    return anyChanged ? next : messages;
+}
 /**
  * `measurePair()` measures both sides with `measureFresh()` and never consults a usage
  * anchor, so a paired footprint is a local estimate by construction - even for a measurer
@@ -48,7 +78,9 @@ export function createLocalContextFootprintMeasurer(options) {
      * anchored branch is exactly how the trigger and the donut drifted apart.
      */
     const countProjected = (projected) => countProjectedReplayMessages(projected, options.model);
-    const serializedBytesOf = (projected) => envelopeBytes + serializedJsonArrayBytes(projected, FOOTPRINT_SERIALIZE_ERROR);
+    const externalizesMedia = hasExternalRequestMediaRefs(options.model);
+    const serializedBytesOf = (projected) => envelopeBytes +
+        serializedJsonArrayBytes(externalizesMedia ? projectExternalizedMediaWireStubs(projected) : projected, FOOTPRINT_SERIALIZE_ERROR);
     const measureSerializedBytes = (messages) => {
         const serializedBytes = serializedBytesOf(projectForModel(messages));
         validateFootprint(0, serializedBytes);

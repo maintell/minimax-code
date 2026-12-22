@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { COMMAND_TEXT_MAX } from '@mavis/shared/plugin-extension';
 import { isExtensionErrorCode, ExtensionError } from '../../sdk/diagnostics.js';
+import { uiMessageAnswer } from '../../sdk/observe-answer.js';
 import { callAllowed, writeAttribution } from '../protocol.js';
 import { isPlainObject } from '../../contracts.js';
 import { deepFreeze } from '../render/tree-guard.js';
@@ -79,6 +80,7 @@ export class RealmRuntime {
     load(message) {
         writeAttribution(this.attribution, message.realmNo, -1);
         try {
+            const isTestIsland = this.options.testModIslands?.get(message.pluginId);
             const realm = new Realm({
                 realmNo: message.realmNo,
                 pluginId: message.pluginId,
@@ -91,6 +93,7 @@ export class RealmRuntime {
                     this.port.postMessage({ t: 'console', realmKey: message.realmKey, level, text });
                 },
                 ...(this.options.modules ? { modules: this.options.modules } : {}),
+                ...(isTestIsland ? { isTestIsland } : {}),
             });
             const base = {
                 key: message.realmKey,
@@ -202,22 +205,38 @@ export class RealmRuntime {
     finish(call, wire, value) {
         const reads = [...call.live.reads];
         if (wire.kind !== 'render' || wire.renderSeq === undefined) {
+            if (this.hookSlot(call, wire) === 'ui.message') {
+                const message = uiMessageAnswer(value);
+                return message === undefined ? { ok: true, reads } : { ok: true, reads, message };
+            }
             const answer = this.answerOf(call, wire, value);
             return answer === undefined ? { ok: true, reads } : { ok: true, reads, value: answer };
         }
-        const { tree, own, limitExceeded } = call.entry.realm.serialize(value, {
+        const { tree, own, ownIslands, limitExceeded } = call.entry.realm.serialize(value, {
             renderSeq: wire.renderSeq,
             sessionId: wire.sessionId,
             ...(wire.allowOwnWireHandles ? { allowOwnWireHandles: true } : {}),
         }, wire.limits, wire.svgScene);
-        return { ok: true, tree, own, reads, ...(limitExceeded ? { limitExceeded } : {}) };
+        return {
+            ok: true,
+            tree,
+            own,
+            ...(ownIslands.length > 0 ? { ownIslands } : {}),
+            reads,
+            ...(limitExceeded ? { limitExceeded } : {}),
+        };
     }
-    /** Only a `command.run` hook answers; every other action's return value is dropped. */
-    answerOf(call, wire, value) {
+    /** The event or site of the hook an Invocation runs; `undefined` for a callback. */
+    hookSlot(call, wire) {
         const { target } = wire;
-        if (target.type !== 'hook')
-            return undefined;
-        if (call.entry.realm.hooks[target.index]?.slot !== 'command.run')
+        return target.type === 'hook' ? call.entry.realm.hooks[target.index]?.slot : undefined;
+    }
+    /**
+     * Only a `command.run` hook answers here (a `ui.message` one answers `message`); every other
+     * action's return value is dropped.
+     */
+    answerOf(call, wire, value) {
+        if (this.hookSlot(call, wire) !== 'command.run')
             return undefined;
         return commandAnswer(value);
     }

@@ -15,7 +15,7 @@ import { AgentHistoryOperationIdentityError } from './history/history-operation-
 import { AgentTerminalConfirmationError, TurnCommitPipeline, commitHostFailedTerminal, } from './events/turn-commit-pipeline.js';
 import { AgentHostSessionReadError } from './preparation/session-read.js';
 import { AgentEventAssociationError, AgentExecutionSnapshotNotFoundError, TurnPreflight, observeAgentTurnSetupStage, } from './preparation/turn-preflight.js';
-import { exactPluginMcpToolOwners, filterCanvasHostBindings, pluginMcpRuleSubjectsInput, } from './assembly/local-turn-plugin-capabilities.js';
+import { exactPluginMcpToolOwners, pluginMcpRuleSubjectsInput, } from './assembly/local-turn-plugin-capabilities.js';
 import { LocalPluginHooks } from './assembly/local-turn-plugin-hooks.js';
 import { preemptionObserverOption } from './execution/user-steering-preemption.js';
 import { continuationHintOf } from './turn-yield/continuation-hint.js';
@@ -90,6 +90,9 @@ export class LocalAgentHost {
                 : {}),
             ...(dependencies.resolvePluginHookRuntimeContext
                 ? { resolvePluginHookRuntimeContext: dependencies.resolvePluginHookRuntimeContext }
+                : {}),
+            ...(dependencies.turnRuntimeFacts
+                ? { turnRuntimeFacts: dependencies.turnRuntimeFacts }
                 : {}),
             pluginHooks: this.pluginHooks,
             ...(dependencies.compaction ? { compaction: dependencies.compaction } : {}),
@@ -252,7 +255,7 @@ export class LocalAgentHost {
                 turnId: acceptedInput.lease.turnId,
             });
             try {
-                return await this.compactionExecutor.compact(acceptedInput, filterCanvasHostBindings(capabilityLease?.capabilities, 'none'));
+                return await this.compactionExecutor.compact(acceptedInput, capabilityLease?.capabilities);
             }
             finally {
                 capabilityLease?.release();

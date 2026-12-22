@@ -1,4 +1,5 @@
-import { MergeRequestError } from '../contracts.js';
+import { MergeRequestError, } from '../contracts.js';
+import { decodeFileContentBytes, MAX_MR_FILE_CONTENT_BYTES } from '../code-host/adapter.js';
 import { commitExists, countCommits, gitFailureMessage, pushRemote, runGit, } from './git-command.js';
 /** Commits the create form lists, newest first. */
 export const COMMIT_LIST_LIMIT = 20;
@@ -24,6 +25,30 @@ export class LocalBranches {
             this.commitsSince(workspaceDir, remote, targetBranch),
         ]);
         return { needsPush, commits };
+    }
+    /**
+     * Reads a file at `headSha` from the local git object store when the commit
+     * exists locally. Returns undefined when the commit is absent locally so the
+     * caller can fall back to the code host CLI.
+     */
+    async readFileAtCommit(workspaceDir, headSha, path) {
+        if (!(await commitExists(this.git, workspaceDir, headSha)))
+            return undefined;
+        const spec = `${headSha}:${path}`;
+        const sizeResult = await runGit(this.git, ['cat-file', '-s', spec], workspaceDir);
+        if (sizeResult.code !== 0) {
+            throw new MergeRequestError('MERGE_REQUEST_NOT_FOUND', 'File not found at this commit');
+        }
+        const size = Number(sizeResult.stdout.trim());
+        if (Number.isFinite(size) && size > MAX_MR_FILE_CONTENT_BYTES) {
+            return { tooLarge: true, binary: false };
+        }
+        const blob = await runGit(this.git, ['cat-file', 'blob', spec], workspaceDir);
+        if (blob.code !== 0) {
+            throw new MergeRequestError('MERGE_REQUEST_NOT_FOUND', 'File not found at this commit');
+        }
+        const bytes = blob.stdoutBytes ?? new Uint8Array(Buffer.from(blob.stdout, 'utf8'));
+        return decodeFileContentBytes(bytes);
     }
     async needsPush(workspaceDir, branch) {
         return this.lacksCommits(workspaceDir, await pushRemote(this.git, workspaceDir, branch), branch);

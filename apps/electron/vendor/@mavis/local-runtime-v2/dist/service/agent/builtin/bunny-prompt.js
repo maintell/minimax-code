@@ -34,8 +34,15 @@ const VERDICT_GATE_BLOCK = /\{if verdict_gate\}(\n[\s\S]*?)\{end verdict_gate\}\
 function renderBunnyVerdictGateSections(template, verdictGate) {
     return template.replace(VERDICT_GATE_BLOCK, (_block, text) => (verdictGate ? text : ''));
 }
+const ZH_LOCALE_BLOCK = /\{if zh_locale\}([\s\S]*?)\{end zh_locale\}/gu;
+const NON_ZH_LOCALE_BLOCK = /\{if non_zh_locale\}([\s\S]*?)\{end non_zh_locale\}/gu;
+function renderBunnyLocaleSections(template, nonZhLocale) {
+    return template
+        .replace(ZH_LOCALE_BLOCK, (_block, text) => (nonZhLocale ? '' : text))
+        .replace(NON_ZH_LOCALE_BLOCK, (_block, text) => (nonZhLocale ? text : ''));
+}
 function renderBunnySections(template, input) {
-    return renderBunnyVerdictGateSections(renderBunnyMemorySections(renderBunnyHelperAgentSections(template, input.bunnyHelperAgents === true), input.bunnyMemory === true), input.bunnyVerdictGate === true);
+    return renderBunnyLocaleSections(renderBunnyVerdictGateSections(renderBunnyMemorySections(renderBunnyHelperAgentSections(template, input.bunnyHelperAgents === true), input.bunnyMemory === true), input.bunnyVerdictGate === true), input.bunnyNonZhLocale === true);
 }
 async function readOptionalFile(path) {
     try {

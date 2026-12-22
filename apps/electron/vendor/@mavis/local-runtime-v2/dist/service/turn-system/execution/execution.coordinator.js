@@ -91,6 +91,10 @@ async function prepareTurnStart(options, turn, request) {
                 turnId: turn.turnId,
                 turnSequence: turn.acceptedSequence,
                 source: request.provenance.source,
+                ...(request.provenance.sourceContext
+                    ? { sourceContext: request.provenance.sourceContext }
+                    : {}),
+                ...(request.immediateSendBatch ? { immediateSendBatch: request.immediateSendBatch } : {}),
                 signal: turn.signal,
             }),
             cancelled,

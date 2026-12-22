@@ -5,6 +5,9 @@ export * from './public.js';
 // agent.md without deep-importing storage internals.
 export { PRIMARY_AGENT_NAME } from './domain/names.js';
 export { AgentConfigError } from './storage/canonical-agent-config.js';
+// The Follow tier marker, so consumers outside this service read the same literal
+// the codec validates instead of deep-importing storage or repeating the string.
+export { AGENT_MODEL_MODE_FOLLOW } from './storage/agent-model-mode.js';
 export { createRuntimeAgentComposition, } from './composition.js';
 export { LocalPromptSnapshotSource } from './prompt-snapshot-source.js';
 export { redactedAgentRef, redactedErrorFacts } from './diagnostics.js';

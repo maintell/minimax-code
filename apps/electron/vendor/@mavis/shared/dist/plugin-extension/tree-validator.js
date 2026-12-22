@@ -4,9 +4,10 @@
  * closed-set values that render as nothing when unknown (icons, hover tone and display) become
  * `undefined` instead of failing the subtree. The cleaned value is a copy; the input is untouched.
  */
-import { SVG_SIZE_MAX, SVG_SOURCE_MAX } from './catalog.js';
+import { ISLAND_SIZE_MAX, SVG_SIZE_MAX, SVG_SOURCE_MAX } from './catalog.js';
+import { cloneIslandPlainJson, ISLAND_LIMITS } from './island-limits.js';
 import { LINK_HREF_MAX_LENGTH } from './link-href.js';
-import { BOX_ALIGNS, BOX_DIRECTIONS, BOX_JUSTIFIES, BUTTON_ROLES, BUTTON_VARIANTS, HOVER_DISPLAYS, ICON_NAMES, isColorValue, isPercentWidth, RADIUS_TOKENS, SIZE_TOKENS, SPACING_TOKENS, TONE_TOKENS, WEIGHT_TOKENS, } from './tokens.js';
+import { ALIGN_SELF_VALUES, BOX_ALIGNS, BOX_DIRECTIONS, BOX_JUSTIFIES, BUTTON_ROLES, BUTTON_VARIANTS, DIMENSION_MAX, DISPLAY_VALUES, HOVER_DISPLAYS, ICON_NAMES, isColorValue, isDimensionValue, isOffsetValue, isPercentWidth, isPortalValue, POSITION_VALUES, RADIUS_TOKENS, SIZE_TOKENS, SPACING_TOKENS, TONE_TOKENS, VISIBILITY_VALUES, WEIGHT_TOKENS, Z_INDEX_MAX, } from './tokens.js';
 import { checkRenderTreeLimits } from './tree-limits.js';
 import { TREE_LIMITS } from './tree.js';
 const KEY_MAX_LENGTH = 256;
@@ -117,6 +118,59 @@ const colorValue = (value, path) => isColorValue(value)
     : fail(path, `Expected one of ${TONE_TOKENS.join(' | ')} or a hex color`);
 /** A whole percentage from `"1%"` to `"100%"`. */
 const percentWidth = (value, path) => isPercentWidth(value) ? ok(value) : fail(path, 'Expected a percentage from 1% to 100%');
+/** A string with at least one character, at most `max` long. */
+const nonEmpty = (max) => (value, path) => {
+    if (typeof value !== 'string')
+        return fail(path, 'Expected a string');
+    if (value.length > max)
+        return fail(path, `String longer than ${max}`, 'too_big', false);
+    return value.length === 0 ? fail(path, 'Empty string', 'too_small', false) : ok(value);
+};
+/** `Island.width` / `Island.height`: `0..ISLAND_SIZE_MAX` character cells or a percentage. */
+const islandSize = (value, path) => {
+    if (typeof value === 'string')
+        return percentWidth(value, path);
+    if (typeof value !== 'number')
+        return fail(path, 'Expected a number or a percentage');
+    return Number.isFinite(value) && value >= 0 && value <= ISLAND_SIZE_MAX
+        ? ok(value)
+        : fail(path, `Expected a size from 0 to ${ISLAND_SIZE_MAX}`, 'too_big', false);
+};
+/**
+ * `Island.props`: a plain JSON object within the Island props budget. The validated value is the
+ * plain copy, read once, never the caller's object (which may carry getters).
+ */
+const islandProps = (value, path) => {
+    if (!isRecord(value))
+        return fail(path, 'Expected an object');
+    const copy = cloneIslandPlainJson(value, ISLAND_LIMITS.maxPropsValues, ISLAND_LIMITS.maxPropsDepth, ISLAND_LIMITS.maxPropsChars);
+    return copy.ok
+        ? ok(copy.value)
+        : fail(path, `Island props exceed limits: ${copy.violation.kind}`, 'custom', false);
+};
+/** `Island.incarnation`: a positive safe integer the host issued. */
+const incarnation = (value, path) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
+    ? ok(value)
+    : fail(path, 'Expected a positive safe integer', 'invalid_type', false);
+/** Finite opacity in `[0, 1]`. */
+const opacityValue = (value, path) => {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return fail(path, 'Expected a finite number');
+    }
+    if (value < 0)
+        return fail(path, 'Number smaller than 0', 'too_small', false);
+    return value > 1 ? fail(path, 'Number greater than 1', 'too_big', false) : ok(value);
+};
+/** `portal`: boolean or `'site'`. */
+const portalValue = (value, path) => isPortalValue(value) ? ok(value) : fail(path, 'Expected a boolean or "site"');
+/** Non-Svg dimension: finite number in `[0, DIMENSION_MAX]` or a whole percentage from 1% to 100%. */
+const dimensionValue = (value, path) => isDimensionValue(value)
+    ? ok(value)
+    : fail(path, `Expected a number from 0 to ${DIMENSION_MAX} or a percentage from 1% to 100%`);
+/** Position offset: finite number in `[-DIMENSION_MAX, DIMENSION_MAX]` or a signed whole percentage. */
+const offsetValue = (value, path) => isOffsetValue(value)
+    ? ok(value)
+    : fail(path, `Expected a number from -${DIMENSION_MAX} to ${DIMENSION_MAX} or a signed percentage from -100% to 100%`);
 /** `Svg.width`: a `percentWidth` string, else `svgSize` pixels. */
 const svgWidth = (value, path) => typeof value === 'string' ? percentWidth(value, path) : svgSize(value, path);
 const handle = (value, path) => {
@@ -182,6 +236,55 @@ function elementFields(limits, node) {
     const size = optional(oneOf(SIZE_TOKENS));
     const flag = optional(boolean);
     const callback = optional(handle);
+    const dimension = optional(dimensionValue);
+    const offset = optional(offsetValue);
+    const baseHoverFields = {
+        display: lenient(oneOf(HOVER_DISPLAYS)),
+        visibility: lenient(oneOf(VISIBILITY_VALUES)),
+        opacity: optional(opacityValue),
+        scope: shortText,
+    };
+    const baseHover = optional(object(baseHoverFields));
+    const boxHover = optional(object({
+        ...baseHoverFields,
+        background: lenient(colorValue),
+        border: flag,
+    }));
+    const textHover = optional(object({
+        ...baseHoverFields,
+        tone: lenient(colorValue),
+        background: lenient(colorValue),
+    }));
+    const commonLayoutFields = {
+        display: optional(oneOf(DISPLAY_VALUES)),
+        visibility: optional(oneOf(VISIBILITY_VALUES)),
+        opacity: optional(opacityValue),
+        position: optional(oneOf(POSITION_VALUES)),
+        top: offset,
+        right: offset,
+        bottom: offset,
+        left: offset,
+        zIndex: optional(integer(0, Z_INDEX_MAX)),
+        portal: optional(portalValue),
+        minWidth: dimension,
+        maxWidth: dimension,
+        minHeight: dimension,
+        maxHeight: dimension,
+        grow: flag,
+        shrink: flag,
+        alignSelf: optional(oneOf(ALIGN_SELF_VALUES)),
+        margin: spacing,
+        marginX: spacing,
+        marginY: spacing,
+        marginTop: spacing,
+        marginRight: spacing,
+        marginBottom: spacing,
+        marginLeft: spacing,
+    };
+    const commonDimensions = {
+        width: dimension,
+        height: dimension,
+    };
     const element = (type, props, children) => object({
         type: literal(type),
         key: optional(string(KEY_MAX_LENGTH)),
@@ -196,20 +299,16 @@ function elementFields(limits, node) {
             align: optional(oneOf(BOX_ALIGNS)),
             justify: optional(oneOf(BOX_JUSTIFIES)),
             wrap: flag,
-            grow: flag,
             border: flag,
             radius: optional(oneOf(RADIUS_TOKENS)),
             background: color,
-            hover: optional(object({
-                background: lenient(oneOf(TONE_TOKENS)),
-                display: lenient(oneOf(HOVER_DISPLAYS)),
-            })),
+            hover: boxHover,
             scope: shortText,
-            width: optional(percentWidth),
-            shrink: flag,
             scrollX: flag,
             paddingX: spacing,
             paddingY: spacing,
+            ...commonLayoutFields,
+            ...commonDimensions,
         }, node),
         Text: element('Text', {
             size,
@@ -220,10 +319,32 @@ function elementFields(limits, node) {
             mono: flag,
             tabular: flag,
             maxLines: optional(integer(1, 100)),
+            hover: textHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
         }, text),
-        Markdown: element('Markdown', { text, dim: flag }),
-        Code: element('Code', { source: text, language: shortText, wrap: flag }),
-        Tag: element('Tag', { label: text, tone }),
+        Markdown: element('Markdown', {
+            text,
+            dim: flag,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
+        }),
+        Code: element('Code', {
+            source: text,
+            language: shortText,
+            wrap: flag,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
+        }),
+        Tag: element('Tag', {
+            label: text,
+            tone,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
+        }),
         Button: element('Button', {
             label: text,
             tone,
@@ -233,6 +354,9 @@ function elementFields(limits, node) {
             variant: optional(oneOf(BUTTON_VARIANTS)),
             role: optional(oneOf(BUTTON_ROLES)),
             onPress: callback,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
         }),
         Input: element('Input', {
             value: optionalText,
@@ -242,28 +366,73 @@ function elementFields(limits, node) {
             submitLabel: optional(nonBlank(64)),
             onInput: callback,
             onSubmit: callback,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
         }),
         Select: element('Select', {
             value: optionalText,
             options: array(object({ value: text, label: text })),
             label: optionalText,
             onSelect: callback,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
         }),
-        Switch: element('Switch', { checked: boolean, label: optionalText, onChange: callback }),
-        Spinner: element('Spinner', { label: optionalText }),
+        Switch: element('Switch', {
+            checked: boolean,
+            label: optionalText,
+            onChange: callback,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
+        }),
+        Spinner: element('Spinner', {
+            label: optionalText,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
+        }),
         Progress: element('Progress', {
             label: nonBlank(SHORT_STRING_MAX_LENGTH),
             value: figure,
             max: figure,
             valueText: shortText,
             tone: color,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
         }),
-        Link: element('Link', { href: string(LINK_HREF_MAX_LENGTH), label: shortText, size }, text),
+        Link: element('Link', {
+            href: string(LINK_HREF_MAX_LENGTH),
+            label: shortText,
+            size,
+            hover: baseHover,
+            ...commonLayoutFields,
+            ...commonDimensions,
+        }, text),
         Svg: element('Svg', {
             source: svgSource,
             alt: shortText,
             width: optional(svgWidth),
             height: optional(svgSize),
+            hover: baseHover,
+            ...commonLayoutFields,
+        }),
+        // The key is required: it names the instance. A repeated `(plugin, key)` in one tree is not
+        // refused here; the host issues no incarnation to the repeat and the renderer downgrades it.
+        Island: object({
+            type: literal('Island'),
+            key: nonEmpty(ISLAND_LIMITS.maxKeyLength),
+            props: object({
+                plugin: nonEmpty(limits.maxTextLength),
+                module: nonEmpty(limits.maxTextLength),
+                props: optional(islandProps),
+                width: optional(islandSize),
+                height: optional(islandSize),
+                grow: flag,
+                incarnation: optional(incarnation),
+            }),
         }),
     };
 }

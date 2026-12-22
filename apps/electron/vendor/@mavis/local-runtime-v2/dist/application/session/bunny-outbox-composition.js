@@ -1,3 +1,4 @@
+import { ToolCallStatus } from '@mavis/agent-core/protocol/agent-message';
 import { DESKTOP_STREAM_OUTLET, initializeBunnyOutbox, mainTurnEndedKey, outboxMessageKey, } from '../../service/bunny-outbox/index.js';
 import { sendToUserCalls } from '../../service/turn-system/index.js';
 import { channelTurnEnd, turnOriginChannel, } from '../../service/channel-system/index.js';
@@ -114,7 +115,7 @@ class MainTurnOutput {
             for (const call of sendToUserCalls.take(turn.sessionId, context.eventId))
                 showsWord = this.call(turn, facts, call) || showsWord;
         for (const call of streamMessage(data)?.tool_calls ?? [])
-            if (!call.parent_tool_call_id)
+            if (call.tool_call_status === ToolCallStatus.Finished)
                 facts.tools.add(call.tool_name);
         return showsWord;
     }

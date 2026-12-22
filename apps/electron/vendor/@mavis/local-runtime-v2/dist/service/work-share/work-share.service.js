@@ -72,6 +72,7 @@ export class WorkShareService {
         this.assertOpen();
         const kind = kindName(req.kind);
         let shareKind = packedShareKind(kind);
+        let prepared;
         try {
             const source = kind === 'plugin'
                 ? await readPluginForShare(this.options.plugin.pluginsRoot, required(req.pluginName))
@@ -93,21 +94,45 @@ export class WorkShareService {
             if (built.secretHits.length > 0) {
                 return { kind, shareKind, name, secretHits: built.secretHits, diagnostics: [] };
             }
-            const pack = await this.packs.put({
-                kind,
-                shareKind,
+            prepared = {
                 name,
                 archive: built.archive,
                 archiveSha256: built.archiveSha256,
                 contentDigest: built.contentDigest,
                 summaryJson,
-            });
-            return { kind, shareKind, name, pack, secretHits: [], diagnostics: [] };
+            };
         }
         catch (error) {
             if (error instanceof WorkShareError)
                 throw error;
-            return { kind, shareKind, secretHits: [], diagnostics: [toPackDiagnostic(error)] };
+            const diagnostic = toPackDiagnostic(error);
+            this.options.logger?.warn({
+                kind,
+                shareKind,
+                code: diagnostic.code,
+                ...(diagnostic.path ? { path: diagnostic.path } : {}),
+                detail: diagnostic.message,
+            }, 'Work Share package failed preflight check');
+            return { kind, shareKind, secretHits: [], diagnostics: [diagnostic] };
+        }
+        const pack = await this.stagePreparedPack({ kind, shareKind, ...prepared });
+        return { kind, shareKind, name: prepared.name, pack, secretHits: [], diagnostics: [] };
+    }
+    /** Stages an archive in the local pack store without misreporting storage errors as `UNREADABLE`. */
+    async stagePreparedPack(input) {
+        try {
+            return await this.packs.put(input);
+        }
+        catch (error) {
+            this.options.logger?.warn({
+                kind: input.kind,
+                shareKind: input.shareKind,
+                name: input.name,
+                ...extractErrorDiagnostics(error),
+            }, 'Work Share pack store write failed');
+            throw new WorkShareError('WORK_SHARE_PACK_STORE_FAILED', 'Failed to stage share package', {
+                cause: error,
+            });
         }
     }
     /**
@@ -485,6 +510,15 @@ async function skillFileExists(locationUri) {
     catch {
         return false;
     }
+}
+function extractErrorDiagnostics(error) {
+    const code = typeof error === 'object' && error !== null && 'code' in error
+        ? error.code
+        : undefined;
+    return {
+        ...(typeof code === 'string' ? { errorCode: code } : {}),
+        detail: error instanceof Error ? error.message : String(error),
+    };
 }
 async function ignoreFailure(operation) {
     try {

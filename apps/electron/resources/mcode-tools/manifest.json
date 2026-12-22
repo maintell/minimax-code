@@ -1,8 +1,8 @@
 {
   "schemaVersion": 4,
   "packageName": "@minimax/mcode-tools",
-  "version": "0.0.6",
-  "gitSha": "3c3061e4a74547d07506b98d39651a8c771bbf7a",
+  "version": "0.0.8",
+  "gitSha": "41acda0c07c0bfebebabeb3ab2f659e482f567f3",
   "buildEnv": "prod",
   "bedrockLane": "",
   "nodeRange": ">=20",
@@ -25,7 +25,7 @@
   "resources": [
     {
       "path": "cli.mjs",
-      "sha256": "40ed9f6bfb30b68c3b53834d30ed9332f5f2dbab20a0086b7ae611416a429873"
+      "sha256": "2a5a9cf3589c59db2ff49d4ce15f9620416449baef11a65f02290fd9ced2d8f0"
     },
     {
       "path": "native/registry-js.LICENSE",

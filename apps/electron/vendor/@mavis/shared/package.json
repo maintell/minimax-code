@@ -132,6 +132,9 @@
     "./sidechat-send-origin": {
       "import": "./dist/sidechat-send-origin.js"
     },
+    "./miniapp-send-origin": {
+      "import": "./dist/miniapp-send-origin.js"
+    },
     "./local-user-input": {
       "import": "./dist/local-user-input.js"
     },
@@ -200,6 +203,10 @@
     "./logging/provider-error-summary": {
       "import": "./dist/logging/provider-error-summary.js"
     },
+    "./gen-ui-sandbox": {
+      "import": "./dist/gen-ui-sandbox.js",
+      "default": "./dist/gen-ui-sandbox.js"
+    },
     "./mavis-widget-types": {
       "import": "./dist/mavis-widget-types.js"
     },
@@ -263,6 +270,10 @@
     "./pptx-rendering": {
       "import": "./dist/pptx-rendering.js",
       "default": "./dist/pptx-rendering.js"
+    },
+    "./pptx-core-source-stream": {
+      "import": "./dist/pptx-core-source-stream.js",
+      "default": "./dist/pptx-core-source-stream.js"
     },
     "./eval-meta-info": {
       "import": "./dist/eval-meta-info.js",
@@ -572,6 +583,9 @@
       "metrics-proxy": [
         "src/metrics-proxy.ts"
       ],
+      "gen-ui-sandbox": [
+        "src/gen-ui-sandbox.ts"
+      ],
       "mavis-widget-types": [
         "src/mavis-widget-types.ts"
       ],
@@ -613,6 +627,9 @@
       ],
       "pptx-rendering": [
         "src/pptx-rendering.ts"
+      ],
+      "pptx-core-source-stream": [
+        "src/pptx-core-source-stream.ts"
       ],
       "eval-meta-info": [
         "src/eval-meta-info.ts"

@@ -1,5 +1,14 @@
 import { AgentServiceError, } from '../../service/agent/index.js';
 import { isCurrentSessionAgentDefinition, } from '../../service/session-system/index.js';
+function frozenTaskExecutionSnapshot(exactOwnerName, definition) {
+    return {
+        agentName: exactOwnerName,
+        executionOwnerName: definition.exactOwnerName,
+        resourceAgentName: definition.exactOwnerName,
+        displayName: definition.pluginSource?.displayName ?? definition.exactOwnerName,
+        systemPrompt: definition.systemPrompt,
+    };
+}
 export function createV2AgentExecutionSource(agentService, logger, sessionDefinitions) {
     return {
         getExecutionSnapshot: async (exactOwnerName, context) => {
@@ -12,14 +21,7 @@ export function createV2AgentExecutionSource(agentService, logger, sessionDefini
                     !isCurrentSessionAgentDefinition(binding.definition)) {
                     throw new Error(`Session Agent definition is invalid: ${context.sessionId}`);
                 }
-                const definition = binding.definition;
-                return {
-                    agentName: exactOwnerName,
-                    executionOwnerName: definition.exactOwnerName,
-                    resourceAgentName: definition.exactOwnerName,
-                    displayName: definition.exactOwnerName,
-                    systemPrompt: definition.systemPrompt,
-                };
+                return frozenTaskExecutionSnapshot(exactOwnerName, binding.definition);
             }
             // Ordinary Sessions and non-Session callers retain the live owner lookup.
             const readPersistedOwner = (ownerName) => agentService.getPersistedOwnerForFrozenTask(ownerName);

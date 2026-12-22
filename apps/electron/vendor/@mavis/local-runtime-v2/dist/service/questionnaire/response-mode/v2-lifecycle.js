@@ -5,7 +5,6 @@ import { getQuestionnaireCountdownSeconds } from '../orchestration/request-view.
 import { prepareQuestionnaireContextImages } from './context-images.js';
 import { haveSameAnswers } from '../lifecycle/generic-reply-lifecycle.js';
 import { QuestionnaireValidationError, sanitizeReplyAnswers, validateQuestionnaireReply, } from '../../../infra/legacy-db/questionnaire-normalize.js';
-import { isQuestionnaireAgentAllowed } from '../lifecycle/request-lifecycle.js';
 import { deliverV2Answer, markV2Injected } from './v2-answer-delivery.js';
 import { isSkipOnlyReply, isV2Questionnaire, publishQuestionnaireState, questionnaireState, } from './v2-state.js';
 /**
@@ -242,8 +241,8 @@ export class QuestionnaireV2Lifecycle {
     }
     /** Every unanswered v2 questionnaire in the session, newest first. */
     async listUnanswered(input) {
-        const records = await this.deps.store.findUnansweredV2BySession(input.sessionId, this.deps.nowMs() - QUESTIONNAIRE_TTL_MS);
-        return records.filter((record) => isQuestionnaireAgentAllowed(record, input.agentName));
+        void input.agentName;
+        return this.deps.store.findUnansweredV2BySession(input.sessionId, this.deps.nowMs() - QUESTIONNAIRE_TTL_MS);
     }
     /**
      * Called by the v2 Turn system when the answer reaches the model: a Turn
@@ -377,9 +376,7 @@ export class QuestionnaireV2Lifecycle {
         if (!record) {
             throw new LocalQuestionnaireError(404, 'QUESTIONNAIRE_NOT_FOUND', 'Questionnaire request not found');
         }
-        if (!isQuestionnaireAgentAllowed(record, agentName)) {
-            throw new LocalQuestionnaireError(403, 'AGENT_SCOPE_MISMATCH', 'Questionnaire request is not visible to this agent');
-        }
+        void agentName;
         const cutoff = this.deps.nowMs() - QUESTIONNAIRE_TTL_MS;
         if (record.status === 'pending' && record.createdAt < cutoff) {
             // Same 24h lifetime as legacy rows: past it the question can no longer

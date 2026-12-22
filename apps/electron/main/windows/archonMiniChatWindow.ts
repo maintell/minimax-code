@@ -1,5 +1,6 @@
 import * as path from "path";
 import { shell } from "electron";
+import { isGenUiSandboxSrc } from "@mavis/shared/gen-ui-sandbox";
 import { IPC_CHANNELS, PAGE_URLS, isDev } from "../config";
 import { waitForServer } from "../utils";
 import { getWindowPositionForCurrentDisplay, DEFAULT_SECURE_WEB_PREFERENCES, registerTransparentWindow, shouldDenyWindowOpen } from "./utils";
@@ -161,7 +162,10 @@ export async function createArchonMiniChatWindow() {
     else {
         archonMiniChatWindow.loadURL(url);
     }
-    archonMiniChatWindow.webContents.setWindowOpenHandler(({ url: linkUrl }) => {
+    archonMiniChatWindow.webContents.setWindowOpenHandler(({ url: linkUrl, referrer }) => {
+        if (isGenUiSandboxSrc(referrer?.url)) {
+            return { action: 'deny' };
+        }
         if (shouldDenyWindowOpen(linkUrl)) {
             shell.openExternal(linkUrl);
             return { action: 'deny' };

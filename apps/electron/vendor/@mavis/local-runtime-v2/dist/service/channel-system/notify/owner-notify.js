@@ -52,13 +52,15 @@ export const FEISHU_CARD_COLORS = new Set([
 ]);
 /**
  * Platform upload ceilings (official docs, read 2026-11-12). WeChat publishes
- * none, so its own error is the only limit there.
+ * none, so its own error is the only limit there. QQ's are the ones
+ * `@tencent-connect/qqbot-nodejs` enforces: 30 MB per image, 100 MB per
+ * file or video.
  */
 const PLATFORM_LIMITS = {
     feishu: { image: 10 * 1024 * 1024, file: 30 * 1024 * 1024 },
     telegram: { image: 10 * 1024 * 1024, file: 50 * 1024 * 1024 },
     wechat: undefined,
-    qq: undefined,
+    qq: { image: 30 * 1024 * 1024, file: 100 * 1024 * 1024 },
 };
 const PLATFORM_LABEL = {
     feishu: 'Feishu',
@@ -129,8 +131,14 @@ async function coordinatorSendability(platform, sender) {
     if (!sender)
         return { sendable: false, reason: NO_LIVE_CHANNEL };
     const creator = await readVerifiedCreator(sender);
-    if (!creator)
-        return { sendable: false, reason: COORDINATOR_CREATOR_UNKNOWN };
+    // QQ has no separate creator authorization to finish: losing the paired
+    // account means the binding is gone, which reads the same as no channel.
+    if (!creator) {
+        return {
+            sendable: false,
+            reason: platform === 'qq' ? NO_LIVE_CHANNEL : COORDINATOR_CREATOR_UNKNOWN,
+        };
+    }
     const creatorBlock = contextBlockedSendability(sender, creator.receiveId);
     if (creatorBlock)
         return creatorBlock;
@@ -144,12 +152,12 @@ async function privateSendability(deps, view, sender) {
         return { sendable: false, reason: 'Not bound yet.' };
     }
     const platform = view.connection.channel;
-    if (platform === 'qq')
-        return { sendable: false, reason: 'QQ bots can only reply to incoming messages.' };
     // A coordinator Agent's inbound gate only admits the verified Bot creator, so
     // that same proof decides who a private notification may reach. The owner
     // store is never consulted here: a coordinator DM writes no owner row.
-    if (isCoordinatorAgentName(view.connection.agentName)) {
+    // QQ writes no owner row for any Agent — the paired account is fixed in the
+    // binding — so it takes this path whatever Agent owns the connection.
+    if (platform === 'qq' || isCoordinatorAgentName(view.connection.agentName)) {
         return coordinatorSendability(platform, sender);
     }
     return await ownerStoreSendability(deps, view, sender);
@@ -342,7 +350,9 @@ async function coordinatorPrivateRecipient(sender, extra) {
     const creator = await readVerifiedCreator(sender);
     if (!creator) {
         return {
-            failure: failure(IM_NOTIFY_ERROR_CODES.ownerUnknown, COORDINATOR_CREATOR_UNKNOWN, extra),
+            failure: failure(IM_NOTIFY_ERROR_CODES.ownerUnknown, 
+            // Same wording as `coordinatorSendability`, so list and send agree.
+            extra.platform === 'qq' ? NO_LIVE_CHANNEL : COORDINATOR_CREATOR_UNKNOWN, extra),
         };
     }
     return {
@@ -386,9 +396,9 @@ async function resolveRecipient(input) {
         target: requestedTarget,
     };
     if (requestedTarget !== 'private') {
-        if (platform === 'wechat') {
+        if (platform === 'wechat' || platform === 'qq') {
             return {
-                failure: failure(IM_NOTIFY_ERROR_CODES.groupNotAllowed, 'WeChat does not support group notifications.', extra),
+                failure: failure(IM_NOTIFY_ERROR_CODES.groupNotAllowed, `${PLATFORM_LABEL[platform]} does not support group notifications.`, extra),
             };
         }
         const allowed = await deps.getAllowedGroups(platform, binding.clientName);
@@ -414,7 +424,8 @@ async function resolveRecipient(input) {
     }
     // A coordinator Agent's inbound gate admits only the verified Bot creator, and
     // its DMs never write an owner row, so the owner store is not proof for it.
-    return isCoordinatorAgentName(view.connection.agentName)
+    // QQ writes no owner row for any Agent, so the paired account is the proof.
+    return platform === 'qq' || isCoordinatorAgentName(view.connection.agentName)
         ? coordinatorPrivateRecipient(sender, extra)
         : ownerStorePrivateRecipient(deps, view, binding, extra);
 }

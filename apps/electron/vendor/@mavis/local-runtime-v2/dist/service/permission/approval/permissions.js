@@ -4,6 +4,9 @@ import { readPermissionDecision, } from '../request-contracts.js';
 import { json, makeId, notFound, readFirstString, readJsonBody, readRecord, safeJsonStringify, } from '../../../infra/transport/host-http.js';
 import { readLocalPermissionMode } from '../request-contracts.js';
 import { buildPermissionToolDescription, } from './permission-request-helpers.js';
+import { findProtectedRootDenial } from '../protected-roots/protected-roots.js';
+import { runtimeStateProtectedRoots } from '../protected-roots/runtime-state.js';
+import { writesPaths } from '../protected-roots/write-targets.js';
 export async function routeLocalPermissionApi(...args) {
     const [ctx, method, request, parts, url] = args;
     return routeLocalPermissionApiInput({ ctx, method, request, parts, url });
@@ -71,6 +74,14 @@ async function checkLocalPermission(ctx, request) {
     const input = readRecord(body.input);
     const sessionId = readFirstString(body, ['session_id', 'sessionId']);
     const agentName = readFirstString(body, ['agent_name', 'agentName']);
+    const protectedDenial = await checkProtectedRootHttpDenial(ctx, {
+        toolName,
+        toolInput: input,
+        sessionId,
+        agentName,
+    });
+    if (protectedDenial)
+        return json(protectedDenial);
     const permissionMode = readLocalPermissionMode(ctx.configGetter().permissionMode);
     // Decision brain: ported agent-core PermissionService.
     const decision = await ctx.permissionService.checkPermission({
@@ -84,28 +95,49 @@ async function checkLocalPermission(ctx, request) {
     if (decision.behavior === 'deny' || decision.behavior === 'allow') {
         return json({ behavior: decision.behavior, reason: decision.reason });
     }
-    if (sessionId) {
-        const pending = ctx.approvalService.begin({
-            sessionId,
-            agentName: agentName ?? ctx.agentName,
-            turnId: readFirstString(body, ['turn_id', 'turnId']) ?? makeId('turn'),
-            toolName,
-            toolInput: safeJsonStringify(input),
-            toolDescription: buildPermissionToolDescription(input),
-            ruleContents: decision.ruleContents ?? buildLocalPermissionRuleContents(toolName, input),
-            persistWholeToolRuleOnReply: true,
-            reason: decision.reason,
-            ...(decision.permissionMode ? { permissionMode: decision.permissionMode } : {}),
-            ...(decision.askSource ? { askSource: decision.askSource } : {}),
-        });
-        return json({
-            behavior: 'ask',
-            reason: decision.reason,
-            requestId: pending.requestId,
-            request_id: pending.requestId,
-        });
+    if (!sessionId) {
+        return json({ behavior: decision.behavior, reason: decision.reason });
     }
-    return json({ behavior: decision.behavior, reason: decision.reason });
+    return beginSessionPermissionCheckResponse(ctx, {
+        body,
+        sessionId,
+        agentName,
+        toolName,
+        input,
+        decision,
+    });
+}
+function beginSessionPermissionCheckResponse(ctx, params) {
+    const { body, sessionId, agentName, toolName, input, decision } = params;
+    const pending = ctx.approvalService.begin({
+        sessionId,
+        agentName: agentName ?? ctx.agentName,
+        turnId: readFirstString(body, ['turn_id', 'turnId']) ?? makeId('turn'),
+        toolName,
+        toolInput: safeJsonStringify(input),
+        toolDescription: buildPermissionToolDescription(input),
+        ruleContents: decision.ruleContents ?? buildLocalPermissionRuleContents(toolName, input),
+        persistWholeToolRuleOnReply: true,
+        reason: decision.reason,
+        ...(decision.permissionMode ? { permissionMode: decision.permissionMode } : {}),
+        ...(decision.askSource ? { askSource: decision.askSource } : {}),
+    });
+    return json({
+        behavior: 'ask',
+        reason: decision.reason,
+        requestId: pending.requestId,
+        request_id: pending.requestId,
+    });
+}
+async function checkProtectedRootHttpDenial(ctx, params) {
+    const { toolName, toolInput, sessionId, agentName } = params;
+    if (!writesPaths(toolName))
+        return undefined;
+    const dataDir = ctx.configGetter().dataDir?.trim();
+    if (!dataDir)
+        return undefined;
+    const workspaceDir = await ctx.permissionService.resolveWorkingDirectory?.(sessionId, agentName);
+    return findProtectedRootDenial(runtimeStateProtectedRoots(dataDir), workspaceDir ? { workspaceDir } : undefined, { toolName, toolInput });
 }
 /** The Agent's homes, granted as its Turns grant them. */
 function agentHomeGrant(ctx, agentName) {

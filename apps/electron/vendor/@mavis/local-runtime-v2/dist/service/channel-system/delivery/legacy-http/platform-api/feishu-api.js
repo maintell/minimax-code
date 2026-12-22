@@ -13,7 +13,7 @@ import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logge
 import { clearOwnerAllConventions } from '../../../binding/storage/owner-store.js';
 import { feishuClientId, readFeishuAgentName, } from '../../../transport/feishu/feishu-store.js';
 import { isFeishuUrlVerification, parseLocalFeishuEvent, readFeishuVerificationToken, } from '../../../transport/feishu/feishu-events.js';
-import { isUsableFeishuBinding } from '../../../transport/feishu/feishu-adapter-utils.js';
+import { isUsableFeishuBinding, normalizeFeishuBrand, } from '../../../transport/feishu/feishu-adapter-utils.js';
 import { createFeishuMediaCaptionPairing, } from '../../../transport/feishu/feishu-inbound-attachments.js';
 import { LocalFeishuChannelClient, } from '../../../transport/feishu/outbound/feishu-outbound-client.js';
 import { json, readFirstString, readJsonBody } from '../http-helpers.js';
@@ -215,6 +215,7 @@ export class LocalFeishuChannelApi {
                 'encrypt_token',
             ]),
             botName: readFirstString(body, ['botName', 'bot_name']),
+            brand: normalizeFeishuBrand(readFirstString(body, ['brand', 'domain'])),
             mode: requestedMode === 'webhook' ? 'webhook' : 'websocket',
             registrationCreatorOpenId,
         });
@@ -223,9 +224,81 @@ export class LocalFeishuChannelApi {
         await this.claimOwner(record.clientId, registrationCreatorOpenId?.startsWith('ou_')
             ? registrationCreatorOpenId
             : readFirstString(body, ['ownerOpenId', 'owner_open_id']));
-        // Plan §5.2: bind no longer starts its own transport unconditionally. A
-        // staged / non-winner record (primary-family loser, or a candidate the
-        // reconciler left disabled) must reach neither registry nor the WS start.
+        return this.finishBind(record, agentName);
+    }
+    /**
+     * Desktop AKSK pairing bind. Mirrors {@link bindBody}, but records the
+     * pairing owner instead of a scan creator: the caller already verified the
+     * credentials against the open platform and proved ownership through a
+     * one-time pairing code sent to the bot in a direct message.
+     */
+    async bindPairingBody(input) {
+        const agentName = input.agentName.trim() || this.defaultAgentName;
+        const appId = input.appId.trim();
+        const appSecret = input.appSecret.trim();
+        const ownerOpenId = input.ownerOpenId.trim();
+        if (!appId || !appSecret || !ownerOpenId.startsWith('ou_')) {
+            return {
+                error: json({
+                    ok: false,
+                    error: 'appId, appSecret and a Feishu owner open_id are required',
+                    code: 'VALIDATION_ERROR',
+                    platform: 'feishu',
+                    localRuntime: true,
+                }, { status: 400 }),
+            };
+        }
+        const duplicate = await this.findDuplicateAppBinding(agentName, appId);
+        if (duplicate) {
+            logger.warn({
+                agentName,
+                boundAgentName: duplicate.agentName,
+                platform: 'feishu',
+                code: FEISHU_APP_ALREADY_BOUND,
+            }, 'Feishu pairing rejected: app already bound to another Agent');
+            return {
+                errorCode: FEISHU_APP_ALREADY_BOUND,
+                boundAgentName: duplicate.agentName,
+                error: json({
+                    ok: false,
+                    error: 'This Feishu bot is already bound to another Agent. Unbind it there before binding it here.',
+                    code: FEISHU_APP_ALREADY_BOUND,
+                    boundAgentName: duplicate.agentName,
+                    platform: 'feishu',
+                    clientId: feishuClientId(agentName),
+                    localRuntime: true,
+                }, { status: 409 }),
+            };
+        }
+        const record = await this.store.bind({
+            agentName,
+            appId,
+            appSecret,
+            ...(input.botName?.trim() ? { botName: input.botName.trim() } : {}),
+            ...(input.brand ? { brand: input.brand } : {}),
+            mode: 'websocket',
+            pairingOwnerOpenId: ownerOpenId,
+            ...(input.ownerChatId?.trim() ? { pairingOwnerChatId: input.ownerChatId.trim() } : {}),
+        });
+        // The binding is the only place an owner can be established: without one
+        // every inbound from this client is denied.
+        if (this.ownerStore) {
+            await this.ownerStore.setOwner(record.clientId, ownerOpenId, { source: 'feishu_pairing' });
+            logger.info({
+                scope: 'channel.owner',
+                op: 'feishu_pairing_owner',
+                clientName: record.clientId,
+                recorded: true,
+            }, 'Feishu pairing recorded the channel owner');
+        }
+        return this.finishBind(record, agentName);
+    }
+    /**
+     * Plan §5.2: bind no longer starts its own transport unconditionally. A
+     * staged / non-winner record (primary-family loser, or a candidate the
+     * reconciler left disabled) must reach neither registry nor the WS start.
+     */
+    async finishBind(record, agentName) {
         if (record.enabled === false || (await this.store.isPrimaryFamilyAgent(agentName))) {
             logger.info({ agentName, platform: 'feishu' }, 'Feishu bind transport start delegated to family reconciler');
             return { record };
@@ -493,6 +566,7 @@ wsStatus) {
             ? { verificationTokenMasked: maskSecret(record.verificationToken) }
             : {}),
         ...(record.botName ? { botName: record.botName } : {}),
+        ...(record.brand ? { brand: record.brand } : {}),
         ...(wsStatus
             ? {
                 wsStatus: wsStatus.status,

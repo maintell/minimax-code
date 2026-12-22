@@ -1,6 +1,6 @@
 import { Type } from '@sinclair/typebox';
 import { markToolRejection } from '@mavis/agent-core/tools';
-import { BUILTIN_NAMESPACED_TOOL_NAMES } from '../shared/builtin-tool-namespaces.js';
+import { MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES } from '../shared/builtin-tool-namespaces.js';
 import { CRON_FIXED_SESSION_ID } from '../shared/cron-schedule-input.js';
 export const CRON_TOOL_NAMES = [
     'self_reminder',
@@ -13,11 +13,15 @@ export const CRON_TOOL_NAMES = [
  * Tools that exist only while the mavis capability is on. Disabling mavis,
  * disallowing the `mavis` tool, or running a built-in subagent removes all of
  * them together.
+ *
+ * The namespaced tools come from `MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES`, not
+ * from every namespace: the `website` tools follow `websiteToolsAvailable`
+ * alone and stay available with mavis off.
  */
 export const MAVIS_CAPABILITY_TOOL_NAMES = [
     'mavis',
     'session_create',
-    ...BUILTIN_NAMESPACED_TOOL_NAMES,
+    ...MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES,
     ...CRON_TOOL_NAMES,
 ];
 const nonblank = (description) => Type.String({ minLength: 1, description });
@@ -205,11 +209,10 @@ export function withCoordinatorCronSpace(def) {
 }
 export const LocalSelfReminderToolDef = {
     name: 'self_reminder',
-    // Grouped with the scheduled tasks so loading `cron-manage` brings its
-    // rules along, but kept default-loading: the system reminder tells the model
-    // to call it directly, so the Skill gate must not stand in front of it.
-    namespace: 'cron',
-    loading: 'default',
+    // On demand and unnamespaced, desktop and cloud alike: a tool_search hit loads
+    // its parameters and the call runs without first reading `cron-manage`. A
+    // trusted coordinator still gets it inline (`shapeCoordinatorTools`).
+    loading: 'on_demand',
     description: 'Set or cancel a single follow-up check for external work in this conversation. Use only when no completion notification is available; never just to wait for a user reply. Only one unfinished reminder is allowed; another set returns SELF_REMINDER_EXISTS without changing it. Cancel when follow-up is no longer needed. For user-requested scheduled tasks, discover cron_create with tool_search.',
     schema: Type.Object({
         action: Type.String({

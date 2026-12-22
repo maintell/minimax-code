@@ -1,7 +1,7 @@
 import { isAllowedPreviewCdnUrl, stageCdnPreview } from "../modules/document-preview/cdn-preview-staging";
 import { savedPptFileAuthority } from "../modules/document-preview/saved-file-authority";
 import { sshProjectIdFromRuntimeId } from "@mavis/shared/desktop-runtime";
-import { shell, ipcMain, MessageChannelMain, BrowserWindow } from "electron";
+import { BrowserWindow, dialog, shell, ipcMain, MessageChannelMain } from "electron";
 import { realpath, mkdir, mkdtemp, copyFile, rm } from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -19,7 +19,7 @@ import { PptxCoreSessionRegistry } from "../modules/document-preview/pptx-core/s
 import { streamPptxCoreSource } from "../modules/document-preview/pptx-core/source-stream";
 import { verifyTrustedAssetResolution } from "../modules/document-preview/asset-authority";
 import { openAssetPathInApp } from "../modules/document-preview/open-asset-in-app";
-import { resolveSelectedFile } from "../modules/document-preview/selected-file-authority";
+import { authorizeReferencedPptx, resolveSelectedFile } from "../modules/document-preview/selected-file-authority";
 import { noopDocumentPreviewLogger } from "../modules/document-preview/logging";
 import { resolveLocalRuntimeDataDir } from "../modules/local-runtime/data-dir";
 import { issueTrustedWorkspaceCapability, isTrustedWorkspaceCapability, issueSelectedFileCapability } from "../modules/document-preview/workspace-authority";
@@ -183,6 +183,32 @@ function spaceStagingFailure(failureCode) {
         return failure('source_too_large', 'Remote file is too large to preview');
     return failure('source_not_found', 'Remote file could not be downloaded for preview', failureCode === undefined || RETRYABLE_SPACE_FAILURES.has(failureCode));
 }
+async function authorizeUserReference(sender, sessionId, filePath, isCurrent) {
+    const { hasUtilityUserPptxReference } = await import('../modules/local-runtime/utility');
+    if (!isCurrent() || !(await hasUtilityUserPptxReference(sessionId, filePath)) || !isCurrent())
+        return null;
+    return authorizeReferencedPptx(sender, sessionId, filePath, async (canonicalPath) => {
+        const { getIsEn } = await import('../utils/tool');
+        if (!isCurrent())
+            return false;
+        const window = BrowserWindow.fromWebContents(sender);
+        if (!window)
+            return false;
+        const isEnglish = getIsEn();
+        const { response } = await dialog.showMessageBox(window, {
+            type: 'question',
+            message: isEnglish
+                ? 'Allow preview and editing of this referenced presentation?'
+                : '允许预览和编辑这份会话引用的演示文稿吗？',
+            detail: canonicalPath,
+            buttons: isEnglish ? ['Cancel', 'Allow'] : ['取消', '允许'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+        });
+        return response === 1 && isCurrent();
+    });
+}
 export function setupDocumentPreviewIPC(options = {}) {
     const logger = options.logger ?? noopDocumentPreviewLogger;
     const sourceRegistry = options.registry ?? documentPreviewSourceRegistry;
@@ -295,7 +321,7 @@ export function setupDocumentPreviewIPC(options = {}) {
             senderCleanupPromises.add(cleanup);
         });
     };
-    const resolveOpenWorkspace = async (event, input, state, isCurrent) => {
+    const resolveOpenWorkspace = async (event, input, legacy, state, isCurrent) => {
         const claimedWorkspaceDir = input &&
             typeof input === 'object' &&
             typeof input.workspaceDir === 'string'
@@ -353,6 +379,11 @@ export function setupDocumentPreviewIPC(options = {}) {
                     ? { claimedFilePath: input.filePath }
                     : {}),
                 ...(typeof sessionId === 'string' ? { sessionId } : {}),
+                ...(!legacy && event.senderFrame && event.senderFrame === event.sender.mainFrame
+                    ? {
+                        authorizeUserReference: (id, filePath) => authorizeUserReference(event.sender, id, filePath, isCurrent),
+                    }
+                    : {}),
                 onDenied: (detail) => {
                     denialDetail = detail;
                 },
@@ -624,7 +655,7 @@ export function setupDocumentPreviewIPC(options = {}) {
                 invalidRequest: false,
                 denialDetail: undefined,
             }
-            : await resolveOpenWorkspace(event, input, state, isCurrent);
+            : await resolveOpenWorkspace(event, input, legacy, state, isCurrent);
         if (!isCurrent())
             return failure('cancelled', 'Document preview source opening was cancelled');
         if (invalidRequest) {
@@ -1033,7 +1064,6 @@ export function setupDocumentPreviewIPC(options = {}) {
         catch {
             return failure('invalid_request', 'Invalid PPTX selection resolution request');
         }
-        const selectedSource = state.selectedSources.has(request.sourceId);
         const lease = await sourceRegistry.acquireSelectionResolutionSource(event.sender.id, request.sourceId, request.contentSha256, request.sourceGeneration, event.sender);
         if (!lease)
             return failure('source_mutated', 'PPTX selection source is no longer current');
@@ -1041,10 +1071,8 @@ export function setupDocumentPreviewIPC(options = {}) {
             if (state.destroyed || !(await lease.validate())) {
                 return failure('source_mutated', 'PPTX selection source is no longer current');
             }
-            // A native selection authorizes only the PPTX, never an adjacent sidecar.
-            const elementResolution = sanitizePptElementMapResolution(selectedSource
-                ? { elementMapLookup: { attempted: false, found: false } }
-                : resolvePptSelectionElementFromSidecar({
+            const elementResolution = sanitizePptElementMapResolution(lease.allowAdjacentElementMap
+                ? resolvePptSelectionElementFromSidecar({
                     filePath: lease.path,
                     slideNumber: request.slide.number,
                     slideSize: { width: request.slide.width, height: request.slide.height },
@@ -1053,7 +1081,8 @@ export function setupDocumentPreviewIPC(options = {}) {
                         text: request.selection.text,
                     },
                     instruction: request.instruction,
-                }));
+                })
+                : { elementMapLookup: { attempted: false, found: false } });
             if (state.destroyed || !(await lease.validate())) {
                 return failure('source_mutated', 'PPTX selection source changed during resolution');
             }

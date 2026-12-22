@@ -242,6 +242,7 @@ function toQueueMessage(input) {
         ...toQueueDeliveryMetadata(input),
         ...toQueueCanonicalMetadata(input),
         ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
+        ...(input.input.genUi ? { genUi: structuredClone(input.input.genUi) } : {}),
         ...(input.provenance.source === 'code_review' ? { source: 'code_review' } : {}),
         ...(channelContext ? { channelContext } : {}),
         ...(input.provenance.sourceContext?.remoteControl === true ? { remoteControl: true } : {}),

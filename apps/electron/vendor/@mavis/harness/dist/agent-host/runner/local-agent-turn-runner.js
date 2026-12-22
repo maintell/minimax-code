@@ -352,7 +352,7 @@ export class LocalAgentTurnRunner {
                 ...direct.toolConfig,
                 ...deferred,
                 resolveMissingTool,
-                missingToolMessage: (toolName) => missingTurnToolMessage(toolName, ptcTools),
+                missingToolMessage: (toolName) => missingTurnToolMessage(toolName, ptcTools, toolContext.coordination),
                 disableBuiltinToolFallback: input.disableBuiltinToolFallback ?? true,
                 context: toolContext,
             },

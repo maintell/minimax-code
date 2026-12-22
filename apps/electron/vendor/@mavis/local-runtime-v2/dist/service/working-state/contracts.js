@@ -10,11 +10,10 @@ export const WORKING_STATE_STATUSES = ['active', 'superseded', 'done'];
 const WORKING_STATE_CLOSE_REASONS = ['done', 'answered', 'withdrawn', 'expired'];
 /** Closed entries stay in the injected ledger, marked closed, for this long (13.3). */
 export const CLOSED_ENTRY_INJECTION_MS = 7 * 24 * 60 * 60 * 1000;
-/** The global-constraint excerpt appended to a task's execution reminder (13.8). */
-export const GLOBAL_CONSTRAINT_EXCERPT_TOKENS = 500;
+/** The global + item constraint and correction excerpt appended to a task's execution reminder. */
+export const GLOBAL_CONSTRAINT_EXCERPT_TOKENS = 1_800;
 /**
- * The ledger of a state block without a delivery baseline is cut like the handoff header's,
- * to this many tokens (dogfood fixes spec 8.4).
+ * The minimum ledger budget of a state block without a delivery baseline (dogfood fixes spec 8.4).
  */
 export const FULL_BLOCK_LEDGER_TOKENS = 2_500;
 /** The drop reason of an operation whose stored text a pre-write content review refused. */

@@ -33,6 +33,7 @@ export function initializeProductionMemoryV2System(input) {
         history: input.history,
         nowMs,
         ...(input.memoryRecallOff ? { memoryRecallOff: input.memoryRecallOff } : {}),
+        ...(input.isCoordinatorAgent ? { isCoordinatorAgent: input.isCoordinatorAgent } : {}),
     }));
     const readPrompt = (kind) => input.readPrompt(PROMPT_ASSETS[kind]);
     const quota = input.quota ? new MemorySubscriptionQuota({ ...input.quota, nowMs }) : undefined;
@@ -87,8 +88,8 @@ export function initializeRuntimeMemoryV2System(input) {
     if (!input.enableMemory)
         return undefined;
     const memory = () => input.product.preparation.configBuilder.config().memory;
-    // 沿用配置分支缺失时跳过装配的行为；显式版本选择也可使用默认功能参数。
-    if (!memory()?.v2 && memory()?.v2_enabled === undefined)
+    // 沿用配置分支缺失时跳过装配的行为；存在 memory 分支（含 { enabled: false }）时惰性装配，支持运行期经 /config 开启 V2。
+    if (!memory())
         return undefined;
     const appConfig = () => resolveMemorySystemConfig(memory());
     const { memoryMigration } = input.options.compatibility;
@@ -108,6 +109,7 @@ export function initializeRuntimeMemoryV2System(input) {
         projects: input.sessionSystem.repositories.projects,
         history: input.sessionSystem.canonicalHistory,
         ...memoryRecallOffFor(input.promptOverride),
+        ...(input.isCoordinatorAgent ? { isCoordinatorAgent: input.isCoordinatorAgent } : {}),
         preparation: input.preparation,
         appConfig,
         defaultModelName: () => input.product.preparation.configBuilder.config().defaultModel ?? 'minimax/MiniMax-M3',

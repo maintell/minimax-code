@@ -331,6 +331,14 @@ function isChannelOrCronCanvasTurn(request) {
         source.startsWith('channel:') ||
         (source === 'api' && arrivedThroughChannel(request)));
 }
+function isReaderAgent(agent) {
+    return [agent.agentRole, agent.executionOwnerName ?? agent.agentName].some((role) => role === 'explore' || role === 'verifier');
+}
+function canvasSessionAccess(desktop, session, agent) {
+    if (!desktop || !ownsCanvasDocument(session))
+        return 'none';
+    return isReaderAgent(agent) ? 'read' : 'interactive';
+}
 function canvasTurnAccess(desktop, session, agent, request) {
     if (!desktop ||
         !ownsCanvasDocument(session) ||
@@ -339,10 +347,74 @@ function canvasTurnAccess(desktop, session, agent, request) {
     const unattended = isChannelOrCronCanvasTurn(request);
     if (!unattended && !isForegroundUserConversationInput(request))
         return 'none';
-    const reader = [agent.agentRole, agent.executionOwnerName ?? agent.agentName].some((role) => role === 'explore' || role === 'verifier');
-    if (reader)
+    if (isReaderAgent(agent))
         return unattended ? 'background-read' : 'read';
     return unattended ? 'document' : 'interactive';
+}
+function isSessionComputerUseEligible(session) {
+    return (session.sessionKind === 'conversation' &&
+        !session.originCronId &&
+        session.visibility !== 'hidden' &&
+        !session.archived);
+}
+/**
+ * Session-scoped capability and Computer Use snapshot shared with manual
+ * `/compact`, so its `shared_prefix` model context matches an interactive
+ * foreground Turn of the same Session without mutating persisted selections.
+ */
+async function resolveSessionComputerUseSelected(input) {
+    const { session, capabilities, turnRuntimeFacts, runtimeSnapshot, policy } = input;
+    const trustedEnabled = findTrustedHostCapabilityPlugin({
+        capabilities,
+        capability: 'computer-use',
+        pluginId: turnRuntimeFacts.computerUsePluginId,
+    }) !== undefined;
+    const readSelection = turnRuntimeFacts.readComputerUseSelection?.bind(turnRuntimeFacts);
+    const eligibleConversation = isSessionComputerUseEligible(session);
+    if (!trustedEnabled || !readSelection)
+        return false;
+    if (runtimeSnapshot.computerUseRequiresInteractiveTurn && !eligibleConversation)
+        return false;
+    if (await readSelection({ sessionId: session.sessionId }))
+        return true;
+    const parentSessionId = computerUseInheritanceParent(session, policy);
+    if (parentSessionId && (await readSelection({ sessionId: parentSessionId })))
+        return true;
+    if (!eligibleConversation || !runtimeSnapshot.computerUseGloballyEnabled)
+        return false;
+    return (await turnRuntimeFacts.resolveComputerUseDefault?.()) === 'enabled';
+}
+/**
+ * Session-scoped capability and Computer Use snapshot shared with manual
+ * `/compact`, so its `shared_prefix` model context matches an interactive
+ * foreground Turn of the same Session without mutating persisted selections.
+ */
+export async function prepareSessionModelPreflight(input) {
+    const runtimeFacts = input.turnRuntimeFacts?.snapshot();
+    const canvasAccess = canvasSessionAccess(runtimeFacts?.interactiveDesktop === true, input.session, input.snapshot);
+    const desktopCapabilities = filterCanvasHostBindings(input.installedCapabilities, canvasAccess);
+    const executionAgent = freezeExecutionOwner(input.snapshot);
+    if (!input.turnRuntimeFacts || !runtimeFacts) {
+        return {
+            ...(desktopCapabilities ? { desktopCapabilities } : {}),
+            agent: executionAgent,
+        };
+    }
+    const selected = await resolveSessionComputerUseSelected({
+        session: input.session,
+        capabilities: desktopCapabilities,
+        turnRuntimeFacts: input.turnRuntimeFacts,
+        runtimeSnapshot: runtimeFacts,
+        policy: input.policy ?? COMPUTER_USE_GRANT_POLICY,
+    });
+    return {
+        ...(desktopCapabilities ? { desktopCapabilities } : {}),
+        agent: freezeTurnExecutionSnapshot(executionAgent, {
+            runtimeFacts,
+            selected,
+            grantSource: undefined,
+        }),
+    };
 }
 /** Materializes the behaviour owner so every later stage reads one frozen value. */
 function freezeExecutionOwner(agent) {

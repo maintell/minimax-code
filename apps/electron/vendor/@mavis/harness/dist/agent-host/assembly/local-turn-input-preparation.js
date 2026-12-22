@@ -5,7 +5,7 @@ import { createCanonicalAgentHostSteeringInput, createCanonicalAgentHostUserInpu
 import { createBackgroundTaskHostMetadata } from '../history/background/host-metadata.js';
 import { assertAgentHostCapabilityAvailable } from '../empty-dependencies.js';
 import { messagesCarrySessionId } from '../compaction/session-identity.js';
-import { prepareLocalInlineMedia, } from '../preparation/inline-media.js';
+import { prepareLocalInlineMedia, resolveInlineMediaCapabilities, } from '../preparation/inline-media.js';
 import { projectLocalAgentReferencesForModel, } from '../preparation/agent-prompt-surface.js';
 import { buildSlashSkillReminder, modelCapabilities, optionalReminderBlock, } from '../preparation/system-prompt/reminder-blocks.js';
 import { isLegacyInlinedStartWindow } from '../execution/model-hooks/static-first-user-message.js';
@@ -34,7 +34,8 @@ export class LocalTurnInputPreparer {
             messageIndexOffset: 0,
         });
         const capabilities = modelCapabilities(input.preparation.agentConfig);
-        const selectedMedia = await prepareLocalInlineMedia(inlineMediaCandidates(attachments), capabilities, this.options.getImageEncoding?.(), this.options.inlineMediaFs ?? this.options.fs);
+        const inlineCapabilities = resolveInlineMediaCapabilities(capabilities, input.preparation.llm);
+        const selectedMedia = await prepareLocalInlineMedia(inlineMediaCandidates(attachments), inlineCapabilities, this.options.getImageEncoding?.(), this.options.inlineMediaFs ?? this.options.fs);
         const channelContext = canonicalUserInput.messages.find((message) => message.channelContext)?.channelContext;
         const system = settleSystemReminderBlocks(validateSystemReminder(await this.options.reminders.buildSystem(systemReminderInput(input, promptText, channelContext?.platform))), isLegacyInlinedStartWindow(input.history));
         const attachmentBlock = buildAttachmentReminder(attachments, selectedMedia.inlinedKeys, capabilities, selectedMedia);
@@ -178,7 +179,8 @@ export class LocalTurnInputPreparer {
             messageIndexOffset: input.messageIndexOffset,
         });
         const capabilities = modelCapabilities(input.preparation.agentConfig);
-        const selectedMedia = await prepareLocalInlineMedia(inlineMediaCandidates(attachments), capabilities, this.options.getImageEncoding?.(), this.options.inlineMediaFs ?? this.options.fs);
+        const inlineCapabilities = resolveInlineMediaCapabilities(capabilities, input.preparation.llm);
+        const selectedMedia = await prepareLocalInlineMedia(inlineMediaCandidates(attachments), inlineCapabilities, this.options.getImageEncoding?.(), this.options.inlineMediaFs ?? this.options.fs);
         const reminderBlocks = [
             buildAttachmentReminder(attachments, selectedMedia.inlinedKeys, capabilities, selectedMedia),
             buildSlashSkillReminder(canonical, input.preparation.agentConfig),

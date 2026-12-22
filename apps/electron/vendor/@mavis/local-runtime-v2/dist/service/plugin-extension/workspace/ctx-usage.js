@@ -1,5 +1,5 @@
 import { COMMAND_NAME_PATTERN, isReservedCommandName } from '@mavis/shared/plugin-extension';
-import { diagnosticAt, isFunctionWithBody, isInlineFunction, literalString, propertyNameText, unwrapExpression, } from './syntax.js';
+import { diagnosticAt, isFunctionWithBody, isInlineFunction, isTypeOnlyNode, isValueReference, literalString, propertyNameText, unwrapExpression, } from './syntax.js';
 /**
  * `ctx` domains that also carry data, with their methods: `ctx.session.usage()` is a call,
  * `ctx.session.id` data. The compiler checks the methods against `ExtensionContext` both ways.
@@ -719,63 +719,5 @@ function climb(t, node) {
         current = current.parent;
     }
     return current;
-}
-function isTypeOnlyNode(t, node) {
-    return (t.isTypeNode(node) ||
-        t.isInterfaceDeclaration(node) ||
-        t.isTypeAliasDeclaration(node) ||
-        t.isTypeParameterDeclaration(node) ||
-        t.isHeritageClause(node) ||
-        (t.isImportDeclaration(node) && node.importClause?.isTypeOnly === true));
-}
-let referenceKinds;
-function getReferenceKinds(t) {
-    const kind = t.SyntaxKind;
-    referenceKinds ??= {
-        never: new Set([
-            kind.QualifiedName,
-            kind.MetaProperty,
-            kind.JsxAttribute,
-            kind.JsxClosingElement,
-            kind.ImportSpecifier,
-            kind.ExportSpecifier,
-            kind.ImportClause,
-            kind.NamespaceImport,
-            kind.ImportEqualsDeclaration,
-            kind.LabeledStatement,
-            kind.BreakStatement,
-            kind.ContinueStatement,
-        ]),
-        named: new Set([
-            kind.PropertyAssignment,
-            kind.PropertyDeclaration,
-            kind.MethodDeclaration,
-            kind.GetAccessor,
-            kind.SetAccessor,
-            kind.EnumMember,
-            kind.VariableDeclaration,
-            kind.Parameter,
-            kind.FunctionDeclaration,
-            kind.FunctionExpression,
-            kind.ClassDeclaration,
-            kind.ClassExpression,
-            kind.EnumDeclaration,
-            kind.ModuleDeclaration,
-        ]),
-    };
-    return referenceKinds;
-}
-function isValueReference(t, id) {
-    const parent = id.parent;
-    if (t.isPropertyAccessExpression(parent))
-        return parent.expression === id;
-    if (t.isBindingElement(parent))
-        return parent.initializer === id;
-    const kinds = getReferenceKinds(t);
-    if (kinds.never.has(parent.kind))
-        return false;
-    if (kinds.named.has(parent.kind))
-        return parent.name !== id;
-    return true;
 }
 //# sourceMappingURL=ctx-usage.js.map

@@ -53,8 +53,12 @@ export const SEGMENT_PROTOCOL = `You are creating a Bunny segment checkpoint.
 
 账本条目的写法：
 - text 尽量用用户的原话，原文是什么语言就用什么语言，名字、编号、数字和带名字的说法照原文写，不要翻译；用户说了理由的，把理由一起写上，例如“周报用表格，不用长段落：老板在手机上看”。
+- 单次任务进展与交付产物不记入工作状态账本（归口事项 context.md），禁止把任务进展或一次性交付写成无过期时间的永久 constraint。
 - Bunny 在回复里问了用户、用户没有回答的问题，每个写一条 open_question，写明问的是什么、有哪几个选项；用户说先放着、以后再定，或让 Bunny 记下这个待定的选择，也是没有回答。只写进摘要不算记下。
-- 一件事只留一条现行条目：现行账本里已有同一件事的条目时，用 update 或 close 处理那一条，不要另 add。
+- 每次压缩检查控制消息里传入的现行 global 条目：
+  - 已执行完毕的一次性指令，或对应任务已派出、已结案的旧 open_question，输出 op: "close"（done 或 answered）；
+  - 仅针对控制消息里某个单一活跃事项的 constraint、correction、open_question，输出带 supersedes: "<原ID>" 与 scope: "space:<事项 ID>" 的 add 迁移操作（或带 scope: "space:<事项 ID>" 的 update）迁入对应事项；只有跨事项通用的规则留在 "global"。
+- 一件事只留一条现行条目：现行账本里已有同一件事的条目时，用 update、close 或带 supersedes 的 add 处理那一条，不要另建重复条目。
 - 用户改了主意时用 update，text 写成“现在……；原来……，因为……改的”，现行做法写在最前面，后面交代旧做法和改变的原因，不要只写新规则。规则收窄、保留规则只加一个例外（部分放开）、整条取消，都这样 update 原条目。
 - 现行的待答问题被用户回答了，用 close（answered），note 写用户的回答，例如“由 Ada 维护，她已确认”：不写 note，答案就丢了。
 
@@ -67,11 +71,11 @@ export const SEGMENT_PROTOCOL = `You are creating a Bunny segment checkpoint.
 
 五段之后依次输出下面两个块，块内每行一个 JSON 对象，没有内容就留空块：
 <${SEGMENT_LEDGER_BLOCK}>
-{"op":"add","kind":"correction","scope":"global","text":"优先用用户原话","replaces":"被否定的旧做法（只用于 correction，可省略）","source":N}
-{"op":"add","kind":"constraint","scope":"global","text":"...","source":N}
-{"op":"add","kind":"open_question","scope":"global","text":"...","source":N}
+{"op":"add","kind":"correction","scope":"global 或 space:<事项 ID>","text":"优先用用户原话","replaces":"被否定的旧做法（只用于 correction，可省略）","source":N}
+{"op":"add","kind":"constraint","scope":"global 或 space:<事项 ID>","text":"...","supersedes":"<迁移或替代的现行条目 ID，可省略>","source":N}
+{"op":"add","kind":"open_question","scope":"global 或 space:<事项 ID>","text":"...","source":N}
 {"op":"add","kind":"context_gap","scope":"space:<控制消息里列出的事项 ID>","text":"...","source":N}
-{"op":"update","id":"<现行条目 ID>","text":"新的说法","source":N}
+{"op":"update","id":"<现行条目 ID>","text":"新的说法","scope":"可选 global 或 space:<事项 ID>","source":N}
 {"op":"close","id":"<现行条目 ID>","reason":"done 或 answered","note":"answered 时写用户的回答","source":N}
 </${SEGMENT_LEDGER_BLOCK}>
 <${SEGMENT_MEDIA_BLOCK}>
@@ -101,8 +105,12 @@ Handoff summary rules:
 
 Ledger entry rules:
 - Use the user's own words and original language in text whenever possible; preserve names, IDs, numbers, and named phrases verbatim without translating. Include any stated reason, e.g. "Use tables instead of long paragraphs in weekly reports: manager reads on mobile".
+- Single-task progress and deliverables belong in the item's context.md brief, NOT in the working-state ledger; never record task progress or one-off deliverables as permanent constraints without expiry.
 - Write an open_question entry for every question Bunny asked that the user has not answered yet, stating what was asked and the options; "decide later" or "keep track of this pending choice" counts as unanswered. Putting it only in the summary does not count.
-- Keep at most one active entry per subject: use update or close on an existing active entry rather than adding a duplicate.
+- Inspect the active global entries passed in the control message on every compaction:
+  - One-off instructions already executed, or old open_question entries whose corresponding task has already been dispatched or concluded: emit op "close" ("done" or "answered").
+  - Active global constraint, correction, or open_question entries that apply only to a single active item listed in the control message: migrate them into that item with op "add" carrying "supersedes": "<original ID>" and "scope": "space:<itemId>" (or op "update" with "scope": "space:<itemId>"); keep only cross-item rules in "global".
+- Keep at most one active entry per subject: use update or close (or add with supersedes) on an existing active entry rather than adding a duplicate.
 - When the user changes their mind, use update with text formatted as "Now ...; previously ..., changed because ...", placing the active rule first followed by the old rule and reason. Apply this to narrowings, single-exception relaxations, and full cancellations alike.
 - When an active open_question is answered by the user, close it with reason "answered" and write the user's answer in note (e.g. "Maintained by Ada, confirmed by her").
 
@@ -115,11 +123,11 @@ The output format is strict; any deviation invalidates the entire checkpoint. Ou
 
 After the five sections, output these two blocks in order, one JSON object per line (leave the block empty when there are no entries):
 <${SEGMENT_LEDGER_BLOCK}>
-{"op":"add","kind":"correction","scope":"global","text":"Use the user's exact words when possible","replaces":"Superseded practice (optional, correction only)","source":N}
-{"op":"add","kind":"constraint","scope":"global","text":"...","source":N}
-{"op":"add","kind":"open_question","scope":"global","text":"...","source":N}
+{"op":"add","kind":"correction","scope":"global or space:<item ID>","text":"Use the user's exact words when possible","replaces":"Superseded practice (optional, correction only)","source":N}
+{"op":"add","kind":"constraint","scope":"global or space:<item ID>","text":"...","supersedes":"<optional active entry ID to migrate/replace>","source":N}
+{"op":"add","kind":"open_question","scope":"global or space:<item ID>","text":"...","source":N}
 {"op":"add","kind":"context_gap","scope":"space:<item ID listed in control message>","text":"...","source":N}
-{"op":"update","id":"<active entry ID>","text":"Updated wording","source":N}
+{"op":"update","id":"<active entry ID>","text":"Updated wording","scope":"optional global or space:<item ID>","source":N}
 {"op":"close","id":"<active entry ID>","reason":"done or answered","note":"User's answer when reason is answered","source":N}
 </${SEGMENT_LEDGER_BLOCK}>
 <${SEGMENT_MEDIA_BLOCK}>
@@ -159,7 +167,7 @@ export function buildSegmentControlText(input) {
             'Already-written ledger entries not yet in the handoff header (do NOT add again):',
             ...ledgerLines(input.writtenNotInHeader, none),
             '',
-            'Allowed item IDs for context_gap scope (emit no context_gap if none):',
+            'Allowed item IDs for space:<id> scope (emit no context_gap if none):',
             ...(input.spaces.length > 0
                 ? input.spaces.map((space) => `- space:${space.spaceId} name=${oneLine(space.name, 120)}`)
                 : [none]),
@@ -184,7 +192,7 @@ export function buildSegmentControlText(input) {
         '已写入、还没进交接头的账本条目（不要再新增它们）：',
         ...ledgerLines(input.writtenNotInHeader, none),
         '',
-        'context_gap 的 scope 只能用下面这些事项的 ID（没有就不要写 context_gap）：',
+        '事项级 scope 可用的活跃事项 ID（没有就不要写 context_gap，单事项条目也只用这里列出的 ID）：',
         ...(input.spaces.length > 0
             ? input.spaces.map((space) => `- space:${space.spaceId} name=${oneLine(space.name, 120)}`)
             : [none]),
@@ -542,19 +550,103 @@ export const RETAINED_FINAL_TEXT_PREFIX_EN = 'Bunny finally said to the user in 
 export function retainedFinalText(text) {
     return `${isBunnyEnglishLocale() ? RETAINED_FINAL_TEXT_PREFIX_EN : RETAINED_FINAL_TEXT_PREFIX_ZH}${text}`;
 }
-/** An older user message rewritten because of media or host text around the words. */
-export function retainedUserWords(displayMessageId, words, attachments) {
+/**
+ * An older user message rewritten because of media or host text around the words.
+ * @internal Exported only for focused tests.
+ */
+export function retainedUserWords(displayMessageId, words, attachments, time) {
+    const timePartEn = time ? `time: ${time}, ` : '';
+    const timePartZh = time ? `时间：${time}，` : '';
     if (isBunnyEnglishLocale()) {
         return [
-            `User's words (message ID: ${displayMessageId}):`,
-            words,
+            `User's words (${timePartEn}message ID: ${displayMessageId}):`,
+            ...(words ? [words] : []),
             ...attachments.map((asset) => `[Attachment ${asset.assetId} (${asset.name}): ${asset.description ?? 'no description'}]`),
         ].join('\n');
     }
     return [
-        `用户原话（消息 ID：${displayMessageId}）：`,
-        words,
+        `用户原话（${timePartZh}消息 ID：${displayMessageId}）：`,
+        ...(words ? [words] : []),
         ...attachments.map((asset) => `[附件 ${asset.assetId}（${asset.name}）：${asset.description ?? '没有描述'}]`),
     ].join('\n');
+}
+/** Single consolidated host note carrying chronological older user words, timestamps and display IDs. */
+export function retainedOlderUserWordsNote(entries) {
+    return entries
+        .map((entry) => retainedUserWords(entry.displayMessageId, entry.words, entry.attachments, entry.time))
+        .join('\n\n');
+}
+const OLDER_WORDS_HEADER_ZH = /^用户原话（(?:时间：([^，\n]+)，)?消息 ID：([^）\n]+)）：$/u;
+const OLDER_WORDS_HEADER_EN = /^User's words \((?:time: ([^,\n]+), )?message ID: ([^)\n]+)\):$/u;
+const OLDER_ATTACHMENT_ZH = /^\[附件 ([^（\n]+)（([^）\n]+)）：([^\]]+)\]$/u;
+const OLDER_ATTACHMENT_EN = /^\[Attachment ([^\s(\n]+) \(([^)\n]+)\): ([^\]]+)\]$/u;
+function matchOlderWordsHeader(line) {
+    const match = OLDER_WORDS_HEADER_ZH.exec(line) ?? OLDER_WORDS_HEADER_EN.exec(line);
+    if (!match)
+        return undefined;
+    return { time: match[1] ?? '', displayMessageId: match[2] };
+}
+function matchOlderAttachment(line) {
+    const zh = OLDER_ATTACHMENT_ZH.exec(line);
+    if (zh) {
+        const desc = zh[3];
+        return {
+            assetId: zh[1],
+            name: zh[2],
+            ...(desc === '没有描述' ? {} : { description: desc }),
+        };
+    }
+    const en = OLDER_ATTACHMENT_EN.exec(line);
+    if (en) {
+        const desc = en[3];
+        return {
+            assetId: en[1],
+            name: en[2],
+            ...(desc === 'no description' ? {} : { description: desc }),
+        };
+    }
+    return undefined;
+}
+/**
+ * Parses a consolidated `bunny_segment_note` written by {@link retainedOlderUserWordsNote} back
+ * into structured older user-word entries so subsequent compactions and standard emergency
+ * rebuilds can re-select and re-budget them without dropping earlier turns.
+ */
+export function parseRetainedOlderUserWordsNote(text) {
+    if (!text)
+        return undefined;
+    const lines = text.split('\n');
+    const firstHeader = matchOlderWordsHeader(lines[0] ?? '');
+    if (!firstHeader)
+        return undefined;
+    const rawBlocks = [{ header: firstHeader, bodyLines: [] }];
+    for (let i = 1; i < lines.length; i += 1) {
+        const line = lines[i];
+        const header = matchOlderWordsHeader(line);
+        if (header) {
+            const prev = rawBlocks.at(-1);
+            if (prev.bodyLines.at(-1) === '')
+                prev.bodyLines.pop();
+            rawBlocks.push({ header, bodyLines: [] });
+            continue;
+        }
+        rawBlocks.at(-1).bodyLines.push(line);
+    }
+    return rawBlocks.map(({ header, bodyLines }) => {
+        const attachments = [];
+        while (bodyLines.length > 0) {
+            const parsed = matchOlderAttachment(bodyLines.at(-1));
+            if (!parsed)
+                break;
+            bodyLines.pop();
+            attachments.unshift(parsed);
+        }
+        return {
+            displayMessageId: header.displayMessageId,
+            time: header.time,
+            words: bodyLines.join('\n'),
+            attachments,
+        };
+    });
 }
 //# sourceMappingURL=segment-compaction.js.map

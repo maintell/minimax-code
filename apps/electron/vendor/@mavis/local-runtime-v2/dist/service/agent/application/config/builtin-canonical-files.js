@@ -1,6 +1,7 @@
 import { BuiltinAgentCatalog, resolveCanonicalCapabilities, } from '../../builtin/catalog.js';
 import { LEGACY_PRIMARY_AGENT_NAME } from '../../domain/names.js';
 import { DEFAULT_AGENT_SURFACE_FLAGS, } from '../../contracts.js';
+import { AGENT_MODEL_MODE_FOLLOW } from '../../storage/agent-model-mode.js';
 import { AgentConfigError } from '../../storage/canonical-agent-config.js';
 import { BuiltinAgentConfigRepairError } from '../../storage/builtin-agent-files.js';
 import { resolveLocale } from '../../domain/validation.js';
@@ -334,6 +335,7 @@ function toBuiltinCanonicalConfig(definition, modelGroup, capabilities, content)
         xMavis,
         ...(modelGroup?.model ? { model: modelGroup.model } : {}),
         ...(modelGroup?.effort ? { effort: modelGroup.effort } : {}),
+        ...(modelGroup?.modelMode ? { modelMode: modelGroup.modelMode } : {}),
         ...(capabilities.tools === undefined ? {} : { tools: capabilities.tools }),
         // `builtinTools` are tool IDs, not MCP server names. Absence here inherits
         // the ready server inventory, which is the bundled default.
@@ -364,6 +366,11 @@ function builtinMavisConfig(definition, modelGroup) {
     };
 }
 async function resolveBuiltinModelGroup(input) {
+    // Follow names no model, so the catalog resolver below would drop the group
+    // as "no model" and silently fall back to the bundled one.
+    if (input.previous?.modelMode === AGENT_MODEL_MODE_FOLLOW) {
+        return { modelMode: AGENT_MODEL_MODE_FOLLOW };
+    }
     if (input.resolver) {
         return input.resolver({
             ...(input.previous ? { previous: input.previous } : {}),
@@ -381,6 +388,7 @@ function modelGroupFromCanonical(config) {
     const group = {
         ...(config.model ? { model: config.model } : {}),
         ...(config.effort ? { effort: config.effort } : {}),
+        ...(config.modelMode ? { modelMode: config.modelMode } : {}),
         ...(config.xMavis?.contextWindow === undefined
             ? {}
             : { contextWindow: config.xMavis.contextWindow }),

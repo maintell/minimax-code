@@ -94,6 +94,7 @@ export function modifierBit(value) {
             return 2;
         case 'meta':
         case 'command':
+        case 'cmd':
             return 4;
         case 'shift':
             return 8;

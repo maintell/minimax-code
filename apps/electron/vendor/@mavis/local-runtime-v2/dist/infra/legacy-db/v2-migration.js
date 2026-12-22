@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { unlinkMigrationFileIfPresent } from '@mavis/shared/local-runtime-migration-lock';
 import { loadBetterSqlite3Module } from './better-sqlite3-loader.js';
 import { registerLocalAssetSync } from '../file/assets-store.js';
 import { openLocalRuntimeDb } from './db.js';
@@ -650,7 +651,7 @@ function copyOrReconcileSqliteSnapshot(input) {
         sourceDb.prepare('VACUUM INTO ?').run(tempTarget);
     }
     catch (err) {
-        fs.rmSync(tempTarget, { force: true });
+        unlinkMigrationFileIfPresent(tempTarget);
         throw err;
     }
     finally {
@@ -727,16 +728,17 @@ function assertCurrentRuntimeSqliteSchemaComplete(db) {
 function isKnownLocalRuntimeTable(table) {
     return REQUIRED_LOCAL_RUNTIME_TABLES.includes(table);
 }
-function publishSqliteSnapshot(tempTarget, target) {
+/** @internal Exported for focused unit coverage of non-ASCII snapshot lock cleanup. */
+export function publishSqliteSnapshot(tempTarget, target, unlinkFileFn) {
     const lockPath = `${target}.promote.lock`;
     const lockFd = acquireSqliteSnapshotPublishLock(lockPath, target);
     if (lockFd === undefined) {
-        fs.rmSync(tempTarget, { force: true });
+        unlinkMigrationFileIfPresent(tempTarget, unlinkFileFn);
         return false;
     }
     try {
         if (fs.existsSync(target)) {
-            fs.rmSync(tempTarget, { force: true });
+            unlinkMigrationFileIfPresent(tempTarget, unlinkFileFn);
             return false;
         }
         ensureManagedWriteTarget(target, path.dirname(path.dirname(target)));
@@ -744,8 +746,15 @@ function publishSqliteSnapshot(tempTarget, target) {
         return true;
     }
     finally {
+        if (!unlinkMigrationFileIfPresent(lockPath, unlinkFileFn)) {
+            try {
+                fs.futimesSync(lockFd, 0, 0);
+            }
+            catch {
+                // Best-effort backdate so next publisher reclaims immediately.
+            }
+        }
         fs.closeSync(lockFd);
-        fs.rmSync(lockPath, { force: true });
     }
 }
 function acquireSqliteSnapshotPublishLock(lockPath, target) {
@@ -773,7 +782,7 @@ function removeStaleSqliteSnapshotPublishLock(lockPath) {
     try {
         const stat = fs.statSync(lockPath);
         if (Date.now() - stat.mtimeMs > 10 * 60_000) {
-            fs.rmSync(lockPath, { force: true });
+            unlinkMigrationFileIfPresent(lockPath);
         }
     }
     catch {

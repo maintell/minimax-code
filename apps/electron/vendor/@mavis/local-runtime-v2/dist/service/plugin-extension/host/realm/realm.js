@@ -1,5 +1,5 @@
 import vm from 'node:vm';
-import { ABOVE_PROMPT_SITE, Icon, ICON_NAMES, isAbovePromptRenderOptionField, TREE_LIMITS, UI_RENDER_EVENT, } from '@mavis/shared/plugin-extension';
+import { ABOVE_PROMPT_SITE, Icon, ICON_NAMES, isAbovePromptRenderOptionField, SITE_ELEMENTS, TREE_LIMITS, UI_RENDER_EVENT, } from '@mavis/shared/plugin-extension';
 import { EXTENSION_SDK_SPECIFIERS } from '../../contracts.js';
 import * as authorRoot from '../../sdk/author/index.js';
 import { ExtensionError } from '../../sdk/diagnostics.js';
@@ -33,12 +33,14 @@ export class Realm {
     boundary;
     invokeSlot;
     genuine = new WeakMap();
+    /** `<Island>` nodes this realm's element runtime built. */
+    islands = new WeakMap();
     bound = new Map();
     handleSeq = 0;
     registering = false;
     constructor(options) {
         this.options = options;
-        const runtime = createElementRuntime(this.registrar());
+        const runtime = createElementRuntime(this.registrar(), this.islandStamps());
         const { context, boundary, globals } = createHardenedContext(`mcode-extension:${options.pluginId}`, {
             jsx: runtime.jsx,
             jsxs: runtime.jsxs,
@@ -88,6 +90,10 @@ export class Realm {
             limits,
             ...(binding.allowOwnWireHandles ? { allowOwnWireHandles: true } : {}),
             svgScene,
+            isOwnIsland: (candidate) => {
+                const original = this.boundary.toHost(candidate);
+                return this.islands.has(original) || this.options.isTestIsland?.(original) === true;
+            },
             resolveHandle: (candidate) => {
                 const genuine = this.genuine.get(this.boundary.toHost(candidate));
                 if (!genuine)
@@ -167,6 +173,9 @@ export class Realm {
             fn: hook,
         });
     }
+    islandStamps() {
+        return { stamp: (node) => this.islands.set(node, true) };
+    }
     registrar() {
         return {
             register: (callback) => {
@@ -203,7 +212,7 @@ export function sdkModules(runtime) {
     });
     return new Map([
         [SDK_ROOT, Object.freeze({ ...authorRoot })],
-        [SDK_UI, Object.freeze({ ...runtime.ui, Icon, ICON_NAMES })],
+        [SDK_UI, Object.freeze({ ...runtime.ui, Icon, ICON_NAMES, SITE_ELEMENTS })],
         [SDK_JSX_RUNTIME, jsxRuntime],
         [SDK_JSX_DEV_RUNTIME, Object.freeze({ ...jsxRuntime, jsxDEV: runtime.jsx })],
     ]);

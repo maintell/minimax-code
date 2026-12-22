@@ -60,6 +60,46 @@ function originKey(pending) {
         ? JSON.stringify([channel.platform, channel.clientName, channel.chatId, channel.threadId ?? ''])
         : '';
 }
+/** The assigner facts of a new round; the caller is a checked Bunny conversation. */
+export function makeAssignment(nowMs, caller, input) {
+    const { via, reportBack, requestId } = input;
+    return {
+        assignerSessionId: caller.sessionId,
+        assignerAgentName: caller.agentName,
+        assignerWasRoot: caller.sessionType === 'root',
+        reportBack,
+        assignedAt: nowMs(),
+        via,
+        depth: 1,
+        ...(requestId ? { requestId, requestAssignerSessionId: caller.sessionId } : {}),
+    };
+}
+export function createdAssignment(nowMs, input, queued, start) {
+    const { attachments, instruction, takenOver } = start;
+    return {
+        ...makeAssignment(nowMs, start.caller, {
+            via: 'create',
+            reportBack: input.reportBack !== false,
+            requestId: input.requestId,
+        }),
+        goal: input.content,
+        doneWhen: input.doneWhen,
+        userWords: input.userWords,
+        // A takeover is dispatched from the original's report Turn, which has no chat of its
+        // own: like a desktop send, it keeps the chat the work answers in.
+        ...followUpOrigin(input.originChannel, takenOver),
+        ...(input.reviewOf ? { reviewOf: { ...input.reviewOf } } : {}),
+        ...(queued
+            ? {
+                pendingStart: {
+                    content: instruction,
+                    queuedAt: nowMs(),
+                    ...(attachments.length ? { attachments: [...attachments] } : {}),
+                },
+            }
+            : {}),
+    };
+}
 /** An IM send moves replies to its chat; a desktop send keeps where the task answers. */
 export function followUpOrigin(sent, current) {
     const channel = sent ?? current?.originChannel;

@@ -28,6 +28,7 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { ErrorCode, ListRootsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { findMcpAuthRequiredError } from './auth.js';
+import { createMcpJsonSchemaValidator } from './schema-validator.js';
 import { createTransport } from './transport/factory.js';
 import { StandaloneSseOriginLimiter } from './transport/standalone-sse-limiter.js';
 import { MCP_DEFAULTS, NOOP_MCP_RUNTIME_LOGGER, } from './types.js';
@@ -561,7 +562,10 @@ export class McpConnectionPool {
                 }
                 : {}),
         });
-        const client = new Client({ name: 'mavis-local-runtime-mcp', version: '1.0.0' }, { capabilities: { roots: { listChanged: false } } });
+        const client = new Client({ name: 'mavis-local-runtime-mcp', version: '1.0.0' }, {
+            capabilities: { roots: { listChanged: false } },
+            jsonSchemaValidator: createMcpJsonSchemaValidator(),
+        });
         // Respond to roots/list so MCP servers (e.g. Playwright) know the
         // workspace root and don't fall back to their own process.cwd().
         client.setRequestHandler(ListRootsRequestSchema, async () => ({

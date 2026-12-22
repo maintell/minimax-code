@@ -16,7 +16,14 @@ const SPACE_TOOLS = new Set([
     'bunny_task_space_context_read',
     'bunny_task_space_context_write',
     'bunny_task_space_create',
+    'bunny_task_space_delete',
     'bunny_task_space_get',
+    'bunny_task_space_ledger_read',
+    'bunny_task_space_link_session',
+    'bunny_task_space_merge',
+    'bunny_task_space_move_task',
+    'bunny_task_space_split',
+    'bunny_task_space_unlink_session',
     'bunny_task_space_update',
     'space_context_read',
     'space_context_write',
@@ -26,7 +33,11 @@ const SPACE_TOOLS = new Set([
     'cron_create',
     'cron_update',
 ]);
-const CREATE_TOOLS = new Set(['bunny_task_space_create', 'assignment_create']);
+const CREATE_TOOLS = new Set([
+    'bunny_task_space_create',
+    'bunny_task_space_split',
+    'assignment_create',
+]);
 const PATH_TOOLS = new Set([
     'read',
     'glob',
@@ -40,10 +51,12 @@ const PATH_TOOLS = new Set([
 ]);
 const HUMAN_SOURCES = new Set(['api', 'channel:feishu', 'questionnaire']);
 const RE_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu;
-const RE_MVS = /mvs_[0-9a-f]{32}/gu;
+// 兼容已派出的 SSH 任务，其会话 ID 保留了 UUID 分隔符。
+const SESSION_ID = `mvs_(?:[0-9a-f]{32}|${RE_UUID.source})`;
+const RE_MVS = new RegExp(SESSION_ID, 'gu');
 const RE_TASK_ID = /task_[0-9a-zA-Z_-]+/gu;
 const RE_SPACE_LINK = /#bunny\/space\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gu;
-const RE_TASK_LINK = /#bunny\/task\/(mvs_[0-9a-f]{32})/gu;
+const RE_TASK_LINK = new RegExp(`#bunny/task/(${SESSION_ID})`, 'gu');
 const RE_RUN_CODE_TOOL = /tools\.([a-zA-Z0-9_]+)\s*\(/gu;
 const RE_SPACE_PATH = /\/bunny\/spaces\/(?:(?:[^/"\s]*-)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|(default))(?:\/|"|\s|$)/gu;
 const RE_WS_SCOPE = /"scope"\s*:\s*"space:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gu;
@@ -231,7 +244,7 @@ function attributeUserLinksAndPaths(userText, lookup, matched) {
         if (sp && lookup.hasSpace(sp))
             addRule(matched, sp, 'L1c:task_link');
     }
-    if (userText.includes('<user-provided-context>')) {
+    if (userText.includes('<user-provided-context>') || userText.includes('<filepath>')) {
         addSpacePathsFromText(userText, lookup, matched, 'L1c:user_context_path');
     }
 }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 const TRANSCRIPT_DIRECTORY_MODE = 0o700;
 const TRANSCRIPT_FILE_MODE = 0o600;
 const TRANSCRIPT_FILE_SUFFIXES = ['.compatible.jsonl', '.codex.jsonl'];
@@ -402,6 +402,7 @@ async function appendCodexBoundedJsonl(path, sessionMeta, rows, maxBytes) {
 }
 async function writeJsonl(path, rows, maxBytes, preserveFirst) {
     const text = boundedJsonl(rows, maxBytes, preserveFirst);
+    await mkdir(dirname(path), { recursive: true, mode: TRANSCRIPT_DIRECTORY_MODE });
     await writeFile(path, text, { encoding: 'utf8', mode: TRANSCRIPT_FILE_MODE });
 }
 function boundedJsonl(rows, maxBytes, preserveFirst) {

@@ -13,14 +13,13 @@
  * 默认不排序——rg `--sort*` 会禁用并行，大目录变慢；结果被 limit 截断时在
  * notice 里提示可用排序让「留下的」更可能相关。
  */
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { defaultScanNoiseDirectoriesInSearchRoot, defaultScanExcludeArgs, filterGlobPaths, findGlobMagicIndex, globToPathRegex, isBroadFileScan, isNarrowSearchRoot, resolveGlobStaticSearchRoot, } from '../shared/rg-scan-policy.js';
 import { withCompatibleGlobToolResponse } from '../plugin-hooks/vendor-tool-response.js';
 import { isSensitiveSearchRoot, privateRuntimeExcludeArgs, sensitiveExcludeArgs, } from '../desktop/local-sensitive.js';
 import { createDesktopOutputContinuation } from '../desktop/output-limit.js';
 import { withDesktopCompletenessReport } from '../desktop/ptc-result-projection.js';
 import { LocalGlobToolDef } from './defs.js';
-import { resolveSearchRoot, textResult } from './paths.js';
+import { isConnectorAvailabilityError, resolveSearchRoot, textResult, workspacePathImpl, } from './paths.js';
 const DEFAULT_GLOB_LIMIT = 200;
 function isExactFilePattern(pattern) {
     const normalized = pattern.replaceAll('\\', '/');
@@ -63,13 +62,14 @@ export function buildGlobArgs(input) {
 //
 // rg --glob 只匹配相对路径：模型传 `/Users/x/src/**/*.ts` 会静默零结果。
 // 把 pattern 的静态前缀提取为搜索根、剩余部分作相对 pattern。
-export function splitAbsoluteGlob(pattern) {
-    if (!isAbsolute(pattern))
+export function splitAbsoluteGlob(pattern, workspaceRoot = '') {
+    const pathImpl = workspacePathImpl(workspaceRoot);
+    if (!pathImpl.isAbsolute(pattern))
         return { pattern };
     const magicIndex = findGlobMagicIndex(pattern);
     if (magicIndex < 0) {
         // Literal absolute path: search its directory for its basename.
-        return { root: dirname(pattern), pattern: basename(pattern) };
+        return { root: pathImpl.dirname(pattern), pattern: pathImpl.basename(pattern) };
     }
     const prefix = pattern.slice(0, magicIndex);
     const cut = Math.max(prefix.lastIndexOf('/'), prefix.lastIndexOf('\\'));
@@ -81,6 +81,7 @@ export function splitAbsoluteGlob(pattern) {
         root += '/';
     return { root, pattern: pattern.slice(cut + 1) };
 }
+// ─── 工具编排 ──────────────────────────────────────────────────────────
 export class CoreGlobTool {
     workspaceRoot;
     host;
@@ -100,7 +101,8 @@ export class CoreGlobTool {
             throw new Error('glob pattern is required');
         const limit = Math.max(1, Math.floor(input.limit ?? DEFAULT_GLOB_LIMIT));
         const offset = input.offset && input.offset > 0 ? Math.floor(input.offset) : 0;
-        const split = splitAbsoluteGlob(input.pattern);
+        const pathImpl = workspacePathImpl(this.workspaceRoot);
+        const split = splitAbsoluteGlob(input.pattern, this.workspaceRoot);
         const patternRoot = split.root;
         let effectivePattern = split.pattern;
         // The permission gate reviews `input.path` — an absolute pattern is only
@@ -116,13 +118,15 @@ export class CoreGlobTool {
             let patternRootReal;
             try {
                 baseReal = await this.host.fs.realpath(base);
-                patternRootReal = await this.host.fs.realpath(resolve(patternRoot));
+                patternRootReal = await this.host.fs.realpath(pathImpl.resolve(patternRoot));
             }
-            catch {
+            catch (err) {
+                if (isConnectorAvailabilityError(err))
+                    throw err;
                 throw new Error(`glob path does not exist: ${input.path ?? patternRoot}`);
             }
-            const rel = relative(baseReal, patternRootReal);
-            const inside = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+            const rel = pathImpl.relative(baseReal, patternRootReal);
+            const inside = rel === '' || (!rel.startsWith('..') && !pathImpl.isAbsolute(rel));
             if (!inside) {
                 throw new Error(`glob absolute pattern escapes the approved search path (${base}); pass the directory via "path" so the permission gate can review it`);
             }
@@ -141,7 +145,9 @@ export class CoreGlobTool {
         try {
             rootStats = await this.host.fs.stat(searchRoot);
         }
-        catch {
+        catch (err) {
+            if (isConnectorAvailabilityError(err))
+                throw err;
             throw new Error(`glob path does not exist: ${input.path ?? searchRoot}`);
         }
         if (!rootStats.isDirectory()) {

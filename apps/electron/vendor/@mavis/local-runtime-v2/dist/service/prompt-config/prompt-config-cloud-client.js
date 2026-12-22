@@ -85,13 +85,13 @@ export function resolvePromptConfigCloudBaseUrl() {
             return 'https://matrix-test.xaminim.com';
         if (build === 'staging')
             return 'https://matrix-pre.xaminim.com';
-        return 'https://agent.minimaxi.com';
+        return 'https://code.minimax.cn';
     }
     if (build === 'test' || build === 'dev')
         return 'https://matrix-overseas-test.xaminim.com';
     if (build === 'staging')
         return 'https://matrix-overseas-pre.xaminim.com';
-    return 'https://agent.minimax.io';
+    return 'https://code.minimax.io';
 }
 function buildPublicParams(input) {
     const region = getRuntimeRegion();

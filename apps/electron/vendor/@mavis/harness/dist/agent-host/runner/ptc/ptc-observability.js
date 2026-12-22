@@ -1,6 +1,6 @@
 import { ASSIGNMENT_RULE_TOOL_NAMES, BUILTIN_NAMESPACED_TOOL_NAMES, BUNNY_SPACE_TOOL_NAMES, } from '@mavis/agent-tools/namespaced-tools';
 import { isPtcMavisChildToolName, SPACE_TOOL_NAMES, } from '@mavis/agent-tools/ptc';
-import { reportPtcStoreMetrics } from '../observability/ptc-store-metrics.js';
+import { reportPtcInputsMetric, reportPtcStoreMetrics, } from '../observability/ptc-store-metrics.js';
 import { ptcScriptInvocation } from '../../execution/ptc/contracts.js';
 /**
  * Classifies one settled child for metrics without mutating its guest-facing result.
@@ -95,7 +95,7 @@ function readBashExitCode(details) {
     return typeof fromExec === 'number' && Number.isSafeInteger(fromExec) ? fromExec : undefined;
 }
 /** A finished program as the Turn observer counts it. */
-function ptcProgramOutcome(result, durationMs, source = 'inline') {
+function ptcProgramOutcome(result, durationMs, source = 'inline', hasInputs = false) {
     const completed = result.status === 'completed';
     return {
         status: completed ? 'ok' : 'error',
@@ -105,6 +105,7 @@ function ptcProgramOutcome(result, durationMs, source = 'inline') {
         storeWrites: result.storeWrites?.keys.length ?? 0,
         storeLoads: result.storeLoads ?? 0,
         source,
+        hasInputs,
     };
 }
 /** A run_code call that ran a saved script; every other one ran its own code. */
@@ -124,19 +125,17 @@ export function ptcRunCodeSource(args, scriptsEnabled) {
  * Reports what one finished program did. The script loads go first, so a
  * failed program's `import()` attempts still reach the metric.
  */
-export function reportPtcProgramFinished(observer, result, durationMs, 
-/** From `ptcRunCodeSource`; the caller knows whether scripts are on. */
-source) {
+export function reportPtcProgramFinished(observer, result, durationMs, options) {
     for (const load of result.scriptLoads ?? [])
         observer?.scriptLoaded(load.scope, load.status);
-    observer?.programFinished(ptcProgramOutcome(result, durationMs, source));
+    observer?.programFinished(ptcProgramOutcome(result, durationMs, options.source, options.hasInputs === true));
 }
 /**
  * A run_code call refused before any program ran (no Worker, no children).
  *
  * @internal Exported for tests; run_code logs it through logRunCodeRejected.
  */
-export function ptcRejectedProgram(errorCode) {
+export function ptcRejectedProgram(errorCode, hasInputs = false) {
     return {
         status: 'error',
         errorCode,
@@ -145,6 +144,7 @@ export function ptcRejectedProgram(errorCode) {
         storeWrites: 0,
         storeLoads: 0,
         source: 'inline',
+        hasInputs,
     };
 }
 /** Program failure codes of the QuickJS executor (`PtcFailureCode`), reported as is. */
@@ -158,6 +158,8 @@ const PROGRAM_ERROR_LABELS = new Set([
     'invalid_code',
     'invalid_tool_call',
     'invalid_tool_result',
+    // `inputs` admission refusals (run-code-tool.ts admitRunCodeInputs).
+    'invalid_inputs',
     'bridge_limit_exceeded',
     'tool_call_limit_exceeded',
     'tool_result_delivery_failed',
@@ -188,6 +190,7 @@ const BUILTIN_TOOL_LABELS = new Set([
     'web_fetch',
     'web_search',
     'website_deploy',
+    'sendDesktopNotification',
     'task',
     'task_append',
     'task_query',
@@ -292,6 +295,7 @@ export function createPtcTurnObserver(options) {
         script_loads: 0,
         script_load_failures: 0,
         script_saves: 0,
+        inputs_programs: 0,
     };
     const directCallValid = new Map();
     let finished = false;
@@ -307,6 +311,8 @@ export function createPtcTurnObserver(options) {
             summary.store_writes += outcome.storeWrites ?? 0;
             summary.store_loads += outcome.storeLoads ?? 0;
             summary.program_ms_total += durationMs;
+            if (outcome.hasInputs === true)
+                summary.inputs_programs += 1;
             // Failure rate and causes, run time and children per program.
             report(() => {
                 const status = outcome.status;
@@ -324,6 +330,9 @@ export function createPtcTurnObserver(options) {
                 // Registered metrics: reported through the typed API, which lives
                 // outside runner/ptc because this directory's dependencies are bounded.
                 reportPtcStoreMetrics(metrics, { writes: outcome.storeWrites ?? 0, loads: outcome.storeLoads ?? 0 }, surface);
+                if (outcome.hasInputs === true) {
+                    reportPtcInputsMetric(metrics, outcome.status, surface, modelLabels);
+                }
             });
         },
         childCallSettled(toolName, status) {
@@ -591,15 +600,15 @@ function nonNegativeMs(value) {
     return Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
 }
 /** Admission failures also end a run_code call; record why no program ran. */
-export function logRunCodeRejected(context, parentToolCallId, code, wallClock) {
+export function logRunCodeRejected(context, parentToolCallId, refusal) {
     writeRunCodeLog(context, {
         parent_tool_call_id: parentToolCallId ?? null,
         program_status: 'rejected',
-        error_code: code,
+        error_code: refusal.code,
         child_calls: 0,
-        ...ptcTimeoutLogFields(wallClock),
+        ...ptcTimeoutLogFields(refusal.wallClock),
     });
-    context.ptcObserver?.programFinished(ptcRejectedProgram(code));
+    context.ptcObserver?.programFinished(ptcRejectedProgram(refusal.code, refusal.hasInputs === true));
 }
 /**
  * One line per finished program so every outer hint can be traced to its
@@ -661,6 +670,8 @@ export function logRunCodeFinished(context, parentToolCallId, result, children) 
         ...ptcTimeoutLogFields(wallClock, wallClockMs),
         admission_wait_ms: Math.round(admissionWaitMs),
         ...children.timing,
+        inputs_keys_count: children.inputsKeysCount,
+        inputs_bytes: children.inputsBytes,
     });
 }
 function writeRunCodeLog(context, fields) {

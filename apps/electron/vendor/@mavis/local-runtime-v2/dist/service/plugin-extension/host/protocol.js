@@ -16,8 +16,16 @@ export function readAttribution(memory) {
         seq: Atomics.load(memory, ATTRIBUTION_SEQ),
     };
 }
-export function realmKeyOf(pluginId, artifactDigest) {
-    return `${pluginId}@${artifactDigest}`;
+/**
+ * A realm runs one compiled revision: `executionKey` (`ExtensionArtifact.executionKey`) rotates with
+ * the source digest, the compiler and the surface bundle, so a realm never outlives the bundle its
+ * Islands were drawn for.
+ */
+export function executionKeyOf(artifact) {
+    return artifact.executionKey ?? artifact.digest;
+}
+export function realmKeyOf(pluginId, executionKey) {
+    return `${pluginId}@${executionKey}`;
 }
 /** `calls:` whitelist check (two.md §3); always enforced. */
 export function callAllowed(calls, name, server) {

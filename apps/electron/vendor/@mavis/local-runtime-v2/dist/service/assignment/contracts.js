@@ -1,4 +1,4 @@
-import { resolveArtifactRole, sameArtifactPath, } from '@mavis/shared/asset-markup';
+import { resolveArtifactRole, sameArtifactPath, workspaceAssetPathKey, } from '@mavis/shared/asset-markup';
 import { artifactRoleContextFor, artifactRoleOf, isAssignedByBunny, } from '../session-system/index.js';
 /** States in which a task executes and holds one of the user's concurrent slots. */
 export const EXECUTING_ASSIGNMENT_STATES = new Set([
@@ -25,6 +25,7 @@ export const ATTENTION_ASSIGNMENT_STATES = new Set([
  * further tasks wait for a free slot. Spaces have no limit of their own.
  */
 export const MAX_ACTIVE_ASSIGNMENTS = 20;
+export const USER_TYPED_SOURCES = new Set(['api', 'conversation-mutation', 'miniapp']);
 /**
  * Whether a grant also needs the user's second confirmation before it takes effect, by grant path.
  *
@@ -48,6 +49,41 @@ export function isAssignmentOrigin(value) {
         return false;
     return 'assignment' in value || 'assignmentReport' in value;
 }
+function taskArtifactKey(path, scope) {
+    const prefix = scope.executorRuntimeId && `${scope.executorRuntimeId}:`;
+    const value = prefix && path.startsWith(`${prefix}/`) ? path.slice(prefix.length) : path;
+    return workspaceAssetPathKey(value, scope.workspaceDir);
+}
+/** Keep first-delivery order and spelling, but prefer the last explicit role across aliases. */
+export function taskArtifactsByKey(delivered, scope) {
+    const files = new Map();
+    for (const asset of delivered) {
+        const key = taskArtifactKey(asset.path, scope);
+        const previous = files.get(key);
+        if (!previous)
+            files.set(key, asset);
+        else if (asset.role)
+            files.set(key, { path: previous.path, role: asset.role });
+    }
+    return files;
+}
+function namedArtifactPaths(paths, named, scope) {
+    const indexed = new Map(paths.map((path) => [taskArtifactKey(path, scope), path]));
+    const selected = new Map();
+    for (const entry of named) {
+        const key = taskArtifactKey(entry, scope);
+        const match = indexed.get(key);
+        // Legacy calls without a workspace can match an absolute path only if it is unambiguous.
+        if (match || scope.workspaceDir || scope.executorRuntimeId) {
+            selected.set(key, match ?? entry);
+            continue;
+        }
+        const candidates = paths.filter((path) => sameArtifactPath(path, entry));
+        const path = candidates.length === 1 ? candidates[0] : entry;
+        selected.set(taskArtifactKey(path, scope), path);
+    }
+    return [...selected.values()];
+}
 /**
  * The files a task delivered over all its rounds, each path once, for the
  * completion of a task that closes as done. Paths stay as delivered: absolute,
@@ -57,19 +93,18 @@ export function isAssignmentOrigin(value) {
  * task's own declarations); otherwise the ones the task declared. Undeclared artifacts never
  * become deliverables; process material (code, logs, configuration) is in neither list.
  */
-export async function deliveredArtifacts(assets, sessionId, named) {
-    const delivered = await assets(sessionId);
-    const paths = [...new Set(delivered.map((asset) => asset.path))];
+export async function deliveredArtifacts(assets, sessionId, named, scope = {}) {
+    const delivered = [...taskArtifactsByKey(await assets(sessionId), scope).values()];
+    const paths = delivered.map((asset) => asset.path);
     const declared = new Map(delivered.map((asset) => [asset.path, asset.role]));
     const deliverables = named
-        ? [
-            ...new Set(named.map((entry) => paths.find((path) => sameArtifactPath(path, entry)) ?? entry)),
-        ]
+        ? namedArtifactPaths(paths, named, scope)
         : paths.filter((path) => declared.get(path) === 'deliverable');
-    const evidence = paths.filter((path) => !deliverables.includes(path) &&
+    const selected = new Set(deliverables.map((path) => taskArtifactKey(path, scope)));
+    const evidence = paths.filter((path) => !selected.has(taskArtifactKey(path, scope)) &&
         resolveArtifactRole({
             path,
-            ...(named ? { completion: { deliverables, namedByBunny: true } } : {}),
+            ...(named ? { completion: { deliverables: [], namedByBunny: true } } : {}),
             ...(declared.get(path) ? { declared: declared.get(path) } : {}),
         }).role !== 'process');
     const artifacts = [...new Set([...paths, ...deliverables])];
@@ -85,18 +120,24 @@ export async function deliveredArtifacts(assets, sessionId, named) {
  * ({@link artifactRoleContextFor}). A task Bunny did not assign carries no roles, so every
  * file it delivered counts, as before roles existed.
  */
-export async function deliverableCount(assets, sessionId, assignment) {
+export async function deliverableCount(assets, sessionId, assignment, workspaceDir) {
     const delivered = await assets(sessionId);
     if (!isAssignedByBunny(assignment))
         return delivered.length;
     const context = await artifactRoleContextFor(assignment.completion, delivered, () => assets(assignment.assignerSessionId));
-    const declared = new Map(delivered.map((asset) => [asset.path, asset.role]));
-    const candidates = [
-        ...new Set([...declared.keys(), ...(context.completion?.deliverables ?? [])]),
-    ];
-    return candidates.filter((path, index) => !candidates.slice(0, index).some((earlier) => sameArtifactPath(earlier, path)) &&
-        artifactRoleOf(context, { path, ...(declared.get(path) ? { role: declared.get(path) } : {}) })
-            .role === 'deliverable').length;
+    const scope = { workspaceDir, executorRuntimeId: assignment.executorRuntimeId };
+    const key = (path) => taskArtifactKey(path, scope);
+    const recorded = context.completion?.deliverables?.map(key);
+    if (context.completion?.namedByBunny)
+        return new Set(recorded).size;
+    const normalized = {
+        ...context,
+        ...(recorded ? { completion: { deliverables: recorded } } : {}),
+        attachedByBunny: context.attachedByBunny.map(key),
+    };
+    const declared = taskArtifactsByKey(delivered, scope);
+    const candidates = new Set([...declared.keys(), ...(recorded ?? [])]);
+    return [...candidates].filter((path) => artifactRoleOf(normalized, { path, role: declared.get(path)?.role }).role === 'deliverable').length;
 }
 /**
  * The space link a task is opened with.

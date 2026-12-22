@@ -13,21 +13,29 @@ export function createProtectedRootDecisions(options, decisions) {
         check: async (request) => {
             if (roots.length > 0 && writesPaths(request.toolName)) {
                 const session = await sessions.get(request.sessionId);
-                const trusted = trustedExactTargets(request);
-                for (const root of roots) {
-                    if (root.exempts?.(session))
-                        continue;
-                    const protects = exceptTrusted(root.protects ?? isInside, trusted);
-                    if (writesInside(root.directory, session, request, protects) ||
-                        (root.scripts === true &&
-                            (await scriptWritesInside(root.directory, session, request, protects)))) {
-                        return { behavior: 'deny', reason: root.reason };
-                    }
-                }
+                const denial = await findProtectedRootDenial(roots, session, request);
+                if (denial)
+                    return denial;
             }
             return decisions.check(request);
         },
     };
+}
+export async function findProtectedRootDenial(roots, session, request) {
+    if (roots.length === 0 || !writesPaths(request.toolName))
+        return undefined;
+    const trusted = trustedExactTargets(request);
+    for (const root of roots) {
+        if (root.exempts?.(session))
+            continue;
+        const protects = exceptTrusted(root.protects ?? isInside, trusted);
+        if (writesInside(root.directory, session, request, protects) ||
+            (root.scripts === true &&
+                (await scriptWritesInside(root.directory, session, request, protects)))) {
+            return { behavior: 'deny', reason: root.reason };
+        }
+    }
+    return undefined;
 }
 /** The exact files the turn's execution owner hands the Session to write, such as its Plan document. */
 function trustedExactTargets(request) {

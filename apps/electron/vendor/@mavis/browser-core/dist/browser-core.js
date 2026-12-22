@@ -9,7 +9,8 @@ import { browserScriptTimeoutMs, browserScriptActionDeadlineMs, BROWSER_SCRIPT_C
 import { BrowserHeldInput, deliverInputRelease } from './browser-held-input.js';
 import { BrowserDocumentResponseTracker } from './browser-document-response.js';
 import { BrowserMainFrameLoad, MainFrameNavigationPending, pageStillLoadingResult, pendingLoadFacts, pendingNavigationReport, waitStillLoadingResult, } from './browser-main-frame-load.js';
-import { isBrowserOperationInterruption, withTimeout } from './operation-timeout.js';
+import { FULL_PAGE_SCREENSHOT_ACTION_TIMEOUT_MS } from './browser-action-artifacts.js';
+import { browserOperationInterruptionCode, isBrowserOperationInterruption, withTimeout, } from './operation-timeout.js';
 import { aimAtProbe, probeBrowserClickTarget, targetNotInteractableResult, } from './browser-click-interactability.js';
 import { interpretRefAsSelector, } from './browser-ref-selector.js';
 import { BROWSER_REF_REBIND_NOTE, takeReboundRefs } from './browser-ref-rebind.js';
@@ -382,6 +383,7 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
                 }, signal)
                 : await this.runGated(action, programGateInput(op, target), signal, {
                     timeoutMs: programGateTimeout(op),
+                    ...(op.op === 'url' || op.op === 'title' ? { runsDuringLoad: true } : {}),
                     run: () => {
                         this.state.keyboardContinuationTarget = undefined;
                         return this.programOps.run(op);
@@ -549,6 +551,11 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
         this.state.commandTimeoutMs = Math.min(this.commandTimeoutMs, timeoutMs);
         this.state.actionDeadlineAt = Date.now() + timeoutMs;
         const recoveryGeneration = this.state.cdpHelper.getInterruptionRecoveryState().generation;
+        // A screenshot (also the host's automatic one after an action) never writes: when it is cut
+        // off, the page keeps loading and the connection stays, and the late image is dropped. A
+        // reset would detach in the middle of the capture (over the Chrome extension that left a
+        // full-page capture's enlarged layout on the page).
+        const captureOnly = action === 'screenshot';
         this.documentResponses.beginAction();
         const abortResult = new Promise((_resolve, reject) => {
             controller.signal.addEventListener('abort', () => {
@@ -561,7 +568,10 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
                 // server already answered (a submit's 302, or the new document
                 // arriving) is the result of an earlier write; stopping it would
                 // leave the submitted form on screen as if nothing happened.
-                if (!dialogInterrupted && !this.jsDialogs.current() && !this.mainFrameLoad.answered) {
+                if (!captureOnly &&
+                    !dialogInterrupted &&
+                    !this.jsDialogs.current() &&
+                    !this.mainFrameLoad.answered) {
                     void this.state.transport.stopLoading().catch(() => undefined);
                 }
                 reject(new Error(timedOut
@@ -602,7 +612,7 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
                 waitKind === 'timeout' ||
                 // Lifting a held key or button is browser-side input: never kept waiting.
                 action === INPUT_RELEASE_ACTION ||
-                (program !== undefined && action === 'wait_for');
+                (program !== undefined && (action === 'wait_for' || program.runsDuringLoad === true));
             if (!runsDuringLoad && this.mainFrameLoad.pending) {
                 // Renderer commands wait for the pending commit; wait for it here with
                 // browser-side events instead, and report a page that is still
@@ -767,7 +777,9 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
             // action timer fires. Either interruption leaves an already-sent CDP
             // side effect uncertain, so never release the action gate until the
             // connection has been reset or the session has been poisoned.
-            if (controller.signal.aborted || isBrowserOperationInterruption(error)) {
+            const skipCaptureConnectionReset = captureOnly && browserOperationInterruptionCode(error) !== 'BROWSER_TRANSPORT_CLOSED';
+            if ((controller.signal.aborted || isBrowserOperationInterruption(error)) &&
+                !skipCaptureConnectionReset) {
                 if (!controller.signal.aborted && !this.mainFrameLoad.answered) {
                     void this.state.transport.stopLoading().catch(() => undefined);
                 }
@@ -793,6 +805,16 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
                     ? recovered && (await stopPageExecution(this.state))
                     : true;
                 this.poisoned = !recovered || !settled || !released || !responsive;
+            }
+            else if (skipCaptureConnectionReset &&
+                this.state.captureScreenshot !== undefined &&
+                (controller.signal.aborted || isBrowserOperationInterruption(error))) {
+                // A provider screenshot hook (Electron full-page scroll-stitching) may
+                // temporarily scroll the live page; keep the session gate held until
+                // its cleanup finishes, without resetting the CDP connection.
+                const settled = await this.settleInterruptedOperation(startResult, actionResult, this.commandTimeoutMs);
+                if (!settled)
+                    this.poisoned = true;
             }
             throw error;
         }
@@ -1403,6 +1425,7 @@ const PROGRAM_GATE_ACTION = {
     click: 'click',
     dblclick: 'double_click',
     hover: 'hover',
+    scrollIntoView: 'scroll',
     check: 'check',
     uncheck: 'uncheck',
     fill: 'fill',
@@ -1448,7 +1471,9 @@ function programGateTimeout(op) {
                 op.op === 'waitFor' ||
                 op.op === 'waitForResponse'
                 ? 30_000
-                : 5_000));
+                : op.op === 'screenshot' && op.fullPage === true
+                    ? FULL_PAGE_SCREENSHOT_ACTION_TIMEOUT_MS
+                    : 5_000));
     return Math.min(MAX_ACTION_TIMEOUT_MS, inner + PENDING_LOAD_WAIT_MS + PROGRAM_GATE_MARGIN_MS);
 }
 /** What the write record and the action rules see as the op's target. */
@@ -1518,6 +1543,10 @@ function actionDeadline(action, input, requestedMs, fallback, focusedKeyboard = 
     }
     if (action === 'run_script')
         return browserScriptActionDeadlineMs(input);
+    // A full-page capture has its own deadline, longer than the command budget.
+    if (action === 'screenshot' && input.scope === 'fullPage') {
+        return Math.max(requested, FULL_PAGE_SCREENSHOT_ACTION_TIMEOUT_MS);
+    }
     if (action !== 'wait' && action !== 'wait_for')
         return requested;
     // `wait.timeout` is the condition budget. Keep a small cleanup margin so a

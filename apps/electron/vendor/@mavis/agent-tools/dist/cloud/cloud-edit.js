@@ -111,7 +111,11 @@ let CloudEditTool = (() => {
             const tool = createEditTool(this.workspaceRoot, { operations: capture.operations });
             let piResult;
             try {
-                piResult = await executeEditWithLineNumberRetry(tool, { path: abs, edits: piEdits }, signal);
+                piResult = await executeEditWithLineNumberRetry(tool, {
+                    path: abs,
+                    edits: piEdits,
+                    ...(replacedCount !== undefined ? { replacedCount } : {}),
+                }, signal);
             }
             catch (error) {
                 const failure = signal?.aborted ? undefined : fileStorageFailure(EditToolDef.name, error);

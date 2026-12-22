@@ -1,6 +1,6 @@
-import { desktopToolFailure, isBuiltinSkillDisabled, isDesktopToolErrorCode, isPtcTopLevelNamespacedToolName, namespaceForSkill, namespaceMetricLabel, namespacesUnlockingToolName, sharedReadsForNamespace, skillForNamespace, } from '@mavis/agent-tools/namespaced-tools';
+import { desktopToolFailure, isBuiltinSkillDisabled, isDesktopToolErrorCode, isPtcTopLevelNamespacedToolName, namespaceMetricLabel, namespacesForSkill, namespacesUnlockingToolName, sharedReadsForNamespace, skillsForNamespace, } from '@mavis/agent-tools/namespaced-tools';
 import { incrementMetric, managedToolErrorCodeLabel, managedToolLabel, observeMetric, } from '@mavis/shared/local-runtime-logging/metric-registry';
-import { ManagedSkillReceipts, } from '@mavis/shared/local-runtime-managed-skills';
+import { isTrustedManagedSkillResultDetails, ManagedSkillReceipts, } from '@mavis/shared/local-runtime-managed-skills';
 /**
  * The Skill gate and the Skill-result append for namespaced builtin tools.
  *
@@ -132,14 +132,26 @@ function appendUnlockedTools(skillTool, tools, deps) {
                 if (skill === undefined)
                     return result;
                 deps.receipts.markLoaded(ctx.sessionId, skill);
-                const namespace = namespaceForSkill(skill);
-                if (namespace === undefined)
+                // A Skill can unlock more than one namespace: its own, plus every
+                // namespace that lists it in `unlockSkills`. Each one contributes its
+                // own block, so a legacy Skill keeps teaching the tools it always did.
+                const namespaces = namespacesForSkill(skill);
+                if (namespaces.length === 0)
                     return result;
-                const unlocked = renderUnlockedNamespaceTools(skill, namespace, tools, {
-                    ptc: deps.ptc === true,
-                    coordinator: deps.coordinator === true,
-                });
-                if (unlocked === undefined) {
+                const appended = [];
+                for (const namespace of namespaces) {
+                    const unlocked = renderUnlockedNamespaceTools(skill, namespace, tools, {
+                        ptc: deps.ptc === true,
+                        coordinator: deps.coordinator === true,
+                    });
+                    if (unlocked !== undefined) {
+                        incrementMetric(deps.metrics, 'managed_skill_append_total', 1, {
+                            namespace: namespaceMetricLabel(namespace),
+                            outcome: 'appended',
+                        });
+                        appended.push(unlocked);
+                        continue;
+                    }
                     // A namespace whose tools load by default (the memory tools, a
                     // coordinator's Cron tools) has nothing to append, but the tools do
                     // exist — saying "no tool is available" would contradict the tool list
@@ -150,19 +162,16 @@ function appendUnlockedTools(skillTool, tools, deps) {
                             namespace: namespaceMetricLabel(namespace),
                             outcome: 'already_loaded',
                         });
-                        return withAppendedText(result, alreadyLoadedNote(namespace, alreadyLoaded));
+                        appended.push(alreadyLoadedNote(namespace, alreadyLoaded));
+                        continue;
                     }
                     incrementMetric(deps.metrics, 'managed_skill_append_total', 1, {
                         namespace: namespaceMetricLabel(namespace),
                         outcome: 'no_tools',
                     });
-                    return withAppendedText(result, noToolsNote(skill, namespace));
+                    appended.push(noToolsNote(skill, namespace));
                 }
-                incrementMetric(deps.metrics, 'managed_skill_append_total', 1, {
-                    namespace: namespaceMetricLabel(namespace),
-                    outcome: 'appended',
-                });
-                return withAppendedText(result, unlocked);
+                return withAppendedText(result, appended.join('\n\n'));
             },
         },
     };
@@ -283,7 +292,7 @@ function renderUnlockedTools(skill, tools, ptc, coordinator) {
         JSON.stringify(definitions),
     ].join('\n');
 }
-/** The Skill name of a successful `skill` read, or undefined for anything else. */
+/** The Skill name of a successful builtin `skill` read, or undefined for anything else. */
 function loadedSkillName(input, result) {
     const requested = requestedSkillName(input);
     const details = result.details;
@@ -292,7 +301,8 @@ function loadedSkillName(input, result) {
         details?.kind !== 'skill' ||
         details.found !== true ||
         details.readable !== true ||
-        details.skill !== requested) {
+        details.skill !== requested ||
+        !isTrustedManagedSkillResultDetails(details)) {
         return undefined;
     }
     return requested;
@@ -309,17 +319,16 @@ function requestedSkillName(input) {
  * before its name is registered in `BUILTIN_NAMESPACE_TOOL_NAMES`.
  */
 function unlockingSkills(namespace, name, disabledSkillNames) {
-    const ownCandidate = namespace === undefined ? undefined : skillForNamespace(namespace);
-    const ownEnabled = isBuiltinSkillDisabled(ownCandidate, disabledSkillNames)
-        ? undefined
-        : ownCandidate;
+    const ownCandidates = namespace === undefined ? [] : skillsForNamespace(namespace);
+    const ownCandidate = ownCandidates[0];
+    const ownEnabled = ownCandidates.filter((skill) => !isBuiltinSkillDisabled(skill, disabledSkillNames));
     const shared = namespacesUnlockingToolName(name)
         .filter((candidate) => candidate !== namespace)
-        .map((candidate) => skillForNamespace(candidate))
-        .filter((skill) => skill !== undefined && !isBuiltinSkillDisabled(skill, disabledSkillNames));
+        .flatMap((candidate) => skillsForNamespace(candidate))
+        .filter((skill) => !isBuiltinSkillDisabled(skill, disabledSkillNames));
     return {
         own: ownCandidate,
-        all: [...new Set([...(ownEnabled === undefined ? [] : [ownEnabled]), ...shared])],
+        all: [...new Set([...ownEnabled, ...shared])],
     };
 }
 /**

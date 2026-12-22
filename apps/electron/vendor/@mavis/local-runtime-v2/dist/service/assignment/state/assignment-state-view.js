@@ -94,7 +94,7 @@ export class AssignmentStateView {
             assignerAgentName: BUNNY_AGENT_NAME,
             archived: false,
         });
-        const records = await Promise.all(tasks.map((task) => this.options.sessions.get(task.sessionId)));
+        const records = await Promise.all(tasks.map(({ sessionId, assignment }) => this.options.sessions.get(sessionId, assignment)));
         const live = new Set();
         const statuses = await Promise.all(tasks.map(async ({ assignment }, index) => {
             const session = records[index];

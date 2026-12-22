@@ -1,32 +1,44 @@
+function createSessionScopedHistoryReader(sessionId, history) {
+    let cached;
+    return (targetSessionId) => {
+        if (targetSessionId !== sessionId)
+            return history.inspectActive(targetSessionId);
+        cached ??= history.inspectActive(targetSessionId);
+        return cached;
+    };
+}
+function findLatestUserTurnId(snapshot) {
+    for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
+        const message = snapshot.messages[index];
+        if (isUserRoleRecord(message))
+            return snapshot.turnIdVector?.[index];
+    }
+    return undefined;
+}
+function isUserRoleRecord(value) {
+    return value !== null && typeof value === 'object' && Reflect.get(value, 'role') === 'user';
+}
 export function createTurnContinuationService(options) {
-    const history = { inspect: (sessionId) => options.history.inspectActive(sessionId) };
-    const decide = async (sessionId) => {
+    const decide = async (sessionId, includeProvenance) => {
         if (options.execution.activeTurnId(sessionId)) {
             return { state: 'running', previousTurnFailed: false };
         }
+        const readHistory = createSessionScopedHistoryReader(sessionId, options.history);
         const terminal = await options.previousTurn.readTerminal(sessionId);
         const failedTurnId = terminal?.outcome === 'failed' ? terminal.turnId : undefined;
         const inspection = await options.harness.inspectContinuation({
             sessionId,
-            history,
+            history: { inspect: readHistory },
             ...(failedTurnId !== undefined ? { failedTurnId } : {}),
         });
         const previousTurnFailed = failedTurnId !== undefined;
         logWaitDecision(options.logger, { sessionId, terminal, previousTurnFailed, inspection });
+        if (!includeProvenance || inspection.state !== 'available') {
+            return { state: inspection.state, previousTurnFailed };
+        }
         // Keep the source of the input being resumed, never the last IM chat used
         // by this Session. Repeated retries may have no new user message.
-        const snapshot = await options.history.inspectActive(sessionId);
-        let continuedFromTurnId;
-        for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
-            const message = snapshot.messages[index];
-            if (typeof message === 'object' &&
-                message !== null &&
-                'role' in message &&
-                message.role === 'user') {
-                continuedFromTurnId = snapshot.turnIdVector?.[index];
-                break;
-            }
-        }
+        const continuedFromTurnId = findLatestUserTurnId(await readHistory(sessionId));
         return {
             state: inspection.state,
             previousTurnFailed,
@@ -34,11 +46,11 @@ export function createTurnContinuationService(options) {
         };
     };
     return {
-        inspect: async (sessionId) => ({ state: (await decide(sessionId)).state }),
+        inspect: async (sessionId) => ({ state: (await decide(sessionId, false)).state }),
         continueTurn: async (input) => {
             if (input.signal?.aborted)
                 return { accepted: false, reason: 'unavailable' };
-            const decision = await decide(input.sessionId);
+            const decision = await decide(input.sessionId, true);
             if (input.signal?.aborted)
                 return { accepted: false, reason: 'unavailable' };
             if (decision.state === 'running')

@@ -200,10 +200,19 @@ export function resolveGlobalConstraintsTitle() {
     return isBunnyEnglishLocale() ? GLOBAL_CONSTRAINTS_TITLE_EN : GLOBAL_CONSTRAINTS_TITLE;
 }
 export function globalConstraintLine(entry) {
+    const details = [];
     if (isBunnyEnglishLocale()) {
-        return `- ${entry.text}${entry.expiresAtMs === undefined ? '' : ` (expires ${ledgerLocalTime(entry.expiresAtMs)})`}`;
+        if (entry.kind === 'correction' && entry.replaces)
+            details.push(`Do not: ${entry.replaces}`);
+        if (entry.expiresAtMs !== undefined)
+            details.push(`expires ${ledgerLocalTime(entry.expiresAtMs)}`);
+        return `- ${entry.text}${details.length ? ` (${details.join('; ')})` : ''}`;
     }
-    return `- ${entry.text}${entry.expiresAtMs === undefined ? '' : `（到期 ${ledgerLocalTime(entry.expiresAtMs)}）`}`;
+    if (entry.kind === 'correction' && entry.replaces)
+        details.push(`不要再：${entry.replaces}`);
+    if (entry.expiresAtMs !== undefined)
+        details.push(`到期 ${ledgerLocalTime(entry.expiresAtMs)}`);
+    return `- ${entry.text}${details.length ? `（${details.join('；')}）` : ''}`;
 }
 // Refusals.
 /** A task asked to start more work beside it (session-system/assignment-tasks/). */
@@ -226,5 +235,27 @@ export function resolvePermissionTaskSpaceFiles() {
     return isBunnyEnglishLocale()
         ? 'Not allowed here: an item’s context.md, meta.json, data/, and .db/ are maintained solely by Bunny and are read-only in tasks. Put any decisions or deliverables to record in your final reply; Bunny will update context.md after verification.'
         : PERMISSION_TASK_SPACE_FILES;
+}
+const TASK_OUTPUT_LIMIT_CONTINUATION_ZH = wrapSystemReminder([
+    '上一条回复因单次输出长度上限被截断，已输出的半截正文保留在上方。不要从头重写或重复已输出部分：请紧接截断点继续完成剩余正文、代码或工具调用，确保需要交付的文件已完整落盘并校验无误后再结束本轮。',
+]);
+const TASK_OUTPUT_LIMIT_CONTINUATION_EN = wrapSystemReminder([
+    'Your previous response was cut off by the single-response output token limit; the partial text already produced is kept above. Do not start over or repeat what was already written: continue directly from the cut-off point to finish any remaining text, code, or tool calls, and verify that all deliverable files are written completely to disk before ending this round.',
+]);
+export function resolveTaskOutputLimitContinuationPrompt() {
+    return isBunnyEnglishLocale()
+        ? TASK_OUTPUT_LIMIT_CONTINUATION_EN
+        : TASK_OUTPUT_LIMIT_CONTINUATION_ZH;
+}
+const TASK_TRUNCATED_TOOL_CALL_RETRY_ZH = wrapSystemReminder([
+    '上一条回复在生成工具调用参数时因单次输出长度上限被截断，该残缺工具调用未被执行且该条响应已丢弃。请更精简地重新输出或将大型写入拆分为小步完成，确保工具参数完整闭合。',
+]);
+const TASK_TRUNCATED_TOOL_CALL_RETRY_EN = wrapSystemReminder([
+    'Your previous response hit the single-response output token limit in the middle of a tool call; that incomplete tool call was not executed and the cut-off response was discarded. Retry more concisely or split large writes into smaller steps so every tool call is complete.',
+]);
+export function resolveTaskTruncatedToolCallRetryPrompt() {
+    return isBunnyEnglishLocale()
+        ? TASK_TRUNCATED_TOOL_CALL_RETRY_EN
+        : TASK_TRUNCATED_TOOL_CALL_RETRY_ZH;
 }
 //# sourceMappingURL=task-session.js.map

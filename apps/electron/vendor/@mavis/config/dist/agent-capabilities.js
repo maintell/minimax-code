@@ -81,6 +81,7 @@ export const AGENT_CAPABILITY_OWNED_SKILL_IDS = [
     'miniapp-creator',
     'extension-creator',
     'plugin-management',
+    'visualize',
 ];
 const ROOT_KEYS = new Set([
     'modelConfigId',

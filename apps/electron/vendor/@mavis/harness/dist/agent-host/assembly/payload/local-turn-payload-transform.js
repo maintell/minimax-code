@@ -7,10 +7,9 @@ import { CUSTOM_PROVIDER_ID_PREFIX, MINIMAX_API_PROVIDER_ID } from '@mavis/confi
 import { resolveInputWakeReason } from '../../preparation/turn-wake-reasons.js';
 import { resolveGatewayFileUploadEndpoint } from './file-api-endpoint.js';
 import { readTrustedAgentCoordination } from '../local-turn-tool-catalog-source.js';
-import { buildMessagesFileApiPatcher, } from './messages-file-api-patcher.js';
+import { buildMessagesFileApiPatcher, DEFAULT_FILE_API_TTL_SEC, } from './messages-file-api-patcher.js';
 const OPENPLATFORM_THINKING_VARIANTS_CAPABILITY = 'openplatform_thinking_variants';
 const DEFAULT_FILE_API_REF_SCHEME = 'mm_file://';
-const DEFAULT_FILE_API_TTL_SEC = 43_200;
 /**
  * Builds the provider payload transform owned by the v2 Turn executor.
  * Credential-bearing provider setup remains in the model resolver; this

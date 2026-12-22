@@ -150,7 +150,7 @@ export function isAgentCursorVisible(options) {
         return false;
     return true;
 }
-export async function captureTabScreenshotWithoutAgentCursor(tab, params, getWebContents) {
+export async function captureTabScreenshotWithoutAgentCursor(tab, params, getWebContents, signal) {
     const startedAt = Date.now();
     return withAgentCursorHiddenForCapture(tab, async () => {
         if (params.scope === 'fullPage') {
@@ -170,7 +170,7 @@ export async function captureTabScreenshotWithoutAgentCursor(tab, params, getWeb
                     .normalizeCapturedImage(nativeImage.createFromBitmap(bitmap, { width, height }))
                     .toPNG()
                     .toString('base64'),
-            });
+            }, signal);
         }
         const webContents = getWebContents(tab);
         if (!webContents || webContents.isDestroyed())

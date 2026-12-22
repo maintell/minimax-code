@@ -260,7 +260,8 @@ const LLM_CONTEXT_OVERFLOW_MESSAGE_RES = [
     // Together: `is longer than the model's context length`; llama.cpp: `exceeds the available context size`.
     /\bis longer than the model'?s context length\b|\bexceeds the available context size\b/i,
 ];
-const LLM_USAGE_LIMIT_UPSTREAM_STATUS_CODES = [2056, 2067];
+export const MINIMAX_TOKEN_PLAN_LIMIT_CODE = 2056;
+const LLM_USAGE_LIMIT_UPSTREAM_STATUS_CODES = [MINIMAX_TOKEN_PLAN_LIMIT_CODE, 2067];
 const LLM_USAGE_LIMIT_UPSTREAM_STATUS_CODE_SET = new Set(LLM_USAGE_LIMIT_UPSTREAM_STATUS_CODES);
 const LLM_USAGE_LIMIT_UPSTREAM_STATUS_CODE_RE = /\b(?:2056|2067)\b/u;
 // MiniMax "请求处理超时，请稍后重试 (2066)": the provider gave up on the request
@@ -1141,10 +1142,20 @@ export const UPSTREAM_STATUS_CODE_MAP = {
     // MiniMax internal status: 余额不足 → 50110
     1400010161: LLM_ERROR_CODES.LLM_CREDITS_EXHAUSTED,
     // MiniMax internal status: 用量超限 → 42212
-    2056: LLM_ERROR_CODES.USAGE_LIMIT_EXCEEDED,
+    [MINIMAX_TOKEN_PLAN_LIMIT_CODE]: LLM_ERROR_CODES.USAGE_LIMIT_EXCEEDED,
     // Token Plan 已达限且积分自动消耗关闭 → 42212
     2067: LLM_ERROR_CODES.USAGE_LIMIT_EXCEEDED,
 };
+/** A gateway status_code takes precedence over the numeric suffix in older SDK errors. */
+export function readMiniMaxUsageLimitCode(raw) {
+    const { statusCode, message } = tryExtractFromPayload(typeof raw === 'string' ? { message: raw } : raw);
+    if (statusCode !== undefined && validHttpStatus(statusCode) === undefined) {
+        return isLLMUsageLimitUpstreamStatusCode(statusCode) ? statusCode : undefined;
+    }
+    const suffix = message?.match(/[（(]\s*(\d{4})\s*[）)]\s*$/u);
+    const code = Number(suffix?.[1]);
+    return isLLMUsageLimitUpstreamStatusCode(code) ? code : undefined;
+}
 function upstreamStatusCodesForTarget(target) {
     return Object.entries(UPSTREAM_STATUS_CODE_MAP)
         .filter(([, mapped]) => mapped === target)

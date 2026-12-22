@@ -255,6 +255,9 @@ export async function readShadowAccountInfo(executable, options = {}) {
                 username: fields.username ?? '',
                 saved,
                 ...(saved && fields.savedUser ? { savedUser: fields.savedUser } : {}),
+                ...(fields.kind === 'microsoft' && fields.passwordless === '1'
+                    ? { passwordless: true }
+                    : {}),
             });
         });
     });

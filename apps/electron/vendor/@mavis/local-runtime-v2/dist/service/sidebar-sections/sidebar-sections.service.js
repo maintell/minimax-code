@@ -6,9 +6,9 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { deletePreferenceValue, readPreferenceValue, upsertPreferenceValue, } from '../../infra/db/preference-values.js';
 import { projects } from '../../infra/db/schema/projects.js';
 import { sessions } from '../../infra/db/schema/sessions.js';
-import { SIDEBAR_PINNED_BLOCK_ID, SIDEBAR_SECTIONS_IMPORTED_PREFERENCE_KEY, SIDEBAR_SECTIONS_PREFERENCE_KEY, } from './contracts.js';
+import { SIDEBAR_BUILTIN_BLOCK_IDS, SIDEBAR_PINNED_BLOCK_ID, SIDEBAR_SECTIONS_IMPORTED_PREFERENCE_KEY, SIDEBAR_SECTIONS_PREFERENCE_KEY, } from './contracts.js';
 import { assignTarget, commitPin as commitPinRule, deleteSection as deleteSectionRule, rollbackPin as rollbackPinRule, sectionOf, } from './pin-rules.js';
-import { applyNamedBlockOrder, assignedIdsOf, isSshOwnedKey, normalizeOrderRecord, normalizeSectionName, orderIdsByRecord, orderSidebarBlocks, projectKey, sanitizeState, withoutSessionInOrders, } from './state.js';
+import { applyNamedBlockOrder, assignedIdsOf, hasCustomBlockOrder, isSshOwnedKey, normalizeOrderRecord, normalizeSectionName, orderIdsByRecord, orderSidebarBlocks, projectKey, sanitizeState, withoutSessionInOrders, } from './state.js';
 const UNSECTIONED_PROJECT_LIMIT = 100;
 export class SidebarSectionError extends Error {
     code;
@@ -163,16 +163,20 @@ export class SidebarSectionsService {
         });
     }
     /**
-     * Persist the top-to-bottom order of 置顶 and the sections.
+     * Persist the top-to-bottom order of this device's sidebar blocks: the
+     * sections and the built-in 项目 / 最近任务 blocks.
      *
      * The current order is the base, so naming part of it moves only those blocks
      * and leaves every other block exactly where the user put it. Rebuilding from
-     * creation order instead would push each unnamed block to the end.
+     * creation order instead would push each unnamed block to the end. 置顶 is
+     * fixed on top: naming it in another position leaves it first, and the order
+     * returned is the one the sidebar actually shows.
      */
     setBlockOrder(input) {
         return this.serializeWrite(() => {
             const state = this.read();
-            const order = applyNamedBlockOrder(orderSidebarBlocks(state.sections.map((section) => section.id), state.blockOrder), input.order);
+            const sectionIds = state.sections.map((section) => section.id);
+            const order = orderSidebarBlocks(sectionIds, applyNamedBlockOrder(orderSidebarBlocks(sectionIds, state.blockOrder), input.order.filter((id) => id !== SIDEBAR_PINNED_BLOCK_ID)));
             this.write({ ...state, blockOrder: order });
             return { order };
         });
@@ -375,7 +379,10 @@ export class SidebarSectionsService {
         return [...active, ...sessionIds.filter((id) => !rows.has(id))];
     }
     write(state) {
-        if (state.sections.length === 0) {
+        // The row is only worth keeping while it remembers something: sections, or
+        // a built-in block order the user dragged into place. Without either it
+        // reads back as the same state an empty row would give.
+        if (state.sections.length === 0 && !hasCustomBlockOrder(state.blockOrder)) {
             deletePreferenceValue(this.options.db, SIDEBAR_SECTIONS_PREFERENCE_KEY);
             return;
         }
@@ -470,8 +477,14 @@ export class SidebarSectionsService {
  * flag, chat order or restore target the Runtime already has always wins.
  */
 function mergeLocalState(state, local, nowMs) {
-    if (local.sections.length === 0)
-        return state;
+    // A copy without a section has nothing to merge by name; it can still carry
+    // the built-in block order the user dragged into place before the first read.
+    if (local.sections.length === 0) {
+        return {
+            ...state,
+            blockOrder: mergeBlockOrder(state, state.sections, local.blockOrder, new Map()),
+        };
+    }
     const { sections, idByLocalId } = mergeSections(state, local, nowMs);
     const assignments = fillMissing(state.assignments, local.assignments, idByLocalId);
     return {
@@ -547,7 +560,8 @@ function mergeBlockOrder(state, sections, localOrder, idByLocalId) {
     if (state.blockOrder.length > 0)
         return state.blockOrder;
     return orderSidebarBlocks(sections.map((section) => section.id), localOrder.flatMap((id) => {
-        if (id === SIDEBAR_PINNED_BLOCK_ID)
+        // 置顶 and the built-in blocks keep their id; only a section id is remapped.
+        if (id === SIDEBAR_PINNED_BLOCK_ID || SIDEBAR_BUILTIN_BLOCK_IDS.includes(id))
             return [id];
         const sectionId = idByLocalId.get(id);
         return sectionId ? [sectionId] : [];

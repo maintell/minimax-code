@@ -15,18 +15,13 @@ const category = sql `case ${sql.join(Object.entries(ARTIFACT_EXTENSIONS).map(([
 function libraryRootAgentCondition(rootAgents) {
     return sql `${sessions.agentName} in (select value from json_each(${JSON.stringify(rootAgents)}))`;
 }
-function visibleSessions(db, { assigned, rootAgents }) {
-    return and(eq(sessions.columnarVersion, 3), sql `coalesce(${sessions.purpose}, '') <> 'bunny-initialized'`, or(ne(sessions.visibility, 'hidden'), assignedByBunnyCondition(assigned), and(libraryRootAgentCondition(rootAgents), eq(sessions.sessionType, 'root'), eq(sessions.runtime, 'pi-agent'))), inArray(sessions.sessionKind, ['conversation', 'task', 'cron']), notExists(db
+function visibleSessions(db, { assigned, rootAgents, excludedSessions }) {
+    return and(eq(sessions.columnarVersion, 3), sql `coalesce(${sessions.purpose}, '') <> 'bunny-initialized'`, excludedSessions && excludedSessions.length > 0
+        ? sql `${sessions.sessionId} not in (select value from json_each(${JSON.stringify(excludedSessions)}))`
+        : undefined, or(ne(sessions.visibility, 'hidden'), assignedByBunnyCondition(assigned), and(libraryRootAgentCondition(rootAgents), eq(sessions.sessionType, 'root'), eq(sessions.runtime, 'pi-agent'))), inArray(sessions.sessionKind, ['conversation', 'task', 'cron']), notExists(db
         .select({ id: sessionSideChats.sideSessionId })
         .from(sessionSideChats)
         .where(eq(sessionSideChats.sideSessionId, sessions.sessionId))));
-}
-export function findArtifactSourceSession(db, visibility, sessionId) {
-    return db
-        .select()
-        .from(sessions)
-        .where(and(eq(sessions.sessionId, sessionId), visibleSessions(db, visibility)))
-        .get();
 }
 function latestAssets(db, visibility) {
     return and(visibleSessions(db, visibility), notExists(db
@@ -186,6 +181,8 @@ export function spaceArtifactCounts(db, facts) {
  * Bunny store (`linked`). A linked session that is gone or hidden stays listed as unavailable.
  */
 export function spaceSourceSessions(db, spaceId, input) {
+    const assignedSet = new Set(input.assigned);
+    const ordinaryLinked = input.linked.filter((id) => !assignedSet.has(id));
     const catalog = sessionDeliveries(db, input, { spaceId });
     const sources = db
         .select({
@@ -197,8 +194,9 @@ export function spaceSourceSessions(db, spaceId, input) {
         .from(catalog)
         .where(and(eq(catalog.spaceId, spaceId), ne(catalog.sessionId, '')))
         .groupBy(catalog.sessionId)
-        .all();
-    const found = new Map((input.linked.length === 0
+        .all()
+        .filter((row) => !assignedSet.has(row.id));
+    const found = new Map((ordinaryLinked.length === 0
         ? []
         : db
             .select({
@@ -207,9 +205,9 @@ export function spaceSourceSessions(db, spaceId, input) {
             workspaceDir: sessions.workspaceDir,
         })
             .from(sessions)
-            .where(and(sql `${sessions.sessionId} in (select value from json_each(${JSON.stringify(input.linked)}))`, visibleSessions(db, input)))
+            .where(and(sql `${sessions.sessionId} in (select value from json_each(${JSON.stringify(ordinaryLinked)}))`, visibleSessions(db, input)))
             .all()).map((row) => [row.id, row]));
-    const linked = input.linked.map((id) => {
+    const linked = ordinaryLinked.map((id) => {
         const row = found.get(id);
         return {
             id,

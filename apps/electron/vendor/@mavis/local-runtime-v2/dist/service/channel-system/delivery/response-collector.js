@@ -13,7 +13,7 @@ import { bunnyReplyPrimaryId } from '@mavis/shared/agent-coordination';
 import { parseMediaTags } from '@mavis/shared';
 import { isTurnLifecycleMessageKind } from '@mavis/shared/turn-message-kind';
 import { toolOnlyChannelReply } from '../../../infra/transport/tool-only-channel-reply.js';
-import { extractToolDetail, formatToolResultFallback, formatToolSummary, sanitizeChannelReplyText, } from './message-format.js';
+import { READ_WIDGET_GUIDE_TOOL_NAME, SHOW_WIDGET_TOOL_NAME, extractToolDetail, formatShowWidgetChannelCard, formatToolResultFallback, formatToolSummary, sanitizeChannelReplyText, } from './message-format.js';
 /**
  * Default filter when none is supplied — equals legacy behavior (concise
  * `result` mode, no tool-call summary). Kept as a const so every "is this the
@@ -29,7 +29,7 @@ export function collectChannelResponseFromMessages(messages, filter, error,
 /** Bunny's session: a wrap_up close without text stays silent instead of sending tool output. */
 options) {
     const f = filter ?? DEFAULT_MESSAGE_FILTER;
-    const collector = new CommittedMessageCollector(f, options?.quietWrapUpClose === true);
+    const collector = new CommittedMessageCollector(f, options?.quietWrapUpClose === true, options?.locale);
     messages.forEach((message) => collector.take(message));
     return collector.finish(error);
 }
@@ -43,6 +43,7 @@ options) {
 class CommittedMessageCollector {
     filter;
     quietWrapUpClose;
+    locale;
     body = '';
     completedBodies = [];
     /** Whether each completed body is a send_to_user delivery (parallel to completedBodies). */
@@ -51,9 +52,16 @@ class CommittedMessageCollector {
     seenToolCall = false;
     finalMessages = 0;
     toolCalls = new Map();
-    constructor(filter, quietWrapUpClose = false) {
+    emittedWidgetIds = new Set();
+    endedWithWidget = false;
+    constructor(filter, quietWrapUpClose = false, locale) {
         this.filter = filter;
         this.quietWrapUpClose = quietWrapUpClose;
+        this.locale = locale;
+    }
+    isVisibleBackgroundTool(toolCall) {
+        return (toolCall.tool_name !== SHOW_WIDGET_TOOL_NAME &&
+            toolCall.tool_name !== READ_WIDGET_GUIDE_TOOL_NAME);
     }
     take(message) {
         if (message.role === 'user' ||
@@ -66,6 +74,7 @@ class CommittedMessageCollector {
         this.armToolCallReset(message);
         this.takeText(message);
         message.toolCalls?.forEach((toolCall) => this.takeToolCall(toolCall));
+        this.takeWidgetCards(message.toolCalls);
         // Re-arm after taking this message's pre-tool text so a subsequent
         // post-tool assistant reply still replaces it in result mode.
         this.armToolCallReset(message);
@@ -73,7 +82,8 @@ class CommittedMessageCollector {
             this.appendBody(message.thinking);
     }
     armToolCallReset(message) {
-        if (message.toolCalls && message.toolCalls.length > 0 && this.filter.mode === 'result') {
+        const hasBackgroundTool = (message.toolCalls ?? []).some((toolCall) => this.isVisibleBackgroundTool(toolCall));
+        if (hasBackgroundTool && this.filter.mode === 'result') {
             this.seenToolCall = true;
         }
     }
@@ -90,9 +100,45 @@ class CommittedMessageCollector {
             this.completedBodies.push(this.body);
             this.completedDelivered.push(this.previousWasDelivery);
             this.body = '';
+            this.endedWithWidget = false;
         }
+        this.separateWidgetTail(message.text);
         this.previousWasDelivery = delivery;
+        this.endedWithWidget = false;
         this.appendBody(message.text);
+    }
+    separateWidgetTail(nextText) {
+        if (!this.endedWithWidget || !this.body.trim() || !nextText.trim())
+            return;
+        if (!/(?:\n[ \t]*){2}$/u.test(this.body) && !/^(?:[ \t]*\n){2}/u.test(nextText)) {
+            this.body += '\n\n';
+        }
+    }
+    takeWidgetCards(toolCalls) {
+        if (!toolCalls?.length)
+            return;
+        for (const tc of toolCalls) {
+            if (tc.tool_name !== SHOW_WIDGET_TOOL_NAME)
+                continue;
+            if (this.emittedWidgetIds.has(tc.tool_call_id))
+                continue;
+            const merged = this.toolCalls.get(tc.tool_call_id) ?? tc;
+            const card = formatShowWidgetChannelCard(merged, this.locale);
+            if (!card)
+                continue;
+            if (this.filter.mode === 'result' && this.seenToolCall) {
+                this.resetAfterToolCall();
+            }
+            this.emittedWidgetIds.add(tc.tool_call_id);
+            this.appendWidgetCard(card);
+        }
+    }
+    appendWidgetCard(card) {
+        if (this.body.trim().length > 0 && !/(?:\n[ \t]*){2}$/u.test(this.body)) {
+            this.body += '\n\n';
+        }
+        this.body += card;
+        this.endedWithWidget = true;
     }
     resetAfterToolCall() {
         // Result mode: text after a tool call replaces ordinary pre-tool narration
@@ -108,6 +154,7 @@ class CommittedMessageCollector {
         this.body = '';
         this.previousWasDelivery = false;
         this.seenToolCall = false;
+        this.endedWithWidget = false;
     }
     appendBody(segment) {
         if (this.filter.mode === 'full' &&
@@ -124,6 +171,8 @@ class CommittedMessageCollector {
         const mergedArgs = toolCall.tool_call_args || previous?.tool_call_args;
         this.toolCalls.set(toolCall.tool_call_id, { ...toolCall, tool_call_args: mergedArgs });
         if (toolCall.tool_name !== 'wrap_up' &&
+            toolCall.tool_name !== SHOW_WIDGET_TOOL_NAME &&
+            toolCall.tool_name !== READ_WIDGET_GUIDE_TOOL_NAME &&
             this.filter.mode === 'full' &&
             toolCall.tool_call_status !== ToolCallStatus.Finished) {
             const detail = extractToolDetail(toolCall.tool_name, mergedArgs);

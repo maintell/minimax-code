@@ -32,6 +32,11 @@ export function createCompactionDependencies(dependencies, scope, state) {
         usageAnchor: state.usageAnchor,
         segments: host.segments,
         ...(host.llmRetry ? { llmRetry: host.llmRetry } : {}),
+        toolPreparation: {
+            cliProductPolicy: dependencies.policy.cliProductPolicy,
+            nativeDelete: dependencies.policy.nativeDelete,
+            prepareBashTools: scope.host.tools.prepareBashTools,
+        },
     };
 }
 /**

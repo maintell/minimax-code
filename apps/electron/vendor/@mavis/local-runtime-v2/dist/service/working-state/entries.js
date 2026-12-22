@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, isNull, max } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, max } from 'drizzle-orm';
 import { bunnySpaces, bunnyWorkingStateEntries as workingStateEntries, bunnyWorkingStateEvents as workingStateEvents, } from '../../infra/db/schema/bunny-store.js';
 import { WORKING_STATE_KINDS, WorkingStateError, } from './contracts.js';
 import { renderGlobalConstraintExcerpt } from './render.js';
@@ -22,19 +22,22 @@ export function workingStateKind(value) {
         invalid(`kind must be one of ${WORKING_STATE_KINDS.join(', ')}`);
     return value;
 }
-/** `space:<id>` is only for a `context_gap`; everything else is global (13.2). */
-export function workingStateScope(kind, value) {
+/** Every working-state kind supports `global` or `space:<id>`. */
+export function workingStateScope(_kind, value) {
     const scope = value?.trim() || 'global';
-    if (scope === 'global')
+    if (scope === 'global' || /^space:\S+$/u.test(scope))
         return scope;
-    if (kind !== 'context_gap' || !/^space:\S+$/u.test(scope))
-        invalid('scope is global; space:<id> is only for context_gap');
-    return scope;
+    invalid('scope must be global or space:<id>');
+}
+/** Validates an explicitly provided `update` scope without defaulting blanks to `global`. */
+export function explicitWorkingStateScope(kind, value) {
+    const trimmed = value.trim();
+    if (!trimmed)
+        invalid('scope must be global or space:<id>');
+    return workingStateScope(kind, trimmed);
 }
 /**
- * A new entry's `space:<id>` must name a space that exists (13.2). A gap on a space that
- * does not exist cannot be closed the documented way — writing the decision into that
- * space's context.md — so it would stay in the ledger for good.
+ * A front or user entry's `space:<id>` must name an active (non-deleted) space.
  */
 export function requireKnownSpace(db, scope) {
     if (scope === 'global')
@@ -43,11 +46,26 @@ export function requireKnownSpace(db, scope) {
     const found = db
         .select({ id: bunnySpaces.id })
         .from(bunnySpaces)
-        .where(eq(bunnySpaces.id, spaceId))
+        .where(and(eq(bunnySpaces.id, spaceId), isNull(bunnySpaces.deletedAtMs)))
         .get();
     if (!found)
         invalid(`scope names no existing space: ${spaceId}`);
     return scope;
+}
+/**
+ * Compactor tolerance: when a compaction delta targets a `space:<id>` that does not exist or has
+ * been soft-deleted, safely fall back to `'global'` instead of dropping or failing the batch.
+ */
+export function resolveKnownSpaceOrGlobal(db, scope) {
+    if (scope === 'global')
+        return 'global';
+    const spaceId = scope.slice('space:'.length);
+    const found = db
+        .select({ id: bunnySpaces.id })
+        .from(bunnySpaces)
+        .where(and(eq(bunnySpaces.id, spaceId), isNull(bunnySpaces.deletedAtMs)))
+        .get();
+    return found ? scope : 'global';
 }
 export function workingStateText(value, field = 'text') {
     if (typeof value !== 'string' || !value.trim())
@@ -165,14 +183,26 @@ export function readWithdrawnWorkingStateEntries(db) {
         .all()
         .map((row) => ({ id: row.id, carried: row.handoffAtMs !== null }));
 }
-/** The global-constraint lines a Bunny task's execution reminder carries (13.8). */
-export function readGlobalConstraintExcerpt(db, nowMs) {
+/**
+ * The active `global` + item (`space:<spaceId>`) constraints and corrections a Bunny task's
+ * execution reminder carries, up to 1,800 tokens (item entries prioritized over global).
+ */
+export function readGlobalConstraintExcerpt(db, nowMs, spaceId) {
+    const activeSpaceScope = spaceId &&
+        db
+            .select({ id: bunnySpaces.id })
+            .from(bunnySpaces)
+            .where(and(eq(bunnySpaces.id, spaceId), isNull(bunnySpaces.deletedAtMs)))
+            .get()
+        ? `space:${spaceId}`
+        : undefined;
+    const scopes = activeSpaceScope ? ['global', activeSpaceScope] : ['global'];
     return renderGlobalConstraintExcerpt(db
         .select()
         .from(workingStateEntries)
-        .where(and(eq(workingStateEntries.status, 'active'), eq(workingStateEntries.scope, 'global'), eq(workingStateEntries.kind, 'constraint'), visibleWorkingStateEntry))
+        .where(and(eq(workingStateEntries.status, 'active'), inArray(workingStateEntries.scope, scopes), inArray(workingStateEntries.kind, ['constraint', 'correction']), visibleWorkingStateEntry))
         .all()
-        .map((row) => toWorkingStateEntry(row, nowMs)));
+        .map((row) => toWorkingStateEntry(row, nowMs)), undefined, activeSpaceScope);
 }
 /** Empties the ledger and its change events; Bunny initialization runs it (2.3). */
 export function clearWorkingStateLedger(tx) {

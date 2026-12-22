@@ -41,7 +41,7 @@ export async function acquireLocalRuntimeMigrationLock(options) {
     ensureManagedMigrationDirectory(contract.root, contract.migration);
     const startedAtMs = now();
     for (;;) {
-        const acquired = tryAcquireLockFile(lockFilePath, now, heartbeatIntervalFor(staleMs));
+        const acquired = tryAcquireLockFile(lockFilePath, now, heartbeatIntervalFor(staleMs), options.unlinkFileFn);
         if (acquired)
             return acquired;
         const holder = inspectLockHolder(lockFilePath, staleMs, options.isPidAliveFn);
@@ -57,13 +57,13 @@ export async function acquireLocalRuntimeMigrationLock(options) {
         // A reclaim that loses the race or hits a Windows sharing violation
         // degrades to one more poll round instead of an error.
         if (holder.kind === 'abandoned' &&
-            reclaimAbandonedLock(lockFilePath, staleMs, options.isPidAliveFn)) {
+            reclaimAbandonedLock(lockFilePath, staleMs, options.isPidAliveFn, options.unlinkFileFn)) {
             continue;
         }
         await sleep(pollIntervalMs);
     }
 }
-function tryAcquireLockFile(lockFilePath, now, heartbeatIntervalMs) {
+function tryAcquireLockFile(lockFilePath, now, heartbeatIntervalMs, unlinkFileFn) {
     let fd;
     try {
         fd = fs.openSync(lockFilePath, 'wx');
@@ -108,7 +108,7 @@ function tryAcquireLockFile(lockFilePath, now, heartbeatIntervalMs) {
             // Stop beating before the descriptor closes: a later beat would touch
             // whichever file reuses the descriptor number.
             clearInterval(heartbeat);
-            removeOwnLockFile(lockFilePath, fd, ownedPayload);
+            removeOwnLockFile(lockFilePath, fd, ownedPayload, unlinkFileFn);
             closeQuietly(fd);
         },
     };
@@ -124,20 +124,22 @@ function tryAcquireLockFile(lockFilePath, now, heartbeatIntervalMs) {
  * descriptor (an open file keeps its inode, so a successor's cannot match).
  * Without the guard the file is handed to the guarded reclaim path instead.
  */
-function removeOwnLockFile(lockFilePath, fd, ownedPayload) {
+function removeOwnLockFile(lockFilePath, fd, ownedPayload, unlinkFileFn) {
     const guardPath = `${lockFilePath}${RECLAIM_GUARD_SUFFIX}`;
-    const guardFd = acquireReclaimGuardBriefly(guardPath);
+    const guardFd = acquireReclaimGuardBriefly(guardPath, unlinkFileFn);
     if (guardFd === undefined) {
         markOwnLockFileAbandoned(fd);
         return;
     }
     try {
-        if (isOwnLockFile(lockFilePath, fd, ownedPayload))
-            removeLockFile(lockFilePath);
+        if (isOwnLockFile(lockFilePath, fd, ownedPayload) &&
+            !unlinkMigrationFileIfPresent(lockFilePath, unlinkFileFn)) {
+            markOwnLockFileAbandoned(fd);
+        }
     }
     finally {
         closeQuietly(guardFd);
-        removeLockFile(guardPath);
+        unlinkMigrationFileIfPresent(guardPath, unlinkFileFn);
     }
 }
 /**
@@ -173,7 +175,7 @@ function isOwnLockFile(lockFilePath, fd, ownedPayload) {
  * normally gets it; a guard older than RECLAIM_GUARD_STALE_MS belongs to a
  * crashed reclaimer and is cleared. Returns undefined when it stays busy.
  */
-function acquireReclaimGuardBriefly(guardPath) {
+function acquireReclaimGuardBriefly(guardPath, unlinkFileFn) {
     for (let attempt = 0; attempt < 40; attempt += 1) {
         try {
             return fs.openSync(guardPath, 'wx');
@@ -181,8 +183,9 @@ function acquireReclaimGuardBriefly(guardPath) {
         catch (error) {
             if (!hasCode(error, 'EEXIST'))
                 return undefined;
-            if (isLockFileOlderThan(guardPath, RECLAIM_GUARD_STALE_MS))
-                removeLockFile(guardPath);
+            if (isLockFileOlderThan(guardPath, RECLAIM_GUARD_STALE_MS)) {
+                unlinkMigrationFileIfPresent(guardPath, unlinkFileFn);
+            }
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
         }
     }
@@ -233,7 +236,7 @@ function heartbeatIntervalFor(staleMs) {
  * number at once and file mtimes are clock-tick coarse.) Returns true when
  * the caller should retry the exclusive create right away.
  */
-function reclaimAbandonedLock(lockFilePath, staleMs, isPidAliveFn) {
+function reclaimAbandonedLock(lockFilePath, staleMs, isPidAliveFn, unlinkFileFn) {
     const guardPath = `${lockFilePath}${RECLAIM_GUARD_SUFFIX}`;
     let guardFd;
     try {
@@ -243,7 +246,7 @@ function reclaimAbandonedLock(lockFilePath, staleMs, isPidAliveFn) {
         // Another waiter is reclaiming. A guard is held for microseconds, so an
         // old one belongs to a crashed reclaimer.
         if (hasCode(error, 'EEXIST') && isLockFileOlderThan(guardPath, RECLAIM_GUARD_STALE_MS)) {
-            removeLockFile(guardPath);
+            unlinkMigrationFileIfPresent(guardPath, unlinkFileFn);
         }
         return false;
     }
@@ -251,11 +254,11 @@ function reclaimAbandonedLock(lockFilePath, staleMs, isPidAliveFn) {
         const current = inspectLockHolder(lockFilePath, staleMs, isPidAliveFn);
         if (current.kind === 'gone')
             return true;
-        return current.kind === 'abandoned' && removeLockFile(lockFilePath);
+        return current.kind === 'abandoned' && unlinkMigrationFileIfPresent(lockFilePath, unlinkFileFn);
     }
     finally {
         closeQuietly(guardFd);
-        removeLockFile(guardPath);
+        unlinkMigrationFileIfPresent(guardPath, unlinkFileFn);
     }
 }
 function closeQuietly(fd) {
@@ -286,14 +289,21 @@ function isLockFileOlderThan(lockFilePath, staleMs) {
         return false;
     }
 }
-function removeLockFile(lockFilePath) {
+/**
+ * Uses `fs.unlinkSync` rather than `fs.rmSync(..., { force: true })`: on
+ * Windows under Node.js 24 with non-ASCII profile paths (e.g. Chinese user
+ * folders), `fs.rmSync` can silently return without unlinking the file.
+ * Post-checking existence guarantees a silent no-op never masquerades as a
+ * successful release or reclaim.
+ */
+export function unlinkMigrationFileIfPresent(lockFilePath, unlinkFileFn = fs.unlinkSync) {
     try {
-        fs.rmSync(lockFilePath, { force: true });
-        return true;
+        unlinkFileFn(lockFilePath);
     }
-    catch {
-        return false;
+    catch (error) {
+        return hasCode(error, 'ENOENT');
     }
+    return !fs.existsSync(lockFilePath);
 }
 function ensureManagedMigrationDirectory(v2Root, migrationDir) {
     fs.mkdirSync(v2Root, { recursive: true });

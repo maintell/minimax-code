@@ -108,18 +108,11 @@ function hostOwnedClients(init, factories, deprecation) {
         ...identity,
         policy: init.hostConnectorPolicy,
     }) ?? refusingClient(CONNECTOR_CLIENT_METHODS, connectorNotGrantedClientError);
-    const agent = factories.createAgent?.({ ...identity, policy: init.agentPolicy });
-    const session = agent
-        ? factories.createSession?.({ ...identity, policy: init.agentPolicy })
-        : undefined;
     const tool = needsToolClient(init)
         ? factories.createTool?.({ ...identity, policy: init.toolPolicy })
         : undefined;
     return {
-        agent: agent ??
-            refusingClient(AGENT_CLIENT_METHODS, () => agentClientError(miniAppPermissionVerdict({ declared: false, enabled: false }))),
-        session: session ??
-            refusingClient(SESSION_CLIENT_METHODS, () => agentClientError(miniAppPermissionVerdict({ declared: false, enabled: false }))),
+        ...agentClients(init, factories, deprecation),
         tool: tool ??
             refusingClient(TOOL_CLIENT_METHODS, () => toolClientError(miniAppPermissionVerdict({ declared: false, enabled: false }))),
         connector,
@@ -127,6 +120,59 @@ function hostOwnedClients(init, factories, deprecation) {
         // methods warn once, then reach the same client.
         hostConnector: deprecatedClient(connector, 'MINIAPP-DEP-007', deprecation),
     };
+}
+/** `context.agent` and `context.session`: the Host-owned clients, narrowed to what is declared. */
+function agentClients(init, factories, deprecation) {
+    const { agentPolicy: policy } = init;
+    const identity = { pluginId: init.pluginId, processGeneration: init.processGeneration, policy };
+    const agent = factories.createAgent?.(identity);
+    const session = agent ? factories.createSession?.(identity) : undefined;
+    if (!agent || !session || policy.kind !== 'allowlist') {
+        return {
+            agent: refusingClient(AGENT_CLIENT_METHODS, notPermittedAgentError),
+            session: refusingClient(SESSION_CLIENT_METHODS, notPermittedAgentError),
+        };
+    }
+    const declared = declaredSessionClient(session, policy.capabilities);
+    return {
+        agent: declaredAgentClient(agent, declared, policy.capabilities, deprecation),
+        session: declared,
+    };
+}
+function notPermittedAgentError() {
+    return agentClientError(miniAppPermissionVerdict({ declared: false, enabled: false }));
+}
+/**
+ * `context.session` with each method the manifest does not declare refused locally, before any
+ * argument is encoded or sent: `run` needs `session.run`, `list` needs `session.read`, and `get` /
+ * `observe` need `session.read` or `agent.run` (a Mini App reads its own sessions under the
+ * latter; the Host checks which session is asked for).
+ */
+function declaredSessionClient(session, capabilities) {
+    const refused = refusingClient(SESSION_CLIENT_METHODS, notPermittedAgentError);
+    const reads = capabilities.includes('session.read');
+    const ownReads = reads || capabilities.includes('agent.run');
+    return Object.freeze({
+        run: capabilities.includes('session.run') ? session.run : refused.run,
+        list: reads ? session.list : refused.list,
+        get: ownReads ? session.get : refused.get,
+        observe: ownReads ? session.observe : refused.observe,
+    });
+}
+/**
+ * `context.agent` without `agent.run` refuses its own methods locally. Its deprecated session
+ * aliases still reach `context.session` (with their warning), under that namespace's own rules.
+ */
+function declaredAgentClient(agent, session, capabilities, deprecation) {
+    const own = capabilities.includes('agent.run')
+        ? agent
+        : refusingClient(AGENT_CLIENT_METHODS, notPermittedAgentError);
+    return Object.freeze({
+        ...own,
+        observe: deprecation.once('MINIAPP-DEP-004', session.observe),
+        sessions: deprecation.once('MINIAPP-DEP-002', session.list),
+        session: deprecation.once('MINIAPP-DEP-003', session.get),
+    });
 }
 const AGENT_CLIENT_METHODS = {
     run: true,
@@ -141,6 +187,7 @@ const AGENT_CLIENT_METHODS = {
     session: true,
 };
 const SESSION_CLIENT_METHODS = {
+    run: true,
     list: true,
     get: true,
     observe: true,

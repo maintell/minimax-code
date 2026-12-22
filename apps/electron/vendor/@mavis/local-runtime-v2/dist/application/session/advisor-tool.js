@@ -1,4 +1,4 @@
-import { composeStreamFn, parseContentReviewError, resolveRequestMediaSupport, withLLMRetry, } from '@mavis/agent-core/pi-turn-runner';
+import { composeStreamFn, LLM_FIRST_EVENT_TIMEOUT_MS, LLM_REQUEST_TIMEOUT_MS, LLM_STREAM_IDLE_TIMEOUT_MS, parseContentReviewError, resolveLLMStreamTimeouts, resolveRequestMediaSupport, withLLMRetry, } from '@mavis/agent-core/pi-turn-runner';
 import { defineRuntimeTool, isToolSteerInterruption, } from '@mavis/agent-core/tools';
 import { createDefaultTokenEstimator } from '@mavis/context-manager';
 import { ADVISOR_CALL_TIMEOUT_MS, isAdvisorAnsweredOutcome } from '@mavis/shared/advisor-call';
@@ -6,7 +6,7 @@ import { Type } from '@sinclair/typebox';
 import { formatModelKey, resolveProviderInputLimit, } from '../../service/model-system/index.js';
 import { ADVISOR_TOOL_NAME } from '../../service/turn-system/index.js';
 import { isExplicitInputTooLargeError, isFinalContextOverflow, } from '../agent/goal-evaluator-verifier.js';
-import { markTranscriptCachePrefix, serializeAdvisorTranscript, } from './advisor-transcript.js';
+import { buildAdvisorConsultationMessages, estimateAdvisorSessionAnchorTokens, markTranscriptCachePrefix, serializeAdvisorTranscript, } from './advisor-transcript.js';
 /**
  * What the tool does and what the advisor receives. When to call it is not here: the advisor
  * extension adds that to the System Prompt of every Turn that offers the tool (see
@@ -136,7 +136,8 @@ export async function runAdvisorConsultation(dependencies, request) {
         systemPrompt: request.systemPrompt ?? toolSystemPrompt,
         ...(request.closingNote ? { closingNote: request.closingNote } : {}),
     };
-    const settlement = await withCallLimit(signal, dependencies.timeoutMs ?? ADVISOR_CALL_TIMEOUT_MS, (callSignal) => settleConsultation(dependencies, consultation, callSignal));
+    const effectiveTimeoutMs = material.binding.timeoutMs ?? dependencies.timeoutMs ?? ADVISOR_CALL_TIMEOUT_MS;
+    const settlement = await withCallLimit(signal, effectiveTimeoutMs, (callSignal) => settleConsultation(dependencies, consultation, callSignal, effectiveTimeoutMs));
     const durationMs = Math.max(0, nowMs() - startedAtMs);
     logSettled(dependencies, {
         scope,
@@ -166,7 +167,7 @@ function logSettled(dependencies, facts) {
                 output_tokens: count(usage.output),
             }
             : {}),
-    }, review ? `[advisor] ${review.kind} review settled` : '[advisor] tool consultation settled');
+    }, review ? '[advisor] proactive review settled' : '[advisor] tool consultation settled');
 }
 /**
  * Runs one call under the call limit. Stopping by the limit aborts the request through the same
@@ -191,9 +192,9 @@ async function withCallLimit(signal, timeoutMs, run) {
         clearTimeout(timer);
     }
 }
-async function settleConsultation(dependencies, consultation, signal) {
+async function settleConsultation(dependencies, consultation, signal, timeoutMs) {
     try {
-        return await consultAdvisor(dependencies, consultation, signal);
+        return await consultAdvisor(dependencies, consultation, signal, timeoutMs);
     }
     catch (error) {
         return signal.aborted
@@ -201,7 +202,7 @@ async function settleConsultation(dependencies, consultation, signal) {
             : { outcome: 'provider_error', text: providerFailureText(shortReason(error)) };
     }
 }
-async function consultAdvisor(dependencies, consultation, signal) {
+async function consultAdvisor(dependencies, consultation, signal, timeoutMs) {
     const { scope: ctx, material } = consultation;
     if (signal?.aborted)
         return abortedSettlement(signal);
@@ -223,10 +224,10 @@ async function consultAdvisor(dependencies, consultation, signal) {
     // 托管顾问模型的请求和主模型一样经网关审核，客户端不在本地送审输入或建议。
     const transcript = serializeAdvisorTranscript(material, {
         supportsImages: resolved.llm.model.input.includes('image'),
-        budget: transcriptBudget(resolved.llm.model, systemPrompt),
+        budget: transcriptBudget(resolved.llm.model, systemPrompt, ctx.sessionId),
         ...(consultation.closingNote ? { closingNote: consultation.closingNote } : {}),
     });
-    const settlement = await adviseOn({ dependencies, ctx, resolved, signal, systemPrompt }, transcript.content);
+    const settlement = await adviseOn({ dependencies, ctx, resolved, signal, systemPrompt, timeoutMs }, transcript.content);
     return transcript.omittedMessages > 0
         ? { ...settlement, omittedMessages: transcript.omittedMessages }
         : settlement;
@@ -238,17 +239,19 @@ function promptFor(prompt, sight) {
  * The transcript's share of the advisor model's input limit (the same limit automatic
  * compaction uses for a request to that model), less the advisor's own system prompt.
  */
-function transcriptBudget(model, systemPrompt) {
+function transcriptBudget(model, systemPrompt, sessionId) {
     const counter = createDefaultTokenEstimator();
     const inputLimit = resolveProviderInputLimit({
         contextWindow: model.contextWindow,
         maxOutputTokens: model.maxTokens,
     });
-    return { maxTokens: inputLimit - counter.estimateTextTokens(systemPrompt), counter };
+    const overhead = counter.estimateTextTokens(systemPrompt) +
+        estimateAdvisorSessionAnchorTokens(sessionId, counter);
+    return { maxTokens: inputLimit - overhead, counter };
 }
 /** One advisor request; every way it can end becomes a settlement. */
 async function adviseOn(request, content) {
-    const { dependencies, ctx, resolved, signal, systemPrompt } = request;
+    const { dependencies, ctx, resolved, signal, systemPrompt, timeoutMs } = request;
     let final;
     try {
         final = await requestAdvice({
@@ -257,6 +260,7 @@ async function adviseOn(request, content) {
             resolved,
             content,
             systemPrompt,
+            timeoutMs,
             signal: signal ?? new AbortController().signal,
         });
     }
@@ -274,17 +278,16 @@ async function adviseOn(request, content) {
 }
 /** Same stream composition, retry policy and timeouts as the main model's requests. */
 async function requestAdvice(input) {
-    const { dependencies, ctx, resolved, content, systemPrompt, signal } = input;
+    const { dependencies, ctx, resolved, content, systemPrompt, timeoutMs, signal } = input;
     const { llm } = resolved;
     const turn = { sessionId: ctx.sessionId, turnId: ctx.turnId };
     const usageRecorder = dependencies.usageRecorder?.(turn);
-    const stream = withLLMRetry(composeStreamFn(llm), {
+    const stream = withLLMRetry(composeStreamFn(withAdvisorStreamTimeouts(llm, timeoutMs)), {
         ...turn,
         scope: 'advisor',
         ...(llm.callLifecycle ? { lifecycle: llm.callLifecycle } : {}),
         ...(usageRecorder ? { usageRecorder } : {}),
     });
-    const thinkingLevel = llm.thinkingLevel;
     const localTransform = dependencies.buildPayloadTransform({
         agentConfig: resolved.agentConfig,
         llm,
@@ -294,18 +297,38 @@ async function requestAdvice(input) {
     const onPayload = async (params, model) => markTranscriptCachePrefix((await localTransform?.(params, model)) ?? params);
     const response = await stream(llm.model, {
         systemPrompt,
-        messages: [{ role: 'user', content, timestamp: (dependencies.nowMs ?? Date.now)() }],
-    }, {
+        messages: buildAdvisorConsultationMessages({
+            sessionId: ctx.sessionId,
+            model: llm.model,
+            content,
+            timestamp: (dependencies.nowMs ?? Date.now)(),
+        }),
+    }, advisorStreamOptions({ llm, sessionId: ctx.sessionId, timeoutMs, signal, onPayload }));
+    return response.result();
+}
+function withAdvisorStreamTimeouts(llm, timeoutMs) {
+    const resolved = resolveLLMStreamTimeouts(llm, undefined, {
+        firstEventTimeoutMs: Math.max(LLM_FIRST_EVENT_TIMEOUT_MS, timeoutMs),
+        idleTimeoutMs: Math.max(LLM_STREAM_IDLE_TIMEOUT_MS, timeoutMs),
+    });
+    return {
+        ...llm,
+        firstEventTimeoutMs: resolved.firstEventTimeoutMs,
+        streamIdleTimeoutMs: resolved.idleTimeoutMs,
+    };
+}
+function advisorStreamOptions(input) {
+    const { llm, sessionId, timeoutMs, signal, onPayload } = input;
+    const thinkingLevel = llm.thinkingLevel;
+    return {
         ...(thinkingLevel && thinkingLevel !== 'off' ? { reasoning: thinkingLevel } : {}),
         ...(llm.apiKey ? { apiKey: llm.apiKey } : {}),
         ...(llm.headers ? { headers: { ...llm.headers } } : {}),
-        // Its own cache key: the advisor's requests share a prefix with each other, not with the
-        // main model's (OpenAI `prompt_cache_key`, session affinity where a provider supports it).
-        sessionId: `${ctx.sessionId}:advisor`,
+        ...(timeoutMs > LLM_REQUEST_TIMEOUT_MS ? { timeoutMs } : {}),
+        sessionId: `${sessionId}:advisor`,
         signal,
         onPayload,
-    });
-    return response.result();
+    };
 }
 function settleFinal(final, model, signal) {
     if (isFinalContextOverflow(final, model.contextWindow)) {

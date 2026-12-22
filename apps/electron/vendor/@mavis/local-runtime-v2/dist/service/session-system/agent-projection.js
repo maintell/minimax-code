@@ -8,6 +8,7 @@ import { projectPtcSafetyDisplay } from './messages/ptc/safety-reconcile.js';
 import { describeRetractedInput } from './messages/retracted-input.js';
 import { abortInitiatorOf, stopSourceOf, } from './sessions/recovery/capabilities.js';
 import { isCommittedCompactionMethod, refreshToolCallModeAfterCompaction, } from './sessions/support/tool-call-mode.js';
+import { describeError, describePublicError, parseRuntimePreparationFailure, persistPreparationFailure, readPublicPreparationFailure, } from './stream/preparation-failure-projection.js';
 import { logger } from '../../infra/logging/logger.js';
 export function createSessionSystemAgentProjection(options) {
     const compactionLane = createCompactionProjectionLane();
@@ -97,8 +98,10 @@ export function createSessionSystemAgentProjection(options) {
                 const status = input.status ?? 'failed';
                 const publicFailure = readPublicPreparationFailure(input.error);
                 const errorMessage = describePublicError(input.error, publicFailure);
-                if (status === 'failed' && publicFailure)
-                    await persistPreparationFailure(options, input, publicFailure);
+                if (status === 'failed' && publicFailure) {
+                    const queryKey = await queryKeyForTurn(options, input);
+                    await persistPreparationFailure(options, input, publicFailure, queryKey);
+                }
                 await projectSubagentExecution(options, input, status);
                 const result = await options.state.markTerminal({
                     sessionId: input.sessionId,
@@ -392,21 +395,7 @@ async function projectSessionRuntime(options, input) {
     const identity = eventIdentity(input);
     const terminal = terminalOutcome(input.event);
     if (terminal) {
-        await projectSubagentExecution(options, input.context, terminal);
-        const error = terminalError(input.event);
-        const result = await options.state.markTerminal({
-            ...identity,
-            outcome: terminal,
-            ...(error?.message ? { errorMessage: error.message } : {}),
-            ...(error?.code !== undefined ? { errorCode: error.code } : {}),
-            ...(error?.errorSource ? { errorSource: error.errorSource } : {}),
-            ...(error?.details ? { errorDetail: error.details } : {}),
-            ...(terminal === 'aborted' && !error
-                ? stopSourceOf(input.signal?.reason, abortInitiatorOf(input.signal))
-                : {}),
-        });
-        assertStateWrite(result.status);
-        return { terminal: true, outcome: terminal };
+        return projectTerminalSessionRuntime(options, input, identity, terminal);
     }
     if (isSessionStatus(input.event, RuntimeEventStatus.RUNNING)) {
         const result = await options.state.markStarted(identity);
@@ -418,6 +407,35 @@ async function projectSessionRuntime(options, input) {
         assertStateWrite(result.status);
     }
     return { terminal: false };
+}
+async function projectTerminalSessionRuntime(options, input, identity, terminal) {
+    await projectSubagentExecution(options, input.context, terminal);
+    const error = terminalError(input.event);
+    const preparationFailure = terminal === 'failed' ? parseRuntimePreparationFailure(error?.message) : undefined;
+    if (preparationFailure) {
+        const queryKey = await queryKeyForTurn(options, input.context);
+        await persistPreparationFailure(options, input.context, preparationFailure, queryKey);
+    }
+    const result = await options.state.markTerminal({
+        ...identity,
+        outcome: terminal,
+        ...terminalErrorFields(terminal, error, preparationFailure, input.signal),
+    });
+    assertStateWrite(result.status);
+    return { terminal: true, outcome: terminal };
+}
+function terminalErrorFields(terminal, error, preparationFailure, signal) {
+    const errorMessage = preparationFailure?.message ?? error?.message;
+    const errorSource = preparationFailure?.code ?? error?.errorSource;
+    return {
+        ...(errorMessage ? { errorMessage } : {}),
+        ...(error?.code !== undefined ? { errorCode: error.code } : {}),
+        ...(errorSource ? { errorSource } : {}),
+        ...(error?.details ? { errorDetail: error.details } : {}),
+        ...(terminal === 'aborted' && !error
+            ? stopSourceOf(signal?.reason, abortInitiatorOf(signal))
+            : {}),
+    };
 }
 function eventIdentity(input) {
     return {
@@ -441,9 +459,12 @@ function terminalOutcome(event) {
 }
 function terminalFrameData(event, status) {
     const error = terminalError(event);
+    const preparationFailure = status === 'failed' ? parseRuntimePreparationFailure(error?.message) : undefined;
+    const message = preparationFailure?.message ?? error?.message;
     return {
         status,
-        ...(error?.message ? { error: error.message } : {}),
+        ...(message ? { error: message } : {}),
+        ...(preparationFailure ? { errorSource: preparationFailure.code } : {}),
         ...(error?.code !== undefined ? { errorCode: error.code } : {}),
         ...(error?.details ? { detail: error.details } : {}),
     };
@@ -676,49 +697,5 @@ function safeJson(value) {
     catch {
         return '[unserializable]';
     }
-}
-function readPublicPreparationFailure(error) {
-    const source = error instanceof AggregateError ? error.cause : error;
-    if (!isRecord(source))
-        return undefined;
-    const value = source.publicFailure;
-    if (!isRecord(value))
-        return undefined;
-    return typeof value.code === 'string' && typeof value.message === 'string'
-        ? { code: value.code, message: value.message }
-        : undefined;
-}
-async function persistPreparationFailure(options, input, publicFailure) {
-    const queryKey = await queryKeyForTurn(options, input);
-    const previous = (await options.messages.listTurn(input.sessionId, input.turnId)).find((message) => message.msg_id === `${input.turnId}-preparation-error`);
-    const message = {
-        msg_id: `${input.turnId}-preparation-error`,
-        role: 'assistant',
-        turn_id: input.turnId,
-        finish_reason: 'error',
-        msg_content: '',
-        timestamp: previous?.timestamp ?? (options.nowMs ?? Date.now)(),
-        preparation_error: publicFailure,
-        ...(queryKey ? { query_key: queryKey } : {}),
-    };
-    await options.messages.upsert({
-        sessionId: input.sessionId,
-        turnId: input.turnId,
-        source: 'turn-preparation',
-        message,
-    });
-    options.stream.write({
-        identity: `preparation-error:${input.turnId}`,
-        sessionId: input.sessionId,
-        turnId: input.turnId,
-        kind: 'message-committed',
-        data: { messages: [message] },
-    });
-}
-function describeError(error) {
-    return error instanceof Error ? error.message : String(error);
-}
-function describePublicError(error, failure) {
-    return failure?.message ?? describeError(error);
 }
 //# sourceMappingURL=agent-projection.js.map

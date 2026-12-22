@@ -35,16 +35,7 @@ async function captureViewport(cdp, deps) {
         throw new Error('SCREENSHOT_EMPTY');
     return deps.decodePng(result.data);
 }
-/**
- * Full-page capture for `<webview>` guests.
- *
- * Chromium's guest view ignores `captureBeyondViewport` and viewport metric
- * overrides: the compositor only produces the visible frame, so a tall clip is
- * filled by repeating the first screen. Scrolling the guest and stitching
- * viewport captures yields the real page. Fixed/sticky elements repeat on each
- * tile, the same trade-off as other scroll-stitch capturers.
- */
-export async function captureWebviewFullPage(cdp, deps) {
+export async function captureWebviewFullPage(cdp, deps, signal) {
     const metrics = (await cdp.sendCommand('Page.getLayoutMetrics'));
     const content = metrics.cssContentSize ?? metrics.contentSize;
     const viewport = metrics.cssLayoutViewport ?? metrics.layoutViewport;
@@ -72,6 +63,7 @@ export async function captureWebviewFullPage(cdp, deps) {
     try {
         let nextY = 0;
         for (let index = 0; index < MAX_TILES && nextY < pageHeight; index += 1) {
+            signal?.throwIfAborted();
             const scrollY = Math.max(0, Math.round(await evaluate(cdp, scrollExpression(nextY))));
             // The last tile is clamped to the page bottom, so skip rows already copied.
             // An overshoot (e.g. scroll snapping) leaves a seam instead of failing the capture.
@@ -107,10 +99,19 @@ export async function captureWebviewFullPage(cdp, deps) {
     const stitched = { width: outputWidth, height: outputHeight, bitmap: Buffer.concat(rows) };
     const cssWidth = viewportWidth ?? Math.max(1, Math.round(outputWidth / tileScale));
     const cssHeight = Math.max(1, Math.round(outputHeight / tileScale));
+    const truncated = cssHeight < pageHeight;
     return {
         data: deps.encodePng(stitched),
         width: outputWidth,
         height: outputHeight,
         ...(outputWidth > cssWidth || outputHeight > cssHeight ? { cssWidth, cssHeight } : {}),
+        ...(truncated
+            ? {
+                truncated: true,
+                capturedHeight: cssHeight,
+                pageHeight,
+                note: `The page is ${pageHeight}px tall; this capture shows its top ${cssHeight}px. Scroll and take a viewport screenshot for the rest.`,
+            }
+            : {}),
     };
 }

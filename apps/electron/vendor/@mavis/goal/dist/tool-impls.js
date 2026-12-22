@@ -109,7 +109,7 @@ function endTurn(result) {
         terminate: true,
     };
 }
-function serializeGoal(goal, limitsOf) {
+function serializeGoal(goal, limitsOf, contextWindow) {
     return {
         goalId: goal.goalId,
         sessionId: goal.sessionId,
@@ -124,7 +124,18 @@ function serializeGoal(goal, limitsOf) {
         requestLimit: goal.requestLimit ?? null,
         activeSecondsLimit: goal.activeSecondsLimit ?? null,
         ...(limitsOf ? { effectiveLimits: serializeEffectiveLimits(limitsOf(goal)) } : {}),
+        ...(contextWindow ? { contextWindow: serializeContextWindow(contextWindow) } : {}),
         ...(goal.accounting ? serializeRequestAccounting(goal.accounting) : {}),
+    };
+}
+function serializeContextWindow(snapshot) {
+    return {
+        ...(typeof snapshot.usedPromptTokens === 'number'
+            ? { usedPromptTokens: snapshot.usedPromptTokens }
+            : {}),
+        limitTokens: snapshot.limitTokens,
+        autoCompactionTriggerTokens: snapshot.autoCompactionTriggerTokens,
+        autoCompactionEnabled: snapshot.autoCompactionEnabled,
     };
 }
 /** The limits in force; `null` means that dimension is unlimited. */
@@ -229,12 +240,14 @@ let UpdateGoalTool = (() => {
         collector;
         budgetMutation;
         limitsOf;
+        contextWindowOf;
         successfulBudgetUpdateTurns = new Set();
-        constructor(store, collector, budgetMutation, limitsOf) {
+        constructor(store, collector, budgetMutation, limitsOf, contextWindowOf) {
             this.store = store;
             this.collector = collector;
             this.budgetMutation = budgetMutation;
             this.limitsOf = limitsOf;
+            this.contextWindowOf = contextWindowOf;
         }
         async execute(ctx, input) {
             const mode = resolveUpdateGoalMode(input);
@@ -261,6 +274,7 @@ let UpdateGoalTool = (() => {
             if (existing.status === 'paused') {
                 return err(UpdateGoalToolDef.name, 'cannot update goal because it is paused; resume the goal before completing or blocking it', { currentStatus: existing.status });
             }
+            const contextWindow = await this.contextWindowOf?.(existing);
             const summary = input.summary?.trim();
             const collection = this.collector.collect(ctx, {
                 type: status === 'complete' ? 'completion_proposed' : 'block_proposed',
@@ -269,10 +283,10 @@ let UpdateGoalTool = (() => {
                 ...(summary ? { summary } : {}),
             });
             if (collection === 'not_a_goal_turn') {
-                return err(UpdateGoalToolDef.name, 'cannot update goal because this turn is not bound to the goal; continue handling the user request in this turn without updating goal status. This tool cannot resume a goal', { reason: collection, currentGoal: serializeGoal(existing, this.limitsOf) });
+                return err(UpdateGoalToolDef.name, 'cannot update goal because this turn is not bound to the goal; continue handling the user request in this turn without updating goal status. This tool cannot resume a goal', { reason: collection, currentGoal: serializeGoal(existing, this.limitsOf, contextWindow) });
             }
             if (collection === 'stale') {
-                return endTurn(err(UpdateGoalToolDef.name, 'cannot update goal because the objective changed during this turn; stop the stale turn and continue with the updated goal before completing or blocking it', { currentGoal: serializeGoal(existing, this.limitsOf) }));
+                return endTurn(err(UpdateGoalToolDef.name, 'cannot update goal because the objective changed during this turn; stop the stale turn and continue with the updated goal before completing or blocking it', { currentGoal: serializeGoal(existing, this.limitsOf, contextWindow) }));
             }
             if (collection === 'no_goal') {
                 return err(UpdateGoalToolDef.name, 'cannot update goal because this thread has no goal');
@@ -287,7 +301,7 @@ let UpdateGoalTool = (() => {
                     accepted: true,
                     settlement: 'pending_host_validation',
                 },
-                goal: serializeGoal(existing, this.limitsOf),
+                goal: serializeGoal(existing, this.limitsOf, contextWindow),
                 goalSnapshotPhase: 'before_host_settlement',
                 ...(status === 'complete' ? { instruction: GOAL_FINAL_REPLY_INSTRUCTION } : {}),
             });
@@ -317,19 +331,23 @@ let UpdateGoalTool = (() => {
                 expectedUpdatedAt: input.expected_updated_at,
             });
             if (!result.updated) {
+                const currentContextWindow = result.currentGoal
+                    ? await this.contextWindowOf?.(result.currentGoal)
+                    : undefined;
                 return err(UpdateGoalToolDef.name, result.error, {
                     ...(result.currentGoal
-                        ? { currentGoal: serializeGoal(result.currentGoal, this.limitsOf) }
+                        ? { currentGoal: serializeGoal(result.currentGoal, this.limitsOf, currentContextWindow) }
                         : {}),
                 });
             }
             this.successfulBudgetUpdateTurns.add(turnKey);
+            const contextWindow = await this.contextWindowOf?.(result.goal);
             const kept = (result.kept ?? []).map((name) => FIELD_BY_LIMIT_NAME[name]);
             return ok(UpdateGoalToolDef.name, {
                 updated: true,
                 previousTokenBudget: result.previousTokenBudget,
                 ...(result.previousLimits ? { previousLimits: result.previousLimits } : {}),
-                goal: serializeGoal(result.goal, this.limitsOf),
+                goal: serializeGoal(result.goal, this.limitsOf, contextWindow),
                 resumed: result.resumed,
                 ...(kept.length > 0
                     ? {
@@ -359,16 +377,19 @@ let GetGoalTool = (() => {
         }
         store;
         limitsOf;
-        constructor(store, limitsOf) {
+        contextWindowOf;
+        constructor(store, limitsOf, contextWindowOf) {
             this.store = store;
             this.limitsOf = limitsOf;
+            this.contextWindowOf = contextWindowOf;
         }
         async execute(ctx, _input) {
             const goal = await this.store.getBySession(ctx.sessionId);
             if (!goal) {
                 return ok(GetGoalToolDef.name, { goal: null });
             }
-            return ok(GetGoalToolDef.name, { goal: serializeGoal(goal, this.limitsOf) });
+            const contextWindow = await this.contextWindowOf?.(goal);
+            return ok(GetGoalToolDef.name, { goal: serializeGoal(goal, this.limitsOf, contextWindow) });
         }
     };
     return GetGoalTool = _classThis;

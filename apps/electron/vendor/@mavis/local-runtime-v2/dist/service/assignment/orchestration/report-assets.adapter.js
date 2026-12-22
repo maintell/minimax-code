@@ -1,6 +1,8 @@
 import { declaredArtifactRole, isHttpUrl } from '@mavis/shared/asset-markup';
 import { and, asc, eq, inArray } from 'drizzle-orm';
 import { messageRows, sessionAssets } from '../../../infra/db/schema/messages.js';
+import { sessions } from '../../../infra/db/schema/sessions.js';
+import { taskArtifactsByKey, } from '../contracts.js';
 /**
  * Read deliveries from the same session asset index used by the catalog: each path once, in
  * the order it was first delivered, with the role its latest declaring delivery gave it.
@@ -26,16 +28,24 @@ export function readAssignmentAssets(db, sessionId, turnId) {
         .where(and(eq(sessionAssets.sessionId, sessionId), inArray(sessionAssets.sourceTag, ['deliver-assets', 'media']), ids ? inArray(sessionAssets.messageId, ids) : undefined))
         .orderBy(asc(sessionAssets.messageCreatedAtMs), asc(sessionAssets.id))
         .all();
-    const roles = new Map();
+    const workspace = db
+        .select({ workspaceDir: sessions.workspaceDir })
+        .from(sessions)
+        .where(eq(sessions.sessionId, sessionId))
+        .get();
+    const delivered = [];
     for (const row of rows) {
         const role = declaredArtifactRole(row.dataJson);
         if (row.sourceTag !== 'deliver-assets' && !isHttpUrl(row.path) && role === undefined) {
             continue;
         }
-        if (!roles.has(row.path) || role)
-            roles.set(row.path, role ?? roles.get(row.path));
+        delivered.push(role ? { path: row.path, role } : { path: row.path });
     }
-    return [...roles].map(([path, role]) => (role ? { path, role } : { path }));
+    return [
+        ...taskArtifactsByKey(delivered, {
+            workspaceDir: workspace?.workspaceDir ?? undefined,
+        }).values(),
+    ];
 }
 export async function enrichSummaryItem(options, entry) {
     const { sessionId, reportKey, deliverables: namedDeliverables } = entry.result;

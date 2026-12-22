@@ -26,8 +26,9 @@ export function assertBunnyAssigner(caller, isTaskSession, bunnyAgentName) {
 }
 /** A queued task waits for its start; a cancelled or taken-over one is over. */
 export function refuseSend(current) {
-    if (current?.pendingStart)
+    if (current?.pendingStart || current?.dispatchState === 'dispatching') {
         throw new Error(ASSIGNMENT_ERROR.sendQueued);
+    }
     const completion = current?.completion;
     // A cancelled task is over: carrying the work on is a new task.
     if (completion?.state === 'cancelled')
@@ -58,6 +59,9 @@ export async function requireReadableAttachments(attachments, turnId, turnMessag
     const userAttached = turnMessages && attachments?.length
         ? await turnUserAttachmentPaths(turnId, turnMessages)
         : undefined;
+    await requireDispatchAttachmentFiles(attachments, userAttached);
+}
+export async function requireDispatchAttachmentFiles(attachments, userAttached) {
     const refusals = await refusedDispatchAttachments(attachments, { userAttached });
     if (!refusals.length)
         return;

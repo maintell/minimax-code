@@ -10,14 +10,8 @@ export function createHostCompactionModelWiring(input) {
                 : {}),
             ...(input.metricsClient ? { metricsClient: input.metricsClient } : {}),
         }),
-        // The local `compaction.requestShape` first, then the remote kill switch: `isolated` restores
-        // the standalone checkpoint request without touching Apollo, which is the per-user rollback
-        // for the shared-prefix default.
-        checkpointSharedPrefixEnabled: () => {
-            if (readCompactionConfig(input.readConfig)?.requestShape === 'isolated')
-                return false;
-            return input.readToolResultCompactionOverride()?.checkpointSharedPrefix !== false;
-        },
+        // Local `compaction.requestShape: 'isolated'` restores the standalone checkpoint request.
+        checkpointSharedPrefixEnabled: () => readCompactionConfig(input.readConfig)?.requestShape !== 'isolated',
     };
 }
 /** config.yaml `compaction`; an unreadable config keeps every default. */

@@ -43,6 +43,11 @@ export class BrowserGuestRegistry {
         this.hosts = new Map();
         this.guestOwners = new Map();
         this.observer = {};
+        this.foreign = null;
+    }
+    /** GenUI sandboxes attach through the same host document but own their admission. */
+    setForeignAdmission(foreign) {
+        this.foreign = foreign;
     }
     setObserver(observer) {
         this.observer = observer;
@@ -119,6 +124,14 @@ export class BrowserGuestRegistry {
             host.navigationActive = false;
         };
         const willAttach = (event, preferences, params) => {
+            if (this.foreign?.claims(params.src)) {
+                if (host.navigationActive ||
+                    host.attaching ||
+                    !validate(contents.getURL()) ||
+                    !this.foreign.willAttach(contents, preferences, params))
+                    event.preventDefault();
+                return;
+            }
             const record = [...host.views.values()].find((r) => r.descriptor.src === params.src);
             if (!host.ready ||
                 host.attaching ||
@@ -159,6 +172,8 @@ export class BrowserGuestRegistry {
             });
         };
         const didAttach = (_event, guest) => {
+            if (!host.attaching && this.foreign?.didAttach(contents, guest))
+                return;
             const record = host.attaching;
             host.attaching = null;
             if (!record?.admitted ||

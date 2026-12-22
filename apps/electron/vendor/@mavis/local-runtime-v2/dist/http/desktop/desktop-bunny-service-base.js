@@ -26,5 +26,11 @@ export class DesktopBunnyServiceBase extends DesktopMergeRequestServiceBase {
     setBunnyMessageReaction = () => this.unimplementedGeneratedMethod('setBunnyMessageReaction');
     getBunnyReadState = () => this.unimplementedGeneratedMethod('getBunnyReadState');
     saveBunnyReadState = () => this.unimplementedGeneratedMethod('saveBunnyReadState');
+    executeAssignment = () => this.unimplementedGeneratedMethod('executeAssignment');
+    continueAssignment = () => this.unimplementedGeneratedMethod('continueAssignment');
+    closeAssignment = () => this.unimplementedGeneratedMethod('closeAssignment');
+    pullAssignmentEvents = () => this.unimplementedGeneratedMethod('pullAssignmentEvents');
+    ackAssignmentEvents = () => this.unimplementedGeneratedMethod('ackAssignmentEvents');
+    getAssignmentExecution = () => this.unimplementedGeneratedMethod('getAssignmentExecution');
 }
 //# sourceMappingURL=desktop-bunny-service-base.js.map

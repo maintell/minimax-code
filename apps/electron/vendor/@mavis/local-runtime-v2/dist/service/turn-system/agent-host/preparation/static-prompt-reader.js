@@ -19,7 +19,9 @@ export function createLocalStaticPromptReader(options = {}) {
                 ...(agentRole === 'orchestrator' ? [] : ['prompt-base-worker.md']),
             ];
             const layers = await Promise.all(names.map((name) => readRequiredText(join(root, '_default', name), `Mandatory local-runtime-v2 base prompt is missing: ${name}.`)));
-            return layers.map((layer) => renderCapabilityTemplate(layer, capabilities)).join('\n\n');
+            return layers
+                .map((layer) => renderCapabilityTemplate(layer, capabilities, { memoryEnabled: gates.memoryEnabled }))
+                .join('\n\n');
         },
         async readSessionPrompt(input) {
             const root = await requireAgentAssetsDir(options.assetsDir);
@@ -217,8 +219,9 @@ async function readBoundedTextOrEmpty(filePath, maxBytes) {
         return '';
     }
 }
-function renderCapabilityTemplate(template, capabilities) {
-    return template.replaceAll(/\{\{#if features\.([A-Za-z][A-Za-z0-9]*)\}\}([\s\S]*?)\{\{\/if\}\}/gu, (_match, feature, content) => Reflect.get(capabilities.features, feature) === true ? content : '');
+function renderCapabilityTemplate(template, capabilities, options) {
+    const withFeatures = template.replaceAll(/\{\{#if features\.([A-Za-z][A-Za-z0-9]*)\}\}([\s\S]*?)\{\{\/if\}\}/gu, (_match, feature, content) => Reflect.get(capabilities.features, feature) === true ? content : '');
+    return withFeatures.replaceAll(/\{\{#if memory\.enabled\}\}\n?([\s\S]*?)\{\{\/if\}\}\n?/gu, (_match, content) => (options?.memoryEnabled === true ? content : ''));
 }
 async function readRequiredText(filePath, message) {
     const content = await readTextIfPresent(filePath);

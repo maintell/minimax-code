@@ -11,6 +11,7 @@ import { toggleArchonMiniChatWindow } from "../windows";
 import { windowManager } from "../windows/manager";
 import { SHORTCUT_KEYS, IPC_CHANNELS } from "../config/constants";
 import logger from "../utils/logger";
+import { readWindowsRegistryValue, expandEnvVars } from "../utils/open-url-in-browser";
 import { requestRendererRelaunch } from "../lifecycle/application-bootstrap";
 import { getDesktopConfig, setDesktopConfig } from "./storage.ipc";
 import { startPowerSourceMonitoring, setKeepAwakeEnabled } from "../modules/power";
@@ -577,11 +578,16 @@ export function setupDesktopSettingsIPC(options = {}) {
             if (hotPlugRiskAcknowledged) {
                 logger.info('[Desktop Settings] Relocating local runtime data dir with hot-plug disk risk acknowledged');
             }
+            const runningInstallDir = process.platform === 'win32' ? path.dirname(app.getPath('exe')) : undefined;
+            const registeredInstallDirs = process.platform === 'win32' ? await readWindowsRegisteredInstallDirs() : [];
             const result = await relocateLocalRuntimeDataDir({
                 targetParentDir: parentDir,
                 cloudSyncRiskAcknowledged: acknowledged.cloudSyncRiskAcknowledged === true,
                 hotPlugRiskAcknowledged,
-                appInstallDir: process.platform === 'win32' ? path.dirname(app.getPath('exe')) : undefined,
+                appInstallDir: runningInstallDir,
+                appInstallDirs: runningInstallDir
+                    ? [runningInstallDir, ...registeredInstallDirs]
+                    : registeredInstallDirs,
                 previousParentDirs: Array.isArray(config.localRuntimePreviousDataParentDirs)
                     ? config.localRuntimePreviousDataParentDirs.filter((dir) => typeof dir === 'string')
                     : [],
@@ -623,6 +629,27 @@ export function setupDesktopSettingsIPC(options = {}) {
 /**
  * 清理桌面设置（应用退出时调用）
  */
+// NSIS UUID.v5(appId, ELECTRON_BUILDER_NS_UUID) values across all electron-builder.*.json configs.
+const WINDOWS_INSTALL_REGISTRY_GUIDS = [
+    'c9d5a92e-4595-51c2-9cc1-d569fe2511ed', // com.minimax.agent.cn
+    '4ace23a8-b33c-5017-a9a7-4663ac5c0fc9', // com.minimax.agent
+    '82264004-dad8-53df-8a78-75145031a8a4', // com.minimax.agent.cn.staging
+    '731ff73f-a17f-53c9-af3d-570a4c422d45', // com.minimax.agent.staging
+    '4a556b02-21ae-580b-904f-c2ba6b4444a1', // com.minimax.agent.cn.test
+    'de416d6f-6272-5f84-8b96-d0f1cfa54d49', // com.minimax.agent.test
+    '289a397e-5bbf-5d22-bf0b-2b92b11fc736', // com.minimax.agent.cn.inside
+    '3609f5aa-50b9-5db2-a127-97eebd09bab1', // com.minimax.agent.inside
+    '891df8b2-cb9d-5afa-ac1f-8929b639e661', // com.minimax.agent.cn.internal
+    '7c540205-3f65-5631-b1b4-792c0c02ee7e', // com.minimax.agent.internal
+];
+async function readWindowsRegisteredInstallDirs() {
+    const results = await Promise.all(WINDOWS_INSTALL_REGISTRY_GUIDS.map(async (guid) => {
+        const raw = await readWindowsRegistryValue(`HKCU\\Software\\${guid}`, 'InstallLocation');
+        const trimmed = raw?.trim().replace(/^"|"$/gu, '') ?? '';
+        return trimmed ? expandEnvVars(trimmed, process.env) : '';
+    }));
+    return results.filter((dir) => dir.length > 0);
+}
 export function cleanupDesktopSettings() {
     unregisterGlobalShortcuts();
 }

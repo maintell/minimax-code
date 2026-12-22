@@ -17,17 +17,19 @@ export class BrowserProgramStateStore {
     read(sessionId) {
         const entry = this.entries.get(sessionId);
         if (!entry)
-            return undefined;
-        this.write(sessionId, entry.json);
-        return entry.json;
+            return {};
+        this.set(sessionId, entry.state);
+        return entry.state;
     }
     write(sessionId, json) {
-        const previous = this.entries.get(sessionId);
-        if (previous)
-            clearTimeout(previous.timer);
-        const timer = setTimeout(() => this.entries.delete(sessionId), this.idleMs);
-        timer.unref?.();
-        this.entries.set(sessionId, { json, timer });
+        this.set(sessionId, { json });
+    }
+    /**
+     * A program's state could not be saved: the next program starts with an empty state (never the
+     * earlier one, which the program meant to replace) and is told why.
+     */
+    drop(sessionId, notSaved) {
+        this.set(sessionId, { notSaved });
     }
     clearSession(sessionId) {
         const entry = this.entries.get(sessionId);
@@ -39,6 +41,14 @@ export class BrowserProgramStateStore {
         for (const entry of this.entries.values())
             clearTimeout(entry.timer);
         this.entries.clear();
+    }
+    set(sessionId, state) {
+        const previous = this.entries.get(sessionId);
+        if (previous)
+            clearTimeout(previous.timer);
+        const timer = setTimeout(() => this.entries.delete(sessionId), this.idleMs);
+        timer.unref?.();
+        this.entries.set(sessionId, { state, timer });
     }
 }
 //# sourceMappingURL=state-store.js.map

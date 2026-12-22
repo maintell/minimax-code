@@ -38,6 +38,9 @@ function sandboxUnsupported(method) {
 }
 /** Preserves stable unavailable responses for methods owned by the V2 front door. */
 export class DesktopUnavailableServiceBase extends DesktopBunnyServiceBase {
+    // 新版 GenUI 的 widget 状态由 v2 SessionController 承接；v1 入口不提供。
+    listGenUiWidgetStates = () => this.unimplementedGeneratedMethod('listGenUiWidgetStates');
+    setGenUiWidgetState = () => this.unimplementedGeneratedMethod('setGenUiWidgetState');
     listArtifacts = () => this.unimplementedGeneratedMethod('listArtifacts');
     getArtifactSpace = () => this.unimplementedGeneratedMethod('getArtifactSpace');
     getArtifactSpaceContext = () => this.unimplementedGeneratedMethod('getArtifactSpaceContext');

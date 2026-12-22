@@ -30,8 +30,6 @@ export class SegmentBackgroundCompaction {
         if (!this.core.profileEnabled(input.sessionId))
             return;
         const state = this.core.state(input.sessionId);
-        // The first Turn on a new coordinator model recomputes its lines (2.6).
-        const switched = state.lastRoute !== undefined && state.lastRoute.model.id !== input.route.model.id;
         state.lastRoute = input.route;
         state.lastTurnEndedAtMs = this.core.now();
         state.turnsInSegment += 1;
@@ -39,13 +37,13 @@ export class SegmentBackgroundCompaction {
         this.core.refreshSegment(state, current.segmentId);
         const messages = current.records.map((record) => record.message);
         const snapshot = this.core.prefixes.get(input.sessionId);
-        const tokens = this.core.measure(input.route.model, messages, snapshot);
+        const tokens = this.core.measure(input.route.model, messages, snapshot, input.sessionId);
         const budget = this.core.budget(input.route, snapshot);
         scheduleIdleTrace(this.core.ports.trace, input.sessionId, state, {
             growth: this.core.segmentGrowth(input.route.model, state, messages),
             thresholdMs: this.core.options.idleTraceMs ?? IDLE_TRACE_MS,
         });
-        const trigger = this.backgroundTrigger(tokens > budget.softLine, switched, messages);
+        const trigger = this.backgroundTrigger(tokens >= budget.softLine);
         if (trigger) {
             this.startBackground(input.sessionId, {
                 turnId: input.turnId,
@@ -54,13 +52,11 @@ export class SegmentBackgroundCompaction {
             });
         }
     }
-    /** 11.1: the soft line, or old tool results over the watermark, start a background compaction. */
-    backgroundTrigger(overSoftLine, switched, messages) {
-        if (overSoftLine)
-            return switched ? 'model_switch' : 'soft_line';
-        return this.core.options.exceedsToolResultWatermark?.(messages)
-            ? 'tool_result_watermark'
-            : undefined;
+    /** 11.1: reaching or crossing the token soft line starts a background compaction. */
+    backgroundTrigger(atOrOverSoftLine) {
+        if (atOrOverSoftLine)
+            return 'soft_line';
+        return undefined;
     }
     /**
      * Starts one background compaction over the current active history (11.1,

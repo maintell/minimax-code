@@ -129,6 +129,7 @@ export function sessionExtraDataFromRecord(record) {
         bunnyModelPlan: record.bunnyModelPlan,
         bunnyGreeting: record.bunnyGreeting,
         createdBySessionId: record.createdBySessionId,
+        staleEmptyHidden: record.staleEmptyHidden === true ? true : undefined,
     });
 }
 export function withoutRootAppMode(record) {
@@ -178,6 +179,7 @@ export function parseSessionExtraData(raw) {
         toolCallMode: readToolCallMode(record.toolCallMode),
         advisor: readAdvisorSelection(record.advisor),
         createdBySessionId: readOptionalString(record, 'createdBySessionId', 'extra_data_json'),
+        staleEmptyHidden: record.staleEmptyHidden === true ? true : undefined,
     });
 }
 function readBunnyModelPlan(value) {

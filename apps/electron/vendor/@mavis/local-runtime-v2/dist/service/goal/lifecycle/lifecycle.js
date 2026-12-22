@@ -650,6 +650,9 @@ export class GoalLifecycle {
                 updateTokenBudget: (context, input) => this.updateTokenBudget(context, input),
             },
             limitsOf: this.deps.runtime.effectiveLimits,
+            ...(this.deps.runtime.contextWindowOf
+                ? { contextWindowOf: this.deps.runtime.contextWindowOf }
+                : {}),
         });
     }
     async getGoalForResponse(sessionId, persistedState) {

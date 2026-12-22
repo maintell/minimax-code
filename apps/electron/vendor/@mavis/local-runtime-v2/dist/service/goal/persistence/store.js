@@ -19,7 +19,7 @@ import { patchThreadGoal } from './store-patch.js';
 import { listThreadGoalsAwaitingUsageRecovery, resumeThreadGoalAfterUsageRecovery, } from './store-usage-recovery.js';
 import { recordThreadGoalVerification } from './store-verification.js';
 import { markGoalRequestDispatching, recordGoalRequestAttempts, recoverInterruptedGoalRequests, reserveGoalRequest, settleGoalRequest, } from '../accounting/request-ledger.js';
-import { countTurnGraceRequests, listGoalRequestTurnIds, } from '../accounting/request-projection.js';
+import { countTurnGraceRequests, extractLastAttemptPromptTokens, listGoalRequestTurnIds, readLatestGoalPromptTokens, } from '../accounting/request-projection.js';
 import { chargeGoalTokenRequest, recoverInterruptedGoalTokenCharges, } from '../accounting/token-charges.js';
 import { newThreadGoalId, positiveOrNull, readGoalRow, rowsToThreadGoalStates, withGoalAccounting, } from './store-row.js';
 /** The dismissed Goal is not this Session's current completed Goal. */
@@ -35,6 +35,7 @@ export class DrizzleGoalStore {
     db;
     nowMs;
     genId;
+    latestAttemptPromptTokens = new Map();
     constructor(db, nowMs = () => Date.now(), genId = newThreadGoalId) {
         this.db = db;
         this.nowMs = nowMs;
@@ -188,6 +189,7 @@ export class DrizzleGoalStore {
             if (existing) {
                 // Complete goal — the model has signed off on it already, so a
                 // new objective is semantically a fresh start. Replace it.
+                this.latestAttemptPromptTokens.delete(existing.goalId);
                 tx.delete(goals).where(eq(goals.sessionId, input.sessionId)).run();
             }
             const now = this.nowMs();
@@ -274,6 +276,7 @@ export class DrizzleGoalStore {
         return this.write((tx) => recordThreadGoalVerification(tx, this.nowMs, input));
     }
     async delete(goalId) {
+        this.latestAttemptPromptTokens.delete(goalId);
         await this.write((tx) => {
             tx.delete(goals).where(eq(goals.goalId, goalId)).run();
         });
@@ -342,11 +345,32 @@ export class DrizzleGoalStore {
     }
     /** Record an open request's attempt usage so far, charging the Goal only its growth. */
     async recordRequestAttempts(input) {
-        return this.write((tx) => recordGoalRequestAttempts(tx, this.nowMs(), input));
+        const result = await this.write((tx) => recordGoalRequestAttempts(tx, this.nowMs(), input));
+        if (result.kind === 'recorded') {
+            this.rememberLastAttemptPromptTokens(result.goalId, input.attempts);
+        }
+        return result;
     }
     /** Settle one request and charge its known usage to the Goal it was admitted for. */
     async settleRequest(input) {
-        return this.write((tx) => settleGoalRequest(tx, this.nowMs(), input));
+        const result = await this.write((tx) => settleGoalRequest(tx, this.nowMs(), input));
+        if (result.kind === 'applied') {
+            this.rememberLastAttemptPromptTokens(result.goalId, input.attempts);
+        }
+        return result;
+    }
+    rememberLastAttemptPromptTokens(goalId, attempts) {
+        const promptTokens = extractLastAttemptPromptTokens(attempts);
+        if (promptTokens === undefined)
+            return;
+        this.latestAttemptPromptTokens.delete(goalId);
+        this.latestAttemptPromptTokens.set(goalId, promptTokens);
+        while (this.latestAttemptPromptTokens.size > 256) {
+            const oldest = this.latestAttemptPromptTokens.keys().next().value;
+            if (oldest === undefined)
+                break;
+            this.latestAttemptPromptTokens.delete(oldest);
+        }
     }
     /**
      * Release never-sent reservations, settle requests whose every attempt has a
@@ -369,6 +393,10 @@ export class DrizzleGoalStore {
     /** Turns that sent a request for this Goal (durable Goal Turn membership). */
     listGoalTurnIds(goalId) {
         return listGoalRequestTurnIds(this.db, goalId);
+    }
+    /** Most recent single physical attempt's prompt occupancy (`input + cacheRead + cacheWrite`). */
+    readLatestPromptTokens(goalId) {
+        return (this.latestAttemptPromptTokens.get(goalId) ?? readLatestGoalPromptTokens(this.db, goalId));
     }
     write(mutation) {
         return runWithWriteLock(this.db, mutation);

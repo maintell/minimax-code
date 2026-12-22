@@ -3,7 +3,7 @@
  * link lookups. Review threads, conversation comments and review summaries are
  * mapped here because both the details read and the thread writes return them.
  */
-import { asBoolean, asNumber, asRecord, asString, callApi, definedFields, graphqlFailure, jsonBody, mutationPayload, noteBody, nodesOf, parseTimeMs, rankCandidates, readPatch, recordsOf, relabelFailure, runGraphql, } from './adapter.js';
+import { asBoolean, asNumber, asRecord, asString, callApi, definedFields, graphqlFailure, jsonBody, mutationPayload, noteBody, nodesOf, parseTimeMs, rankCandidates, readRawFileContent, readPatch, recordsOf, relabelFailure, runGraphql, } from './adapter.js';
 import { CodeHostRequestError } from './cli-runner.js';
 import { mergeRequestWebUrl } from './urls.js';
 export const GITHUB_AUTHOR_FIELDS = 'author { __typename login ... on User { name } }';
@@ -35,6 +35,7 @@ export function gitHubActions(nowMs) {
     const context = (call) => ({ call, nowMs });
     return {
         changes: (ref, call) => readChanges(ref, context(call)),
+        fileContent: (ref, headSha, path, call) => readFileContent(ref, headSha, path, call),
         merge: (ref, input, _snapshot, call) => merge(ref, input, context(call)),
         retry: (ref, jobIds, _snapshot, call) => retry(ref, jobIds, context(call)),
         reply: (ref, discussionId, body, call) => reply(ref, { discussionId, body }, context(call)),
@@ -239,6 +240,16 @@ export async function readGitHubPullRequest(ref, fields, context) {
 }
 export function gitHubPullRequestPath(ref) {
     return `repos/${ref.projectPath}/pulls/${String(ref.number)}`;
+}
+function encodePathSegments(path) {
+    return path.split('/').map(encodeURIComponent).join('/');
+}
+async function readFileContent(ref, headSha, path, call) {
+    return readRawFileContent(call, {
+        host: ref.host,
+        apiPath: `repos/${ref.projectPath}/contents/${encodePathSegments(path)}?ref=${encodeURIComponent(headSha)}`,
+        headers: ['Accept: application/vnd.github.raw'],
+    });
 }
 async function readChanges(ref, context) {
     const head = await readGitHubPullRequest(ref, 'headRefOid changedFiles', context);

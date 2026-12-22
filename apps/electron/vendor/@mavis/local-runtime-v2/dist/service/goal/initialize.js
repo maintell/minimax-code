@@ -5,7 +5,7 @@ import { createGoalConversationPorts } from './execution/conversation-ports.js';
 import { DeferredGoalConversation } from './execution/deferred-conversation.js';
 import { createFailedTurnPauseRelease, createStoppedQueueContinuation, } from './execution/stopped-queue.js';
 import { createGoalTurnLifecycle } from './execution/turn-lifecycle.js';
-import { ThreadGoalUsageRecoveryHints } from './execution/usage-recovery-hint.js';
+import { readBuiltinQuotaUsageRecoveryAtMs, ThreadGoalUsageRecoveryHints, } from './execution/usage-recovery-hint.js';
 import { GoalService } from './goal.service.js';
 import { createThreadGoalObservabilityEventSink } from './observability/runtime-event-sink.js';
 import { DrizzleGoalStore } from './persistence/store.js';
@@ -79,7 +79,35 @@ export function initializeGoalService(input) {
                 emitRuntimeEvent: createThreadGoalObservabilityEventSink(host.observability.logger, host.observability.evalReporterFactory),
             }
             : {}),
-        readUsageRecoveryHint: (turnId) => usageRecoveryHints.consume(turnId),
+        readUsageRecoveryHint: async (turnId, failureContext) => {
+            const fromHeadersOrBody = usageRecoveryHints.consume(turnId);
+            if (fromHeadersOrBody !== undefined)
+                return fromHeadersOrBody;
+            if (failureContext?.failureClass !== 'provider_quota')
+                return undefined;
+            let modelKey = failureContext.workerModelKey;
+            if (!modelKey && failureContext.sessionId) {
+                try {
+                    const session = (await conversation.port.query.getSession(failureContext.sessionId));
+                    modelKey = session?.modelName ?? session?.effectiveModel;
+                }
+                catch {
+                    modelKey = undefined;
+                }
+            }
+            return readBuiltinQuotaUsageRecoveryAtMs({
+                modelKey,
+                subscriptionQuota: input.subscriptionQuota,
+                usesBuiltinAccountModel: input.usesBuiltinAccountModel,
+                nowMs: input.nowMs,
+            });
+        },
+        ...(input.resolveContextWindowLimits
+            ? { resolveContextWindowLimits: input.resolveContextWindowLimits }
+            : {}),
+        ...(input.hasPendingBackgroundTaskDelivery
+            ? { hasPendingBackgroundTaskDelivery: input.hasPendingBackgroundTaskDelivery }
+            : {}),
     }, store);
     const goals = service;
     return {

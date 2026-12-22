@@ -20,7 +20,12 @@ export async function runTestFile(job, post) {
         artifact: job.artifact,
     };
     const mounted = [];
-    const base = createTestingDriver({ module, sites: createSiteTable(job.sites) });
+    const base = createTestingDriver({
+        module,
+        sites: createSiteTable(job.sites),
+        syncTimeoutMs: job.syncTimeoutMs,
+        isTestIsland: (candidate) => realm.isOwnIsland(candidate),
+    });
     const driver = {
         sleep: base.sleep,
         mount: async (spec) => {
@@ -82,12 +87,15 @@ export async function runTestFile(job, post) {
     post({ t: 'done' });
 }
 function publicApi(harness) {
-    const { mount, find, findAll, press, waitFor, completeAgent, listCommands, runCommand, unmount, test, expect, } = harness;
+    const { mount, find, findAll, press, key, pointer, resizeIsland, waitFor, completeAgent, listCommands, runCommand, unmount, test, expect, } = harness;
     return {
         mount,
         find,
         findAll,
         press,
+        key,
+        pointer,
+        resizeIsland,
         waitFor,
         completeAgent,
         listCommands,

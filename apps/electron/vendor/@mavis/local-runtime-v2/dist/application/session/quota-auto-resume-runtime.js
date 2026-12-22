@@ -40,6 +40,7 @@ export function bindQuotaAutoResumeRuntime(capability, host) {
                 return {
                     parentSessionId: record.parentSessionId ?? null,
                     archived: record.archived,
+                    ...(record.visibility ? { visibility: record.visibility } : {}),
                     ...sessionModelFacts(record, host.defaultModel),
                     ...(record.miniAppOrigin?.pluginId
                         ? { miniAppPluginId: record.miniAppOrigin.pluginId }
@@ -95,6 +96,7 @@ export function bindQuotaAutoResumeRuntime(capability, host) {
                 await host.turnSystem.turns.abort({ sessionId, turnId, reason: 'miniapp-uninstalled' });
             },
         },
+        ...(host.isMiniAppRunning ? { isMiniAppRunning: host.isMiniAppRunning } : {}),
     });
 }
 /**

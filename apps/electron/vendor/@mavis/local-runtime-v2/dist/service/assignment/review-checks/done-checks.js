@@ -6,8 +6,7 @@
  * `⟦check:{json}⟧` mark, so `done_when_json` keeps its `string[]` shape and nothing migrates.
  * A production version stores checks in a column of their own.
  */
-import { readFile, stat } from 'node:fs/promises';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename } from 'node:path';
 import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 const MARK = /\s*⟦check:(\{.*\})⟧\s*$/u;
 /**
@@ -15,7 +14,7 @@ const MARK = /\s*⟦check:(\{.*\})⟧\s*$/u;
  * larger file is not read into memory and its check is reported as not run, with its size,
  * so its criterion goes to judgement instead of failing.
  */
-const MAX_CHECK_BYTES = 32 * 1024 * 1024;
+export const MAX_CHECK_BYTES = 32 * 1024 * 1024;
 function texts(value) {
     return (Array.isArray(value) &&
         value.length > 0 &&
@@ -83,43 +82,6 @@ export function matchDeliverable(file, delivered) {
         return suffix[0];
     const named = delivered.filter((path) => basename(path) === basename(name));
     return named.length === 1 ? named[0] : undefined;
-}
-function errorCode(error) {
-    return typeof error === 'object' && error !== null && 'code' in error
-        ? String(error.code)
-        : undefined;
-}
-/** A reader for one task's deliveries: relative paths resolve against its workspace. */
-export function deliverableReader(workspaceDir) {
-    return async (path) => {
-        const file = isAbsolute(path) ? path : resolve(workspaceDir, path);
-        try {
-            const info = await stat(file);
-            if (!info.isFile())
-                return { unreadable: 'failed', error: 'not a regular file' };
-            if (info.size > MAX_CHECK_BYTES)
-                return { unreadable: 'too_large', bytes: info.size };
-            return (await readFile(file)).toString('utf8');
-        }
-        catch (error) {
-            const code = errorCode(error);
-            if (code === 'ENOENT' || code === 'ENOTDIR')
-                return undefined;
-            return { unreadable: 'failed', error: code ?? String(error) };
-        }
-    };
-}
-/** File sizes for one task's deliveries, without reading them. */
-export function deliverableSize(workspaceDir) {
-    return async (path) => {
-        try {
-            const info = await stat(isAbsolute(path) ? path : resolve(workspaceDir, path));
-            return info.isFile() ? info.size : undefined;
-        }
-        catch {
-            return undefined;
-        }
-    };
 }
 function megabytes(bytes) {
     return `${(bytes / 1024 / 1024).toFixed(1)} MB`;

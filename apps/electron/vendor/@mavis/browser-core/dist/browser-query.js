@@ -6,7 +6,7 @@ import { sanitizeConsoleDiagnosticUrl, } from './cdp-helper.js';
 import { SECRET_AUTOCOMPLETE_PATTERN } from './browser-form-state.js';
 import { OMIT_DATA_URLS_SOURCE } from './browser-data-url.js';
 import { sanitizeDomElementSource } from './browser-dom-sanitize.js';
-import { invalidRowsField, parseRowsRequest, ROWS_FILE_BUDGET, ROWS_FILE_MAX_ROWS, ROWS_PAGE_BYTES, ROWS_SELECTOR_MISS_HINT, rowsExpression, rowsPage, writeRowsFile, } from './browser-query-rows.js';
+import { COMPACT_QUERY_PAGE_BYTES, invalidRowsField, parseRowsRequest, ROWS_FILE_BUDGET, ROWS_FILE_MAX_ROWS, ROWS_SELECTOR_MISS_HINT, rowsExpression, rowsPage, writeRowsFile, } from './browser-query-rows.js';
 import { isBrowserOperationInterruption } from './operation-timeout.js';
 const NON_EDITABLE_INPUT_TYPES = new Set([
     'button',
@@ -20,13 +20,13 @@ const NON_EDITABLE_INPUT_TYPES = new Set([
 ]);
 export class BrowserQuerySupport extends BrowserSnapshotSupport {
     /** Count consecutive misses per page so repeated blind guesses get a firmer redirect. */
-    async selectorMiss(session, selector) {
+    async countedMiss(session, selector) {
         const diagnostics = await diagnoseSelectorMiss(session, selector);
         const url = diagnostics.url ?? '';
         const previous = session.selectorMissStreak;
         const count = previous && previous.url === url ? previous.count + 1 : 1;
         session.selectorMissStreak = { url, count };
-        return selectorNotFound(selector, { ...diagnostics, consecutiveMisses: count });
+        return { ...diagnostics, consecutiveMisses: count };
     }
     async query(session, input) {
         const kind = asString(input.kind);
@@ -93,8 +93,9 @@ export class BrowserQuerySupport extends BrowserSnapshotSupport {
           const text = ${pageTextExpression(session.readLiveFormState?.() === true)};
           return { found: true, used, text: text.slice(${chunkStart}, ${offset + maxChars}), totalLength: text.length, url: location.href, title: document.title };
         })()`);
-                if (!result.found)
-                    return this.selectorMiss(session, selector);
+                if (!result.found) {
+                    return selectorNotFound(selector, await this.countedMiss(session, selector));
+                }
                 session.selectorMissStreak = undefined;
                 const used = result.used ?? selector;
                 const page = singleReadPage({
@@ -118,24 +119,24 @@ export class BrowserQuerySupport extends BrowserSnapshotSupport {
             const selector = asString(input.selector, 'body');
             if (input.all === true)
                 return this.queryAllMatches(session, 'dom', selector, input);
-            const maxChars = Math.max(1, Math.min(50_000, Math.floor(asNumber(input.maxChars, 20_000))));
+            // A compact page (the model's single-step read) is as long as a compact list page.
+            const defaultMaxChars = input.__compactPage === true ? COMPACT_QUERY_PAGE_BYTES : 20_000;
+            const maxChars = Math.max(1, Math.min(50_000, Math.floor(asNumber(input.maxChars, defaultMaxChars))));
             const offset = Math.max(0, Math.floor(asNumber(input.offset, 0)));
             try {
                 // Every page re-runs the sanitizer with the current beta.browserReadV2
                 // flag, so continuation never reads around the live-state rules.
                 const result = await evaluate(session, sanitizedDomQueryExpression(selector, session.readLiveFormState?.() === true));
-                if (!result.found)
-                    return this.selectorMiss(session, selector);
+                if (!result.found) {
+                    return selectorNotFound(selector, await this.countedMiss(session, selector));
+                }
                 session.selectorMissStreak = undefined;
                 return singleReadPage({ kind: 'dom', selector, offset, maxChars, offsetGiven: input.offset !== undefined }, {
                     chunk: result.html,
                     chunkStart: 0,
                     totalLength: result.html.length,
                     keepWhole: () => credentialMarkupSpans(result.html),
-                }, {
-                    url: await evaluate(session, 'location.href'),
-                    title: await evaluate(session, 'document.title'),
-                });
+                }, { url: result.url, title: result.title });
             }
             catch (error) {
                 if (isBrowserOperationInterruption(error))
@@ -222,7 +223,7 @@ export class BrowserQuerySupport extends BrowserSnapshotSupport {
         const liveFormState = session.readLiveFormState?.() === true;
         let read;
         try {
-            read = await evaluate(session, rowsExpression(request, { end: request.offset + request.limit, budget: ROWS_PAGE_BYTES }, liveFormState));
+            read = await evaluate(session, rowsExpression(request, { end: request.offset + request.limit, budget: request.pageBytes }, liveFormState));
         }
         catch (error) {
             if (isBrowserOperationInterruption(error))
@@ -232,11 +233,10 @@ export class BrowserQuerySupport extends BrowserSnapshotSupport {
         if (read.invalidField !== undefined)
             return invalidRowsField(request, read, invalidSelectorHint);
         if (read.totalRows === 0) {
-            const miss = await this.selectorMiss(session, request.selector);
+            const diagnostics = await this.countedMiss(session, request.selector);
             return {
-                ...miss,
-                totalRows: 0,
-                recovery: `${ROWS_SELECTOR_MISS_HINT} ${asString(miss.recovery)}`,
+                ...rowsPage(request, read),
+                ...emptyListFacts(request.selector, diagnostics, ROWS_SELECTOR_MISS_HINT),
             };
         }
         session.selectorMissStreak = undefined;
@@ -277,17 +277,33 @@ export class BrowserQuerySupport extends BrowserSnapshotSupport {
         const offset = Math.max(0, Math.floor(asNumber(input.offset, 0)));
         const limit = Math.max(1, Math.min(QUERY_ALL_MAX_LIMIT, Math.floor(asNumber(input.limit, QUERY_ALL_DEFAULT_LIMIT))));
         const maxChars = Math.max(1, Math.min(50_000, Math.floor(asNumber(input.maxChars, QUERY_ALL_DEFAULT_MAX_CHARS))));
+        const compactDefault = input.__compactPage === true && input.limit === undefined;
+        const pageBytes = compactDefault ? COMPACT_QUERY_PAGE_BYTES : QUERY_ALL_PAGE_BYTES;
         let result;
         try {
-            result = await evaluate(session, queryAllExpression(kind, selector, { offset, limit, maxChars }, session.readLiveFormState?.() === true));
+            result = await evaluate(session, queryAllExpression(kind, selector, { offset, limit, maxChars, pageBytes }, session.readLiveFormState?.() === true));
         }
         catch (error) {
             if (isBrowserOperationInterruption(error))
                 throw error;
             return browserQueryFailure(error, selector);
         }
-        if (result.totalMatches === 0)
-            return this.selectorMiss(session, selector);
+        if (result.totalMatches === 0) {
+            const diagnostics = await this.countedMiss(session, selector);
+            return {
+                success: true,
+                url: result.url,
+                title: result.title,
+                selector,
+                offset,
+                offsetUnit: 'match',
+                totalMatches: 0,
+                returnedMatches: 0,
+                matches: [],
+                truncated: false,
+                ...emptyListFacts(selector, diagnostics),
+            };
+        }
         session.selectorMissStreak = undefined;
         const field = kind === 'text' ? 'text' : 'html';
         let matches = result.matches.map((match, position) => ({
@@ -296,7 +312,7 @@ export class BrowserQuerySupport extends BrowserSnapshotSupport {
             totalLength: match.totalLength,
             truncated: match.totalLength > match.content.length,
         }));
-        while (matches.length > 1 && byteLength({ matches }) > QUERY_ALL_PAGE_BYTES) {
+        while (matches.length > 1 && byteLength({ matches }) > pageBytes) {
             matches = matches.slice(0, -1);
         }
         const end = offset + matches.length;
@@ -317,7 +333,15 @@ export class BrowserQuerySupport extends BrowserSnapshotSupport {
                     nextOffset: end,
                     continuation: {
                         action: 'query',
-                        input: { kind, selector, all: true, offset: end, limit, maxChars },
+                        input: {
+                            kind,
+                            selector,
+                            all: true,
+                            offset: end,
+                            // A compact default page leaves limit out, so the next page is compact too.
+                            ...(compactDefault ? {} : { limit }),
+                            maxChars,
+                        },
                     },
                 }
                 : {}),
@@ -339,12 +363,13 @@ function pageTextExpression(readV2) {
     const read = `String(element.innerText || element.textContent || '')`;
     return readV2 ? `(${OMIT_DATA_URLS_SOURCE})(${read})` : read;
 }
+/** The sanitized element and the page it is on, in one evaluation. */
 function sanitizedDomQueryExpression(selector, liveFormState) {
     return `(() => {
     const sanitize = ${sanitizeDomElementSource(liveFormState)};
     const source = document.querySelector(${JSON.stringify(selector)});
-    if (!source || source.closest('[data-mavis-agent-cursor-host]')) return { found: false, html: '' };
-    return { found: true, html: sanitize(source) };
+    if (!source || source.closest('[data-mavis-agent-cursor-host]')) return { found: false, html: '', url: location.href, title: document.title };
+    return { found: true, html: sanitize(source), url: location.href, title: document.title };
   })()`;
 }
 /**
@@ -381,7 +406,7 @@ function queryAllExpression(kind, selector, bounds, readV2) {
     const matches = [];
     let chars = 0;
     for (const element of nodes.slice(${bounds.offset}, ${bounds.offset + bounds.limit})) {
-      if (matches.length > 0 && chars > ${QUERY_ALL_PAGE_BYTES}) break;
+      if (matches.length > 0 && chars > ${bounds.pageBytes}) break;
       const content = read(element);
       const kept = content.slice(0, cut(content));
       chars += kept.length;
@@ -487,13 +512,11 @@ function markupAttribute(markup, name) {
     const match = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'iu').exec(markup);
     return match?.[1] ?? match?.[2] ?? match?.[3];
 }
-function selectorNotFound(selector, diagnostics) {
+/** A selector miss's page facts and the guidance built from them, shared by both of its outcomes. */
+function describeSelectorMiss(selector, diagnostics) {
     const hint = nonCssTextSelectorHint(selector);
     const recovery = selectorMissRecovery(diagnostics);
-    return {
-        success: false,
-        code: 'QUERY_FAILED',
-        error: `Element not found: ${selector}`,
+    const facts = {
         ...(diagnostics.url ? { url: diagnostics.url } : {}),
         ...(diagnostics.selectorTail ? { selectorTail: diagnostics.selectorTail } : {}),
         ...(diagnostics.pageControls ? { pageControls: diagnostics.pageControls } : {}),
@@ -504,7 +527,31 @@ function selectorNotFound(selector, diagnostics) {
             ? { consecutiveMisses: diagnostics.consecutiveMisses }
             : {}),
         ...(diagnostics.candidates ? { candidates: diagnostics.candidates } : {}),
-        recovery: hint ? `${hint} ${recovery}` : recovery,
+    };
+    return { facts, guidance: hint ? `${hint} ${recovery}` : recovery };
+}
+function selectorNotFound(selector, diagnostics) {
+    const { facts, guidance } = describeSelectorMiss(selector, diagnostics);
+    return {
+        success: false,
+        code: 'QUERY_FAILED',
+        error: `Element not found: ${selector}`,
+        ...facts,
+        recovery: guidance,
+    };
+}
+const EMPTY_LIST_NOTE = 'No element matches this selector on this page. That is not proof the content is absent: before concluding it is, use a candidate (when listed) or query kind: "semantic" with the visible text.';
+/**
+ * A list read (`all: true`, kind "rows") whose selector matched nothing is an
+ * empty answer, not a failure (the extension's locate and read_text find say
+ * "No element matches" the same way). It keeps the miss diagnostics, and the
+ * miss still counts toward the consecutive-miss streak.
+ */
+function emptyListFacts(selector, diagnostics, kindHint) {
+    const { facts, guidance } = describeSelectorMiss(selector, diagnostics);
+    return {
+        ...facts,
+        note: [EMPTY_LIST_NOTE, kindHint, guidance].filter(Boolean).join(' '),
     };
 }
 /**

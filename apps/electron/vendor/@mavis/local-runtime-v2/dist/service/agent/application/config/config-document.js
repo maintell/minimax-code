@@ -23,6 +23,7 @@ export function toConfiguredModelSelection(config) {
     return {
         ...(config.model ? { model: config.model } : {}),
         ...(config.effort ? { effort: config.effort } : {}),
+        ...(config.modelMode ? { modelMode: config.modelMode } : {}),
         ...(config.xMavis?.contextWindow === undefined
             ? {}
             : { contextWindow: config.xMavis.contextWindow }),
@@ -39,6 +40,7 @@ export function toConfiguredDefinition(config) {
         description: config.description,
         ...(config.model ? { model: config.model } : {}),
         ...(config.effort ? { effort: config.effort } : {}),
+        ...(config.modelMode ? { modelMode: config.modelMode } : {}),
         ...(config.tools === undefined ? {} : { tools: [...config.tools] }),
         ...(config.disallowedTools === undefined
             ? {}

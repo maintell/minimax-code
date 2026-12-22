@@ -15,6 +15,8 @@
  */
 /** Stable prefix for Sessions Bunny created for a dispatched task. */
 export const BUNNY_ASSIGNMENT_PURPOSE_PREFIX = 'bunny-assignment:';
+/** Stable prefix for Sessions created on an SSH host for a remote Bunny assignment. */
+export const BUNNY_EXTERNAL_ASSIGNMENT_PURPOSE_PREFIX = 'bunny_external_assignment:';
 /** Purpose marking `assignerSessionId` as the coordinator that dispatched the task. */
 export function createBunnyAssignmentPurpose(assignerSessionId) {
     return `${BUNNY_ASSIGNMENT_PURPOSE_PREFIX}${assignerSessionId}`;
@@ -27,5 +29,11 @@ export function parseBunnyAssignmentPurpose(purpose) {
     if (!purpose?.startsWith(BUNNY_ASSIGNMENT_PURPOSE_PREFIX))
         return undefined;
     return purpose.slice(BUNNY_ASSIGNMENT_PURPOSE_PREFIX.length).trim() || undefined;
+}
+/** Whether `purpose` marks a Session created on an SSH host for a remote Bunny assignment. */
+export function isBunnyExternalAssignmentPurpose(purpose) {
+    if (!purpose?.startsWith(BUNNY_EXTERNAL_ASSIGNMENT_PURPOSE_PREFIX))
+        return false;
+    return purpose.slice(BUNNY_EXTERNAL_ASSIGNMENT_PURPOSE_PREFIX.length).trim().length > 0;
 }
 //# sourceMappingURL=bunny-assignment-purpose.js.map

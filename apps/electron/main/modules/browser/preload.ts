@@ -4,6 +4,8 @@ const EMBEDDED_BROWSER_AGENT_CURSOR_EVENT = 'embedded-browser:agent-cursor-event
 const EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY = 'embedded-browser:page-shortcut-key';
 const EMBEDDED_COMMENT_WORLD_ID = 1004;
 const EMBEDDED_AGENT_CURSOR_WORLD_ID = 1005;
+// Must match EMBEDDED_COMMENT_BRIDGE_API_KEY in embedded-comment-bridge.ts;
+// Main reads the transport through that key, and this preload stays import-free.
 const EMBEDDED_COMMENT_BRIDGE_API_KEY = 'mavisEmbeddedBrowserBridge';
 const EMBEDDED_AGENT_CURSOR_BRIDGE_API_KEY = 'mavisEmbeddedBrowserCursorBridge';
 const MAX_PENDING_COMMENT_MESSAGES = 256;
@@ -11,6 +13,14 @@ const pendingMessages = [];
 let inFlightMessage = null;
 let drainPromise = null;
 let retryTimer = null;
+const drainWaiters = [];
+function flushDrainWaiters() {
+    if (pendingMessages.length > 0 || drainPromise || retryTimer)
+        return;
+    while (drainWaiters.length > 0) {
+        drainWaiters.shift()?.();
+    }
+}
 function scheduleRetry() {
     if (retryTimer)
         return;
@@ -48,6 +58,7 @@ function drainPendingMessages() {
         }
     })().finally(() => {
         drainPromise = null;
+        flushDrainWaiters();
     });
     return drainPromise;
 }
@@ -70,18 +81,35 @@ contextBridge.exposeInIsolatedWorld(EMBEDDED_COMMENT_WORLD_ID, EMBEDDED_COMMENT_
             void drainPendingMessages();
         });
     },
+    /**
+     * Resolves once every queued comment event has finished delivering to Main,
+     * including one waiting out a retryable backpressure gap. Main awaits this
+     * before turning comment mode off so a comment the user already saved is
+     * never rejected for arriving after the mode changed.
+     */
+    whenCommentQueueIdle() {
+        if (pendingMessages.length === 0 && !drainPromise && !retryTimer)
+            return Promise.resolve();
+        return new Promise((resolve) => {
+            drainWaiters.push(() => resolve());
+        });
+    },
 });
 contextBridge.exposeInIsolatedWorld(EMBEDDED_AGENT_CURSOR_WORLD_ID, EMBEDDED_AGENT_CURSOR_BRIDGE_API_KEY, {
     emitCursorEvent(envelope) {
         return ipcRenderer.invoke(EMBEDDED_BROWSER_AGENT_CURSOR_EVENT, envelope);
     },
 });
+const STANDALONE_MODIFIER_KEYS = new Set(['Control', 'Meta', 'Alt', 'Shift', 'AltGraph', 'Fn']);
 /** The renderer global is the page window; the Node-only unit test harness has none. */
 const pageWindow = globalThis;
 function reportUnhandledShortcutKey(event) {
     if (!event.isTrusted || event.repeat || event.isComposing)
         return;
-    if (!event.ctrlKey && !event.metaKey)
+    const fnKey = event.getModifierState('Fn');
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && !fnKey)
+        return;
+    if (STANDALONE_MODIFIER_KEYS.has(event.key))
         return;
     const report = {
         key: event.key,
@@ -91,11 +119,20 @@ function reportUnhandledShortcutKey(event) {
         altKey: event.altKey,
         shiftKey: event.shiftKey,
         altGraph: event.getModifierState('AltGraph'),
+        ...(fnKey ? { fnKey: true } : {}),
     };
     setTimeout(() => {
         if (event.defaultPrevented)
             return;
+        // Report at once, even while comment events are still queued or waiting out
+        // a retryable backpressure gap: Main keeps the comment-toggle ordering (it
+        // waits for the tab's in-flight comment tasks and drains this queue before
+        // turning comment mode off), so an unrelated shortcut such as browsing
+        // history is never held behind the comment transport.
         ipcRenderer.send(EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY, report);
     }, 0);
 }
-pageWindow.addEventListener?.('keydown', reportUnhandledShortcutKey);
+// Capture phase so inputs that stopPropagation without preventDefault (such as
+// the comment composer textarea) still let unhandled host shortcuts through;
+// setTimeout(0) still waits for the page to call preventDefault first.
+pageWindow.addEventListener?.('keydown', reportUnhandledShortcutKey, true);

@@ -1,4 +1,5 @@
-import { findOwningTaskSessionId } from './session-ancestry.js';
+import { resolveAssignmentTaskSession } from '../boundary/index.js';
+import { findOwningTaskSessionId } from '../boundary/session-ancestry.js';
 /** Recomputes an assigned session's state whenever an event can change it, and publishes it. */
 export class AssignmentUpdateService {
     options;
@@ -84,16 +85,21 @@ export class AssignmentUpdateService {
         }
     }
     /** Publishes a live task's status unless it was archived or closed out meanwhile. */
+    resolveTaskSession(sessionId, assignment) {
+        return resolveAssignmentTaskSession(this.options, sessionId, assignment);
+    }
     async publishOne(sessionId) {
         // A Session without a task, such as a subagent asking for approval, has nothing to publish.
         if (this.options.tasks.assignerOf(sessionId) === undefined)
             return;
-        const session = await this.options.sessions.get(sessionId);
-        const assignment = session && (await this.options.tasks.get(sessionId));
-        if (!session || !assignment || session.archived)
+        const assignment = await this.options.tasks.get(sessionId);
+        if (!assignment)
+            return;
+        const session = await this.resolveTaskSession(sessionId, assignment);
+        if (!session || session.archived)
             return;
         const status = await this.options.status(session, assignment);
-        const current = await this.options.sessions.get(sessionId);
+        const current = await this.resolveTaskSession(sessionId, assignment);
         if (this.closed || !current || current.archived)
             return;
         if (await this.options.tasks.get(sessionId))

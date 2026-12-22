@@ -1,8 +1,10 @@
-import { isRuntimeToolInputValid, markToolRejection, readToolRejectionReason, } from '@mavis/agent-core/tools';
+import { checkToolPolicyGuard, checkToolsDisabledGuard, createPermissionAdmissionHook, } from '../runner/policy/tool-call-gate/before-tool-guard-chain.js';
+import { applyPreToolPluginRewrite, logPluginHookInputRewrite, snapshotToolArgs, } from '../runner/policy/tool-call-gate/hook-input-rewrite.js';
+import { markToolRejection, readToolRejectionReason, } from '@mavis/agent-core/tools';
 import { getHostCapabilityTarget } from '../assembly/host-capability/registry.js';
 import { composePluginHookToolResultContent, emitLocalPluginHookWarnings, mergePluginHookContext, } from '../assembly/local-turn-plugin-hooks.js';
 import { authorizeDelegatedToolReference, matcherAliasesFor, resolveDelegatedToolTarget, revokeDelegatedToolReferenceAuthorization, } from '../assembly/local-turn-plugin-capabilities.js';
-import { TOOL_CALL_NOT_EXECUTED, TOOL_RESULT_UNAVAILABLE, } from '../safety/tool-stage-review.js';
+import { evaluateToolResultReview, TOOL_RESULT_ABORTED, TOOL_RESULT_UNAVAILABLE, } from '../safety/tool-stage-review.js';
 import { buildCompatiblePostToolResponse, buildCodexPostToolResponse } from '../tools/index.js';
 import { successfulTaskOutputReadTaskId, successfulTerminalTaskOutputReadTaskId, } from './task-output-read.js';
 import { mcpInvokeMavisRefusal } from '../runner/policy/mavis-moved-refusal.js';
@@ -12,12 +14,13 @@ import { PTC_MCP_INVOKE_UNAVAILABLE_MESSAGE } from '../assembly/local-turn-tool-
 import { readAuthorizedTurnTools, readPtcChildTools } from './ptc/catalog.js';
 const DEFERRED_EXECUTION_REASON = 'PreToolUse Plugin Hook requested deferred execution, which this host does not support.';
 export function createControlledToolHooks(options) {
-    const { input, permissionGuard, toolsDisabled, toolSafetyGuard, toolPolicyGuard, ptcFactCollector, pluginHookCoordinator, toolContentReview, } = options;
+    const { input } = options;
     const deferredExecutionReason = options.deferredExecutionReason ?? DEFERRED_EXECUTION_REASON;
     const pluginToolContexts = new Map();
     const pluginToolStartedAtMs = new Map();
     const delegatedToolCalls = new Map();
     const seenToolCallIds = new Set();
+    const rewrittenToolCallIds = new Set();
     const ptcChildTools = readPtcChildTools(input.assembly.tools);
     const authorizedTools = readAuthorizedTurnTools(input.assembly.tools);
     const delegation = {
@@ -26,103 +29,20 @@ export function createControlledToolHooks(options) {
         ...(options.coordination ? { coordination: options.coordination } : {}),
         ptc: ptcChildTools !== undefined,
     };
+    const state = {
+        pluginToolContexts,
+        pluginToolStartedAtMs,
+        delegatedToolCalls,
+        seenToolCallIds,
+        rewrittenToolCallIds,
+    };
     return {
-        beforeToolCallHook: [
-            async (context, signal) => {
-                const toolCallId = context.toolCall.id;
-                if (seenToolCallIds.has(toolCallId)) {
-                    return {
-                        block: true,
-                        reason: `Duplicate tool call id is not allowed within one turn: ${toolCallId}`,
-                    };
-                }
-                seenToolCallIds.add(toolCallId);
-                const prepared = prepareDelegatedToolCall(input, delegation, context);
-                if (prepared.decision)
-                    return prepared.decision;
-                const effective = prepared.context;
-                const ptcDecision = evaluatePtcChildToolPolicy({
-                    context: effective,
-                    tools: authorizedTools,
-                    ...(ptcChildTools ? { ptcChildTools } : {}),
-                });
-                if (ptcDecision)
-                    return ptcDecision;
-                const safetyDecision = await toolSafetyGuard?.beforeToolCall(effective, signal);
-                return (safetyDecision ??
-                    runPluginPreToolHook({
-                        input,
-                        pluginHookCoordinator,
-                        pluginToolContexts,
-                        context: effective,
-                        signal,
-                        delegated: delegatedToolCalls.get(context.toolCall.id),
-                        tools: authorizedTools,
-                        deferredExecutionReason,
-                        ...(ptcFactCollector ? { ptcFactCollector } : {}),
-                    }));
-            },
-            (context, signal) => {
-                const effective = effectiveBeforeToolContext(delegatedToolCalls, context);
-                return toolPolicyGuard?.beforeToolCall({
-                    ...(input.assemblyContext.plan ? { plan: input.assemblyContext.plan } : {}),
-                    genuineUserQueryText: input.request.genuineUserQueryText,
-                    turn: { sessionId: input.lease.sessionId, turnId: input.lease.turnId },
-                    toolContext: effective,
-                    ...(signal ? { signal } : {}),
-                });
-            },
-            (context) => {
-                const effective = effectiveBeforeToolContext(delegatedToolCalls, context);
-                return toolsDisabled
-                    ? {
-                        block: true,
-                        reason: `Local runtime tool execution is disabled: ${effective.toolCall.name}`,
-                    }
-                    : undefined;
-            },
-            ...(input.assembly.hooks.beforeToolCallHook ?? []).map((hook) => (context, signal) => hook(effectiveBeforeToolContext(delegatedToolCalls, context), signal)),
-            (context) => {
-                const effective = effectiveBeforeToolContext(delegatedToolCalls, context);
-                return evaluatePtcChildToolPolicy({
-                    context: effective,
-                    tools: authorizedTools,
-                    ...(ptcChildTools ? { ptcChildTools } : {}),
-                });
-            },
-            async (context, signal) => {
-                const effective = effectiveBeforeToolContext(delegatedToolCalls, context);
-                try {
-                    const decision = await permissionGuard(effective, signal);
-                    if (decision)
-                        return decision;
-                    const ptcDecision = evaluatePtcChildToolPolicy({
-                        context: effective,
-                        tools: authorizedTools,
-                        ...(ptcChildTools ? { ptcChildTools } : {}),
-                    });
-                    if (ptcDecision)
-                        return ptcDecision;
-                    const argsReview = await evaluateToolArgsReview(toolContentReview, effective, signal ?? input.lease.signal);
-                    if (argsReview !== 'pass') {
-                        const blockedArgs = { block: true, reason: TOOL_CALL_NOT_EXECUTED };
-                        return argsReview === 'blocked'
-                            ? markToolRejection(blockedArgs, 'safety_block')
-                            : blockedArgs;
-                    }
-                    const authorization = authorizeDelegatedToolCall(delegatedToolCalls.get(context.toolCall.id));
-                    if (authorization)
-                        return authorization;
-                    if (await input.control.openToolResultTail())
-                        return undefined;
-                    revokeDelegatedToolCallAuthorization(delegatedToolCalls.get(context.toolCall.id));
-                    return { block: true, reason: 'Tool-result delivery seam is closed.' };
-                }
-                finally {
-                    input.pluginApprovalRequests?.delete(context.toolCall.id);
-                }
-            },
-        ],
+        beforeToolCallHook: createBeforeToolHooks(options, state, {
+            authorizedTools,
+            ptcChildTools,
+            delegation,
+            deferredExecutionReason,
+        }),
         onToolExecutionStartHook: [
             ...(input.pluginHooks?.length
                 ? [
@@ -133,10 +53,108 @@ export function createControlledToolHooks(options) {
                 : []),
             ...(input.assembly.hooks.onToolExecutionStartHook ?? []).map((hook) => (context) => hook(effectiveToolExecutionStartContext(delegatedToolCalls, context))),
         ],
-        afterToolCallHook: [
-            createAfterToolHook(options, { pluginToolContexts, pluginToolStartedAtMs, delegatedToolCalls }, authorizedTools),
-        ],
+        afterToolCallHook: [createAfterToolHook(options, state, authorizedTools)],
     };
+}
+function createBeforeToolHooks(options, state, scope) {
+    const { input, permissionGuard, toolsDisabled, toolSafetyGuard, toolPolicyGuard, ptcFactCollector, pluginHookCoordinator, toolContentReview, } = options;
+    const { pluginToolContexts, delegatedToolCalls, seenToolCallIds, rewrittenToolCallIds } = state;
+    const { authorizedTools, ptcChildTools, delegation, deferredExecutionReason } = scope;
+    const verifyRewrittenPreToolSafety = async (effective, signal) => {
+        const toolCallId = effective.toolCall.id;
+        rewrittenToolCallIds.add(toolCallId);
+        const rewrittenSafetyDecision = await toolSafetyGuard?.beforeToolCall(effective, signal);
+        if (!rewrittenSafetyDecision)
+            return undefined;
+        pluginToolContexts.delete(toolCallId);
+        input.pluginApprovalRequests?.delete(toolCallId);
+        rewrittenToolCallIds.delete(toolCallId);
+        return rewrittenSafetyDecision;
+    };
+    const runPreToolSafetyAndHook = async (effective, signal) => {
+        const ptcDecision = evaluatePtcChildToolPolicy({
+            context: effective,
+            tools: authorizedTools,
+            ...(ptcChildTools ? { ptcChildTools } : {}),
+        });
+        if (ptcDecision)
+            return ptcDecision;
+        const safetyDecision = await toolSafetyGuard?.beforeToolCall(effective, signal);
+        if (safetyDecision)
+            return safetyDecision;
+        const preToolOutcome = await runPluginPreToolHook({
+            input,
+            pluginHookCoordinator,
+            pluginToolContexts,
+            context: effective,
+            signal,
+            delegated: delegatedToolCalls.get(effective.toolCall.id),
+            tools: authorizedTools,
+            deferredExecutionReason,
+            ...(ptcFactCollector ? { ptcFactCollector } : {}),
+            ...(options.logger ? { logger: options.logger } : {}),
+        });
+        if (preToolOutcome.decision || !preToolOutcome.rewroteInput)
+            return preToolOutcome.decision;
+        return verifyRewrittenPreToolSafety(effective, signal);
+    };
+    const runPreToolSlot = async (context, signal) => {
+        const toolCallId = context.toolCall.id;
+        if (seenToolCallIds.has(toolCallId)) {
+            return {
+                block: true,
+                reason: `Duplicate tool call id is not allowed within one turn: ${toolCallId}`,
+            };
+        }
+        seenToolCallIds.add(toolCallId);
+        const prepared = prepareDelegatedToolCall(input, delegation, context);
+        return prepared.decision ?? runPreToolSafetyAndHook(prepared.context, signal);
+    };
+    const turn = { sessionId: input.lease.sessionId, turnId: input.lease.turnId };
+    const plan = input.assemblyContext.plan;
+    return [
+        runPreToolSlot,
+        (context, signal) => checkToolPolicyGuard({
+            ...(toolPolicyGuard ? { toolPolicyGuard } : {}),
+            ...(plan ? { plan } : {}),
+            genuineUserQueryText: input.request?.genuineUserQueryText ?? '',
+            turn,
+            effective: effectiveBeforeToolContext(delegatedToolCalls, context),
+            ...(signal ? { signal } : {}),
+        }),
+        (context) => checkToolsDisabledGuard(toolsDisabled, effectiveBeforeToolContext(delegatedToolCalls, context)),
+        ...(input.assembly.hooks.beforeToolCallHook ?? []).map((hook) => (context, signal) => hook(effectiveBeforeToolContext(delegatedToolCalls, context), signal)),
+        (context) => evaluatePtcChildToolPolicy({
+            context: effectiveBeforeToolContext(delegatedToolCalls, context),
+            tools: authorizedTools,
+            ...(ptcChildTools ? { ptcChildTools } : {}),
+        }),
+        createPermissionAdmissionHook({
+            permissionGuard,
+            resolveEffective: (context) => effectiveBeforeToolContext(delegatedToolCalls, context),
+            ...(toolSafetyGuard ? { toolSafetyGuard } : {}),
+            ...(toolPolicyGuard ? { toolPolicyGuard } : {}),
+            ...(plan ? { plan } : {}),
+            genuineUserQueryText: input.request?.genuineUserQueryText ?? '',
+            turn,
+            toolsDisabled,
+            ...(input.assembly.hooks.beforeToolCallHook
+                ? { assemblyBeforeToolCallHooks: input.assembly.hooks.beforeToolCallHook }
+                : {}),
+            authorizedTools,
+            ...(ptcChildTools ? { ptcChildTools } : {}),
+            ...(toolContentReview ? { toolContentReview } : {}),
+            leaseSignal: input.lease.signal,
+            rewrittenToolCallIds,
+            pluginToolContexts,
+            onCleanupToolCall: (toolCallId) => {
+                input.pluginApprovalRequests?.delete(toolCallId);
+            },
+            authorizeDelegated: (toolCallId) => authorizeDelegatedToolCall(delegatedToolCalls.get(toolCallId)),
+            revokeDelegated: (toolCallId) => revokeDelegatedToolCallAuthorization(delegatedToolCalls.get(toolCallId)),
+            openToolResultTail: () => input.control.openToolResultTail(),
+        }),
+    ];
 }
 function createAfterToolHook(options, state, authorizedTools) {
     const { input, toolSafetyGuard, finalizeToolResultForHistory, ptcFactCollector, readTaskOutputTaskIds, pendingToolResultTailClaims, } = options;
@@ -201,23 +219,6 @@ function createAfterToolHook(options, state, authorizedTools) {
         }
     };
 }
-async function evaluateToolArgsReview(review, context, signal) {
-    if (review === undefined)
-        return 'pass';
-    if (context.parentToolCallId) {
-        review.childCallSkipped?.('tool-args');
-        return 'pass';
-    }
-    if (review.reviewArgs)
-        return review.reviewArgs(context.args, signal);
-    return (await review.allowsArgs(context.args, signal)) ? 'pass' : 'blocked';
-}
-/** `tool-result` reviews the result the Plugin PostToolUse hooks saw; a failure replaces it. */
-async function evaluateToolResultReview(review, result, signal) {
-    if (review.reviewResult)
-        return review.reviewResult(result, signal);
-    return (await review.allowsResult(result, signal)) ? 'pass' : 'blocked';
-}
 async function reviewToolResult(review, context, decision, signal) {
     if (review === undefined)
         return decision;
@@ -228,11 +229,16 @@ async function reviewToolResult(review, context, decision, signal) {
     const outcome = await evaluateToolResultReview(review, context.result, signal);
     if (outcome === 'pass')
         return decision;
+    // An aborted Turn leaves the result unreviewed, so it is still replaced — but never as a
+    // content-safety block: the next turn would report a policy interception the user never hit.
+    const aborted = outcome === 'aborted' || signal.aborted;
     const merged = mergeAfterToolDecision(decision, {
-        content: [{ type: 'text', text: TOOL_RESULT_UNAVAILABLE }],
+        content: [{ type: 'text', text: aborted ? TOOL_RESULT_ABORTED : TOOL_RESULT_UNAVAILABLE }],
         isError: true,
     });
-    return outcome === 'blocked' && merged ? markToolRejection(merged, 'safety_block') : merged;
+    return outcome === 'blocked' && !aborted && merged
+        ? markToolRejection(merged, 'safety_block')
+        : merged;
 }
 async function appendToolResultTail(input, toolCallId, finalized, pendingClaims) {
     const tail = toToolResultTail(await input.control.closeAndClaimToolResultTail(toolCallId));
@@ -410,7 +416,7 @@ async function finalizeAfterToolCallForHistory(options) {
 async function runPluginPreToolHook(invocation) {
     const { input, context, signal, delegated } = invocation;
     if (!input.pluginHooks?.length)
-        return undefined;
+        return { rewroteInput: false };
     const result = await invocation.pluginHookCoordinator.runEvent(input.pluginHooks, {
         event: 'PreToolUse',
         sessionId: input.lease.sessionId,
@@ -450,11 +456,23 @@ function applyPluginPreToolDecision(invocation, result) {
             },
         ]
         : authorizedTools;
-    const invalidRewrite = applyPluginToolRewrite(delegated ? [delegatedValidationTool(delegated)] : tools, context, result.decision.updatedInput);
+    const beforeArgs = result.decision.updatedInput !== undefined ? snapshotToolArgs(context.args) : undefined;
+    const invalidRewrite = applyPreToolPluginRewrite(delegated ? [delegatedValidationTool(delegated)] : tools, context, result.decision.updatedInput);
     if (invalidRewrite) {
         input.pluginApprovalRequests?.delete(context.toolCall.id);
         pluginToolContexts.delete(context.toolCall.id);
-        return { block: true, reason: invalidRewrite };
+        return { decision: { block: true, reason: invalidRewrite }, rewroteInput: false };
+    }
+    if (beforeArgs !== undefined) {
+        logPluginHookInputRewrite(invocation.logger, {
+            sessionId: input.lease.sessionId,
+            turnId: input.lease.turnId,
+            toolCallId: context.toolCall.id,
+            toolName: context.toolCall.name,
+            hookEvent: 'PreToolUse',
+            beforeArgs,
+            afterArgs: snapshotToolArgs(context.args),
+        });
     }
     recordPluginApprovalRequest(input, context, result);
     const hookContext = result.decision.additionalContext?.trim();
@@ -470,9 +488,12 @@ function applyPluginPreToolDecision(invocation, result) {
         ]);
     }
     const blockDecision = pluginPreToolBlockDecision(result, hookContext, invocation.deferredExecutionReason);
-    if (blockDecision)
+    if (blockDecision) {
         pluginToolContexts.delete(context.toolCall.id);
-    return blockDecision;
+        input.pluginApprovalRequests?.delete(context.toolCall.id);
+        return { decision: blockDecision, rewroteInput: false };
+    }
+    return { rewroteInput: beforeArgs !== undefined };
 }
 function pluginPreToolBlockDecision(result, hookContext, deferredExecutionReason) {
     if (result.decision.continue === false) {
@@ -661,23 +682,6 @@ function recordValue(value) {
     return value && typeof value === 'object' && !Array.isArray(value)
         ? value
         : {};
-}
-function replaceRecord(target, value) {
-    if (!target || typeof target !== 'object' || Array.isArray(target))
-        return;
-    const mutable = target;
-    for (const key of Object.keys(mutable))
-        delete mutable[key];
-    Object.assign(mutable, value);
-}
-function applyPluginToolRewrite(tools, context, updatedInput) {
-    if (!updatedInput)
-        return undefined;
-    if (!isRuntimeToolInputValid(tools, context.toolCall.name, updatedInput)) {
-        return `PreToolUse Plugin Hook returned invalid input for ${context.toolCall.name}.`;
-    }
-    replaceRecord(context.args, updatedInput);
-    return undefined;
 }
 async function runAfterToolHooks(hooks, initial, signal) {
     return hooks.reduce(async (pending, hook) => {

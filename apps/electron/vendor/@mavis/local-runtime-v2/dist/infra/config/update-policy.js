@@ -1,4 +1,4 @@
-import { isAdvisorMode, isAdvisorReviewEverySteps, isAskUserContextPolicy, isAskUserPolicy, isPluginRecommendationPluginName, isWorktreeKeepCount, PLUGIN_RECOMMENDATION_DISMISSED_MAX, } from '@mavis/config';
+import { ADVISOR_MAX_DURATION_MS, isAdvisorCallTimeoutMs, isAdvisorMode, isAdvisorReviewEverySteps, isAdvisorReviewIntervalMs, isAdvisorReviewSchedule, isAskUserContextPolicy, isAskUserPolicy, isPluginRecommendationPluginName, isWorktreeKeepCount, PLUGIN_RECOMMENDATION_DISMISSED_MAX, } from '@mavis/config';
 import { LocalConfigValidationError } from './raw-config.js';
 // BYOK trees ('minimax_api', 'custom_provider') are intentionally excluded
 // from both whitelists below: they hold plaintext API keys and must only be
@@ -27,6 +27,7 @@ const LOCAL_CONFIG_MUTABLE_FIELDS = new Set([
     'promptSuggestion',
     'quotaAutoResume',
     'nextStepBox',
+    'genUi',
     'advisor',
     'bunny',
     'pluginRecommendation',
@@ -56,6 +57,7 @@ const EXACT_DOTTED_MUTABLE_ROOTS = new Set([
     'promptSuggestion',
     'quotaAutoResume',
     'nextStepBox',
+    'genUi',
     'advisor',
     'bunny',
     'pluginRecommendation',
@@ -77,9 +79,13 @@ const EXACT_DOTTED_MUTABLE_FIELDS = new Set([
     'promptSuggestion.enabled',
     'quotaAutoResume.enabled',
     'nextStepBox.enabled',
+    'genUi.enabled',
     'advisor.enabled',
     'advisor.mode',
+    'advisor.reviewSchedule',
     'advisor.reviewEverySteps',
+    'advisor.reviewIntervalMs',
+    'advisor.timeoutMs',
     'bunny.enabled',
     'pluginRecommendation.enabled',
     'pluginRecommendation.dismissedPlugins',
@@ -208,9 +214,16 @@ const LOCAL_CONFIG_VALUE_VALIDATORS = new Map([
         'nextStepBox.enabled',
         (value) => validateBoolean(value, 'nextStepBox.enabled must be a boolean'),
     ],
+    [
+        'genUi.enabled',
+        (value) => validateBoolean(value, 'genUi.enabled must be a boolean'),
+    ],
     ['advisor.enabled', (value) => validateBoolean(value, 'advisor.enabled must be a boolean')],
     ['advisor.mode', (value) => validateAdvisorMode(value)],
+    ['advisor.reviewSchedule', (value) => validateAdvisorReviewSchedule(value)],
     ['advisor.reviewEverySteps', (value) => validateAdvisorReviewEverySteps(value)],
+    ['advisor.reviewIntervalMs', (value) => validateAdvisorReviewIntervalMs(value)],
+    ['advisor.timeoutMs', (value) => validateAdvisorTimeoutMs(value)],
     [
         'pluginRecommendation.enabled',
         (value) => validateBoolean(value, 'pluginRecommendation.enabled must be a boolean'),
@@ -231,6 +244,10 @@ const LOCAL_CONFIG_VALUE_VALIDATORS = new Map([
     ],
     [
         'nextStepBox',
+        (value, field) => validateEnabledOnlyConfigRecord(field, requireConfigRecord(field, value)),
+    ],
+    [
+        'genUi',
         (value, field) => validateEnabledOnlyConfigRecord(field, requireConfigRecord(field, value)),
     ],
     [
@@ -290,8 +307,15 @@ export function validateEnabledOnlyConfigRecord(field, value) {
     }
     return {};
 }
-const ADVISOR_CONFIG_KEYS = new Set(['enabled', 'mode', 'reviewEverySteps']);
-/** The advisor section: the switch and how the advisor joins the work. */
+const ADVISOR_CONFIG_KEYS = new Set([
+    'enabled',
+    'mode',
+    'reviewSchedule',
+    'reviewEverySteps',
+    'reviewIntervalMs',
+    'timeoutMs',
+]);
+/** The advisor section: the switch, how the advisor joins the work, and its call timeout. */
 export function validateAdvisorConfigRecord(value) {
     const invalidKey = Object.keys(value).find((key) => !ADVISOR_CONFIG_KEYS.has(key));
     if (invalidKey) {
@@ -305,9 +329,16 @@ export function validateAdvisorConfigRecord(value) {
             }
             : {}),
         ...(has('mode') ? { mode: validateAdvisorMode(value.mode) } : {}),
+        ...(has('reviewSchedule')
+            ? { reviewSchedule: validateAdvisorReviewSchedule(value.reviewSchedule) }
+            : {}),
         ...(has('reviewEverySteps')
             ? { reviewEverySteps: validateAdvisorReviewEverySteps(value.reviewEverySteps) }
             : {}),
+        ...(has('reviewIntervalMs')
+            ? { reviewIntervalMs: validateAdvisorReviewIntervalMs(value.reviewIntervalMs) }
+            : {}),
+        ...(has('timeoutMs') ? { timeoutMs: validateAdvisorTimeoutMs(value.timeoutMs) } : {}),
     };
 }
 function validateAdvisorMode(value) {
@@ -315,10 +346,25 @@ function validateAdvisorMode(value) {
         return value;
     throw new LocalConfigValidationError(`Invalid advisor.mode "${String(value)}": expected "tool" or "proactive"`);
 }
+function validateAdvisorReviewSchedule(value) {
+    if (isAdvisorReviewSchedule(value))
+        return value;
+    throw new LocalConfigValidationError(`Invalid advisor.reviewSchedule "${String(value)}": expected "steps" or "time"`);
+}
 function validateAdvisorReviewEverySteps(value) {
     if (isAdvisorReviewEverySteps(value))
         return value;
     throw new LocalConfigValidationError(`Invalid advisor.reviewEverySteps "${String(value)}": expected an integer from 1 to 1000`);
+}
+function validateAdvisorReviewIntervalMs(value) {
+    if (isAdvisorReviewIntervalMs(value))
+        return value;
+    throw new LocalConfigValidationError(`Invalid advisor.reviewIntervalMs "${String(value)}": expected an integer from 1 to ${ADVISOR_MAX_DURATION_MS}`);
+}
+function validateAdvisorTimeoutMs(value) {
+    if (isAdvisorCallTimeoutMs(value))
+        return value;
+    throw new LocalConfigValidationError(`Invalid advisor.timeoutMs "${String(value)}": expected an integer from 1 to ${ADVISOR_MAX_DURATION_MS}`);
 }
 /** The Bunny beta switch only stores the user's explicit `enabled` choice. */
 export function validateBunnyConfigRecord(value) {

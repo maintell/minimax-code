@@ -413,10 +413,10 @@ export interface MiniAppAgentAPI {
 }
 
 /**
- * The user's own conversations (the Desktop chat list), read-only. Absent on Hosts that predate
- * it: check `capabilities?.has('session.list')`. Every method needs `permissions.session: ["read"]`,
+ * The user's own conversations (the Desktop chat list). Absent on Hosts that predate
+ * it: check `capabilities?.has('session.list')`. Every reading method needs `permissions.session: ["read"]`,
  * except that this Mini App's own sessions (those `agent.create` / `agent.run` made) are readable
- * under `permissions.agent: ["run"]` alone. When undecided, calls wait while the page is open or
+ * under `permissions.agent: ["run"]` alone; `run` needs `permissions.session: ["run"]`. When undecided, calls wait while the page is open or
  * reject with `APPROVAL_REQUIRED` (except `get()` without an id outside a chat tab, which resolves
  * `undefined` without waiting). While `session:read` is denied, calls on other sessions reject with
  * `PERMISSION_DENIED` and running observers end.
@@ -446,7 +446,61 @@ export interface MiniAppSessionAPI {
     target: MiniAppAgentObserveTarget & { readonly requestId?: string },
     options: { readonly onEvent: (event: MiniAppAgentObservedEvent) => void },
   ): Promise<void>;
+  /**
+   * Send `text` as the next turn of one of the user's conversations; the user watches it in that
+   * chat. Needs `permissions.session: ["run"]` (independent of `session.read` and `agent.run`);
+   * absent before it: check `capabilities?.has('session.run')`. See `MiniAppSessionRunInput` for
+   * targets and `MiniAppSessionRunEvent` for progress. Shares `agentConcurrency` slots, the wait
+   * queue and the per-minute start limit with `agent.run`. Closing or reloading the page does not
+   * stop a turn that already started; `cancel(requestId)` does. Rejects with `INVALID_ARGUMENTS`,
+   * `NOT_PERMITTED`, `PERMISSION_DENIED`, `APPROVAL_REQUIRED`, `BUSY`, `SESSION_NOT_FOUND`,
+   * `RUNTIME_UNAVAILABLE`, `CANCELLED` or `RESULT_UNKNOWN`, as `agent.run` does.
+   */
+  run(
+    input: MiniAppSessionRunInput & { readonly requestId?: string },
+    options?: { readonly onEvent?: (event: MiniAppSessionRunEvent) => void },
+  ): Promise<MiniAppSessionRunResult>;
+  /**
+   * Stop an active `run` (or `observe`) of this page; same id table as `agent.cancel`. A queued
+   * text is withdrawn (`CANCELLED`); a turn started by this call is aborted
+   * (`status: 'aborted'`); a steered text cannot be taken back (`RESULT_UNKNOWN`).
+   */
+  cancel(requestId: string): void;
 }
+
+/**
+ * `session.run` input. The turn uses the conversation's own Agent, model and project directory,
+ * so `model` and `agent` are refused with `INVALID_ARGUMENTS`.
+ */
+export interface MiniAppSessionRunInput {
+  /** Plain text, at most 100,000 UTF-16 code units. */
+  readonly text: string;
+  /**
+   * A conversation from `session.list()`: visible, not archived, not a Mini App's own session;
+   * anything else is `SESSION_NOT_FOUND`. Omit on the page to use the chat it is open in; outside a
+   * chat (home panel, no host chat) omitting it is `INVALID_ARGUMENTS`.
+   */
+  readonly sessionId?: string;
+  /** As in `agent.run`: queue or steer instead of `busy` while the conversation is running. */
+  readonly whenBusy?: 'queue' | 'steer';
+}
+
+/**
+ * Progress of one `session.run`: the run events without asks. The conversation's approvals and
+ * questionnaires stay with the user in the Host chat. `turn.started.model` is absent when the Host
+ * could not read the conversation's model. Ignore unknown `type` values.
+ */
+export type MiniAppSessionRunEvent =
+  | MiniAppAgentRunEventOf<'run.queued' | 'message.pending' | 'message.steered'>
+  | (Omit<MiniAppAgentRunEventOf<'turn.started'>, 'model'> & {
+      readonly model?: MiniAppAgentModelSelection;
+    })
+  | MiniAppAgentRunEventOf<
+      'text.delta' | 'message.committed' | 'tool.started' | 'tool.finished' | 'turn.finished'
+    >;
+
+/** `agent.run`'s result without `pendingQuestion`: questionnaires are answered in the Host chat. */
+export type MiniAppSessionRunResult = Omit<MiniAppAgentRunResult, 'pendingQuestion'>;
 
 /**
  * Page entry for asking "always allow" ahead of time (remembered for this Mini App only), while

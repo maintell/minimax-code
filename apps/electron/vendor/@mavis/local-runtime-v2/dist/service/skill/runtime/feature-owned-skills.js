@@ -1,5 +1,22 @@
-import { availableBuiltinToolNamespaces, coordinatorHiddenNamespaces, skillForNamespace, } from '@mavis/agent-tools';
-import { AGENT_BUILTIN_SKILL_IDS } from '@mavis/config';
+import { availableBuiltinToolNamespaces, coordinatorHiddenNamespaces, skillsForNamespace, } from '@mavis/agent-tools';
+import { AGENT_BUILTIN_SKILL_IDS, isMemoryV2Enabled } from '@mavis/config';
+const MEMORY_MANAGE_SKILL_NAME = 'memory-manage';
+const PRIMARY_MEMORY_AGENT_NAMES = new Set(['mavis', 'main']);
+function isMemoryManageBuiltinAvailable(config, scope) {
+    if (scope.excludeAgentResources === true || scope.trustedBuiltin === false)
+        return false;
+    if (config.memory?.enabled === false || isMemoryV2Enabled(config.memory))
+        return false;
+    return (PRIMARY_MEMORY_AGENT_NAMES.has(scope.agentName) ||
+        (scope.compatibleAgentNames?.some((name) => PRIMARY_MEMORY_AGENT_NAMES.has(name)) ?? false));
+}
+export function resolveDefaultInjectableBuiltinSkillNames(shippedBuiltinSkillNames, config, scope) {
+    if (!shippedBuiltinSkillNames.has(MEMORY_MANAGE_SKILL_NAME) ||
+        isMemoryManageBuiltinAvailable(config, scope)) {
+        return undefined;
+    }
+    return new Set([...shippedBuiltinSkillNames].filter((name) => name !== MEMORY_MANAGE_SKILL_NAME));
+}
 function isAgentBuiltinToolEnabled(capabilities, name) {
     return capabilities.tools === undefined || capabilities.tools.includes(name);
 }
@@ -9,6 +26,12 @@ export function resolveFeatureAwareBuiltinSkillNames(capabilities, gates) {
     addFeatureSkills(selected, capabilities, gates);
     addNamespaceSkills(selected, capabilities, gates);
     addRuntimeSkills(selected, capabilities, gates);
+    // 桌面端有 show_widget 时，可视化由卡片承担：visual-page 只在云端和未开 GenUI 的桌面保留，
+    // 否则它会把该出卡片的请求做成整页 HTML 文件（11-25 benchmark：G03/G04/G06/G10/G15）。
+    // 协调者（Bunny）主对话不注册 show_widget，也不提供 visualize 技能。
+    if (gates.genUiToolsAvailable === true && gates.coordinator !== true) {
+        selected.delete('visual-page');
+    }
     for (const skillName of gates.disabledSkillNames ?? [])
         selected.delete(skillName);
     return [...selected];
@@ -63,6 +86,10 @@ function addFeatureSkills(selected, capabilities, gates) {
     // Workflow guidance owned by the search_plugins / request_plugin extension tools.
     if (gates.pluginRecommendationAvailable === true)
         selected.add('plugin-management');
+    // GenUI 的触发规则和画法：只在 show_widget 注册了的非协调者回合提供，技能和工具同进同退。
+    if (gates.genUiToolsAvailable === true && gates.coordinator !== true) {
+        selected.add('visualize');
+    }
 }
 /**
  * The one entry for every namespace Skill: a Skill appears exactly while its own
@@ -77,12 +104,14 @@ function addNamespaceSkills(selected, capabilities, gates) {
         desktopToolsAvailable: gates.desktopManageAvailable === true,
         cronToolsAvailable: gates.cronToolsAvailable === true,
         memoryToolsAvailable: gates.memoryToolsAvailable === true,
+        websiteToolsAvailable: gates.websiteToolsAvailable === true,
         coordinator: gates.coordinator === true,
     })) {
         if (COORDINATOR_HIDDEN_NAMESPACES.has(namespace) && gates.coordinator === true)
             continue;
-        const skill = skillForNamespace(namespace);
-        if (skill !== undefined)
+        // Every Skill that unlocks the namespace is offered: a namespace's own
+        // Skill plus the legacy Skills listed in `unlockSkills`.
+        for (const skill of skillsForNamespace(namespace))
             selected.add(skill);
     }
 }

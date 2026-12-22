@@ -6,6 +6,11 @@ import { getMainWindow } from "../windows/mainWindow";
 import { inspectSessionHandoffPaths } from "./session-handoff-paths";
 import { captureSelectedFileIssuer } from "../modules/document-preview/selected-file-authority";
 export function setupDialogIPC() {
+    ipcMain.handle(IPC_CHANNELS.DIALOG_PREVIEW_TRANSFERRED_PPTX, (event, filePath) => {
+        if (event.senderFrame !== event.sender.mainFrame || typeof filePath !== 'string')
+            return null;
+        return captureSelectedFileIssuer(event.sender)([filePath])[filePath] ?? null;
+    });
     ipcMain.handle(IPC_CHANNELS.DIALOG_INSPECT_HANDOFF_PATHS, async (_event, value) => {
         return inspectSessionHandoffPaths(value);
     });

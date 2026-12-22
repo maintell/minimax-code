@@ -1,9 +1,9 @@
 import { isTurnClosedByTerminatingTools } from '@mavis/agent-core/tools';
 import { readSendToUserDelivery } from '@mavis/agent-tools/send-to-user';
-import { resolveReviewConcludedWithoutDeliveryFollowUp, reviewRoundBudgetReminder, roundBudgetRefusal, roundBudgetReminder, } from '../coordinator-text/index.js';
+import { postDispatchHeavyToolRefusal, resolveReviewConcludedWithoutDeliveryFollowUp, reviewRoundBudgetReminder, roundBudgetRefusal, roundBudgetReminder, unansweredHeavyToolRefusal, } from '../coordinator-text/index.js';
 import { BUNNY_AGENT_NAME } from './contracts.js';
 /**
- * Bunny turn round budget.
+ * Bunny turn round budget and user-turn heavy-tool guards.
  *
  * Counts tool rounds the same way the Bunny prompt's `<dispatch>` section
  * does, so the model is never stopped by a count it does not recognise:
@@ -19,12 +19,18 @@ import { BUNNY_AGENT_NAME } from './contracts.js';
  *   Finding the tool, probing paths or reading anything else for such a write
  *   still counts, a ledger `list` and every space or task model read included.
  *
- * Known approximation: the PTC scheduler runs sequential tools (bash, MCP, …)
- * one at a time even inside `Promise.all`, so independent calls to such tools
- * inside one `run_code` count as separate rounds.
+ * User-authored ordinary input Turns also enforce two targeted heavy-tool
+ * (`bash`, `write`, `edit`, top-level or inside `run_code`) guards:
+ * - once per Turn, a heavy tool called before any non-empty valid top-level
+ *   `send_to_user` (or same-step `send_to_user` / `assignment_create`) is
+ *   lightly refused without costing a round;
+ * - once an `assignment_create` settles as a success (`isError === false`) in
+ *   that user Turn, every later heavy tool call in the same Turn is refused.
+ * Background wake Turns (`task_report`, `cron`, `self_reminder`, etc.) never
+ * trigger either heavy-tool guard.
  */
 /**
- * Top-level tools that never count as a round and are never blocked.
+ * Top-level tools that never count as a round and are never blocked by the round counter.
  * @internal Exported only for focused tests.
  */
 export const BUNNY_UNCOUNTED_TOOLS = Object.freeze([
@@ -36,6 +42,7 @@ export const BUNNY_UNCOUNTED_TOOLS = Object.freeze([
     'assignment_claim_verdict',
     'send_to_user',
     'remember',
+    'memories_add_ad_hoc_note',
     'cron_create',
     'cron_update',
     'cron_delete',
@@ -45,9 +52,17 @@ export const BUNNY_UNCOUNTED_TOOLS = Object.freeze([
     // (bunny_task_space_list, bunny_task_space_get, bunny_task_space_context_read, bunny_task_model_list) still count.
     'bunny_task_space_create',
     'bunny_task_space_update',
+    'bunny_task_space_delete',
+    'bunny_task_space_merge',
+    'bunny_task_space_split',
+    'bunny_task_space_move_task',
+    'bunny_task_space_link_session',
+    'bunny_task_space_unlink_session',
     'bunny_task_space_context_write',
     'bunny_task_model_set',
 ]);
+/** Controlled heavy execution/write tools guarded on user-authored ordinary Turns. */
+const BUNNY_HEAVY_TOOLS = new Set(['bash', 'write', 'edit']);
 /** `working_state` actions that write the ledger; `list` reads it and counts. */
 const UNCOUNTED_WORKING_STATE_ACTIONS = new Set(['add', 'update', 'close']);
 const BUNNY_ROUND_REMIND_AT = 3;
@@ -92,6 +107,13 @@ export function createBunnyRoundBudgetExtension(options = {}) {
             return existing;
         const next = {
             blockEnabled: readFlag(options.isBlockEnabled),
+            isUserAuthoredOrdinaryTurn: false,
+            unansweredHeavyRefused: false,
+            settledDispatches: 0,
+            stepHasValidTopLevelSendToUser: false,
+            stepHasTopLevelDispatch: false,
+            userSteeringConsumed: readUserSteeringFlag(options.hasConsumedUserSteering, ctx),
+            preSteerDeliveredSendToUser: 0,
             rounds: 0,
             firstDispatchRound: null,
             reminderInjected: false,
@@ -105,11 +127,36 @@ export function createBunnyRoundBudgetExtension(options = {}) {
             concludedSummaries: 0,
             pendingDeliveries: new Set(),
             pendingSummaries: new Set(),
+            pendingDispatches: new Set(),
             runCodes: new Map(),
             blockedTopLevel: new Set(),
         };
         turns.set(key, next);
         return next;
+    };
+    options.subscribeUserSteering?.((turn) => {
+        stateFor(turn).userSteeringConsumed = true;
+    });
+    const onTurnStart = (event, ctx) => {
+        if (ctx.agentName !== BUNNY_AGENT_NAME)
+            return;
+        const state = stateFor(ctx);
+        state.isUserAuthoredOrdinaryTurn =
+            event.isOrdinaryInputTurn === true && event.isUserAuthoredInput === true;
+    };
+    const afterLlmCall = (event, ctx) => {
+        if (ctx.agentName !== BUNNY_AGENT_NAME)
+            return undefined;
+        try {
+            const state = stateFor(ctx);
+            const calls = toolCalls(event.message);
+            state.stepHasValidTopLevelSendToUser = calls.some((c) => c.name === SEND_TO_USER_TOOL && Boolean(readSendToUserDelivery(c.arguments)));
+            state.stepHasTopLevelDispatch = calls.some((c) => c.name === DISPATCH_TOOL);
+        }
+        catch {
+            // fail open
+        }
+        return undefined;
     };
     const beforeToolCall = (event, _signal, ctx) => {
         if (ctx.agentName !== BUNNY_AGENT_NAME)
@@ -139,15 +186,11 @@ export function createBunnyRoundBudgetExtension(options = {}) {
             return undefined;
         try {
             const state = turns.get(turnKey(ctx));
-            if (state)
-                settleCallOutcome(state, event.toolCall.id, event.isError === true);
-            const parent = event.parentToolCallId
-                ? state?.runCodes.get(event.parentToolCallId)
-                : undefined;
-            const args = event.args ?? event.toolCall.arguments;
-            if (parent && parent.waves > 0 && isBunnyRoundCountedCall(event.toolCall.name, args)) {
-                parent.waveSettled = true;
-            }
+            if (!state)
+                return undefined;
+            syncUserSteeringState(state, options.hasConsumedUserSteering, ctx);
+            settleCallOutcome(state, event.toolCall.id, event.isError === true);
+            markSubCallWaveSettled(state, event);
         }
         catch {
             // fail open
@@ -159,9 +202,14 @@ export function createBunnyRoundBudgetExtension(options = {}) {
             return;
         try {
             const state = stateFor(ctx);
+            if (readUserSteeringFlag(options.hasConsumedUserSteering, ctx)) {
+                state.userSteeringConsumed = true;
+            }
             state.rounds += stepRounds(state, event.message);
             state.runCodes.clear();
             state.blockedTopLevel.clear();
+            state.stepHasValidTopLevelSendToUser = false;
+            state.stepHasTopLevelDispatch = false;
             settleStepToolResults(state, event.toolResults);
             if (event.signal.aborted || isStoppedByFault(event.message))
                 return;
@@ -221,8 +269,10 @@ export function createBunnyRoundBudgetExtension(options = {}) {
     };
     return {
         id: 'bunny-round-budget',
-        description: 'Count Bunny tool rounds by the <dispatch> rules, remind once, and optionally refuse counted tools.',
+        description: 'Count Bunny tool rounds by the <dispatch> rules, enforce user-turn heavy-tool guards, remind once, and optionally refuse counted tools.',
         init(pi) {
+            pi.on('turn_start', onTurnStart);
+            pi.on('after_llm_call', afterLlmCall);
             pi.on('before_tool_call', beforeToolCall);
             pi.on('after_tool_call', afterToolCall);
             pi.on('on_step_end', onStepEnd);
@@ -251,17 +301,61 @@ function refuseFirstLookup(state, call, refuse, ctx) {
     state.blockedTopLevel.add(call.id);
     return { block: true, reason: refusal.reason };
 }
-/** Records one call's admission and refuses it when it would open the block round. */
+/** Records one call's admission and refuses it when user-turn guards or the block round apply. */
 function admitCall(state, call, blockAt) {
     const parent = call.parentId ? runCodeFor(state, call.parentId) : undefined;
     // A top-level run_code is counted at step end by the waves of its sub-calls.
     if (call.name === RUN_CODE_TOOL && !parent)
         return undefined;
+    const heavyRefusal = refuseHeavyToolInUserTurn(state, call, parent);
+    if (heavyRefusal)
+        return heavyRefusal;
     if (!isBunnyRoundCountedCall(call.name, call.args)) {
         recordDispatch(state, call, parent);
         return undefined;
     }
     return admitCountedCall(state, call, parent, blockAt);
+}
+function syncUserSteeringState(state, hasConsumedUserSteering, ctx) {
+    if (readUserSteeringFlag(hasConsumedUserSteering, ctx)) {
+        state.userSteeringConsumed = true;
+    }
+}
+function markSubCallWaveSettled(state, event) {
+    const parent = event.parentToolCallId ? state.runCodes.get(event.parentToolCallId) : undefined;
+    if (!parent || parent.blockedSubCalls.has(event.toolCall.id))
+        return;
+    const args = event.args ?? event.toolCall.arguments;
+    if (parent.waves > 0 && isBunnyRoundCountedCall(event.toolCall.name, args)) {
+        parent.waveSettled = true;
+    }
+}
+function isHeavyToolUnlocked(state, parent) {
+    return (state.deliveredSendToUser > 0 ||
+        state.pendingDeliveries.size > 0 ||
+        state.stepHasValidTopLevelSendToUser ||
+        state.stepHasTopLevelDispatch ||
+        parent?.dispatchedInRunCode === true);
+}
+function blockHeavyCall(state, call, parent, reason) {
+    state.blockedCalls += 1;
+    if (parent)
+        parent.blockedSubCalls.add(call.id);
+    else
+        state.blockedTopLevel.add(call.id);
+    return { block: true, reason };
+}
+function refuseHeavyToolInUserTurn(state, call, parent) {
+    if (!state.isUserAuthoredOrdinaryTurn || !BUNNY_HEAVY_TOOLS.has(call.name))
+        return undefined;
+    if (state.settledDispatches > 0) {
+        return blockHeavyCall(state, call, parent, postDispatchHeavyToolRefusal(call.name));
+    }
+    if (!isHeavyToolUnlocked(state, parent) && !state.unansweredHeavyRefused) {
+        state.unansweredHeavyRefused = true;
+        return blockHeavyCall(state, call, parent, unansweredHeavyToolRefusal(call.name));
+    }
+    return undefined;
 }
 function admitCountedCall(state, call, parent, blockAt) {
     // Top-level calls of one step share its first round; run_code sub-calls
@@ -272,7 +366,9 @@ function admitCountedCall(state, call, parent, blockAt) {
         : state.rounds + 1;
     if (state.blockEnabled && round >= blockAt) {
         state.blockedCalls += 1;
-        if (!parent)
+        if (parent)
+            parent.blockedSubCalls.add(call.id);
+        else
             state.blockedTopLevel.add(call.id);
         return { block: true, reason: roundBudgetRefusal(round - 1, blockAt) };
     }
@@ -282,7 +378,7 @@ function admitCountedCall(state, call, parent, blockAt) {
     }
     return undefined;
 }
-/** Counts one call that put something in front of the user; tool rows are not output. */
+/** Counts one call that put something in front of the user or dispatched a task. */
 function recordAdmittedOutput(state, call) {
     if (call.name === SEND_TO_USER_TOOL) {
         state.sendToUserCalls += 1;
@@ -294,23 +390,33 @@ function recordAdmittedOutput(state, call) {
         state.taskCardCalls += 1;
         state.pendingSummaries.add(call.id);
     }
+    if (call.name === DISPATCH_TOOL) {
+        state.pendingDispatches.add(call.id);
+        if (!call.parentId) {
+            state.stepHasTopLevelDispatch = true;
+        }
+        else {
+            const parent = state.runCodes.get(call.parentId);
+            if (parent)
+                parent.dispatchedInRunCode = true;
+        }
+    }
 }
 function settleCallOutcome(state, toolCallId, isError) {
-    if (state.pendingDeliveries.delete(toolCallId) && !isError)
+    if (state.pendingDeliveries.delete(toolCallId) && !isError) {
         state.deliveredSendToUser += 1;
+        if (!state.userSteeringConsumed)
+            state.preSteerDeliveredSendToUser += 1;
+    }
     if (state.pendingSummaries.delete(toolCallId) && !isError)
         state.concludedSummaries += 1;
+    if (state.pendingDispatches.delete(toolCallId) && !isError)
+        state.settledDispatches += 1;
 }
 /**
- * Settles this step's deliveries and conclusions from its tool results, then releases the
- * pending ids. `after_tool_call` settles them first in production; the sweep keeps a step
+ * Settles this step's deliveries, conclusions and dispatches from its tool results, then releases
+ * the pending ids. `after_tool_call` settles them first in production; the sweep keeps a step
  * that never reported one from carrying its ids into the next step.
- *
- * An id still pending after the results are read is a call that was admitted and produced no
- * result row at all — the step was interrupted, stopped or faulted before it ran. It is
- * dropped, never counted: `deliveredSendToUser` and `concludedSummaries` mean "settled as a
- * success", and counting an unknown outcome as a delivery both contradicts that and suppresses
- * the concluded-without-delivery follow-up exactly when the outcome is least known.
  */
 function settleStepToolResults(state, toolResults) {
     for (const item of toolResults) {
@@ -320,6 +426,7 @@ function settleStepToolResults(state, toolResults) {
     }
     state.pendingDeliveries.clear();
     state.pendingSummaries.clear();
+    state.pendingDispatches.clear();
 }
 function isStoppedByFault(message) {
     const stopReason = argument(message, 'stopReason');
@@ -352,19 +459,27 @@ async function maybeSteerRoundReminder(state, event, input) {
 /**
  * Asks once when this step would end the Turn with a concluded review and nothing delivered.
  *
- * The task graph is read here rather than reused from the reminder path: a Turn can send a
- * review back or cancel it after that read, and only the state at this step decides whether
- * finishing now would close a task silently.
+ * When a review Turn consumed a mid-turn user steering message, a `send_to_user` emitted after
+ * the steering arrived counts as answering the user's interruption and does not exempt still-open
+ * unconcluded reviewed tasks from this delivery reminder.
  */
+function hasUndeliveredConcludedReview(state, counts) {
+    if (!state.userSteeringConsumed) {
+        return state.concludedSummaries > 0 || counts.openReviewCount > 0;
+    }
+    const hasUndeliveredOpenReview = counts.openReviewCount > 0 && state.preSteerDeliveredSendToUser === 0;
+    const hasUndeliveredExplicitConclusion = state.concludedSummaries > 0 && state.deliveredSendToUser === 0;
+    return hasUndeliveredOpenReview || hasUndeliveredExplicitConclusion;
+}
 async function maybeAskConcludedDelivery(state, event, reviewRound, ctx) {
-    if (state.deliveryFollowUpAsked || state.deliveredSendToUser > 0)
+    if (state.deliveryFollowUpAsked)
+        return;
+    if (!state.userSteeringConsumed && state.deliveredSendToUser > 0)
         return;
     if (waitsForUser(event.toolResults) || event.agent.hasQueuedMessages?.() === true)
         return;
-    // An explicit conclusion needs no read; the plain-text ending follow-up and any queued
-    // steering were already excluded above, so nothing else asks for this Turn.
-    const concluded = state.concludedSummaries > 0 || (await readReviewCounts(reviewRound, ctx)).openReviewCount > 0;
-    if (!concluded)
+    const counts = await readReviewCounts(reviewRound, ctx);
+    if (!hasUndeliveredConcludedReview(state, counts))
         return;
     event.agent.followUp({
         role: 'user',
@@ -392,10 +507,6 @@ function deliveryOf(state) {
     };
 }
 const ZERO_REVIEW_COUNTS = { reviewedTaskCount: 0, openReviewCount: 0 };
-/**
- * Tasks this Turn holds or concluded a review for; zeroes whenever the marker cannot be read in
- * time. Bounded because both `on_step_end` and `turn_end` sit on the Turn path.
- */
 async function readReviewCounts(read, ctx) {
     if (!read)
         return ZERO_REVIEW_COUNTS;
@@ -431,7 +542,6 @@ async function readCountedRound(read, ctx) {
 function positiveCount(value) {
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
-/** The probe's answer, or `unavailable` when there is no probe or it failed. */
 function readProbe(read, ctx) {
     if (!read)
         return 'unavailable';
@@ -453,7 +563,12 @@ function runCodeFor(state, parentId) {
     const existing = state.runCodes.get(parentId);
     if (existing)
         return existing;
-    const next = { waves: 0, waveSettled: false };
+    const next = {
+        waves: 0,
+        waveSettled: false,
+        dispatchedInRunCode: false,
+        blockedSubCalls: new Set(),
+    };
     state.runCodes.set(parentId, next);
     return next;
 }
@@ -513,6 +628,14 @@ function turnKey(ctx) {
 function readFlag(read) {
     try {
         return read?.() === true;
+    }
+    catch {
+        return false;
+    }
+}
+function readUserSteeringFlag(read, ctx) {
+    try {
+        return read?.({ sessionId: ctx.sessionId, turnId: ctx.turnId }) === true;
     }
     catch {
         return false;

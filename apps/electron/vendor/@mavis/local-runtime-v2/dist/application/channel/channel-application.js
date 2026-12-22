@@ -1,14 +1,16 @@
 import { LocalImConnectionError, normalizePrimaryAgentResolutionConflict } from '../../service/channel-system/index.js';
 import { gatewayErrorCode, gatewayJson, wireErrorFromGatewayResult, } from './channel-gateway.js';
 import { canonicalChannelProject, projectRefForChannelProjectKey, projectStoredChannelBinding, resolveChannelStatusExactOwner, resolvePhysicalDefaultBindingKey, selectAgentDefaultStoredChannelBinding, } from './binding-projection.js';
-import { channelWireError, isAgentContractLikeError } from './wire-error.js';
+import { ChannelWireError, channelWireError, isAgentContractLikeError } from './wire-error.js';
 export class ChannelApplication {
     gateway;
     pairQQBot;
+    pairFeishuBot;
     agentResolver;
     constructor(deps) {
         this.gateway = deps.gateway;
         this.pairQQBot = deps.beginQQBotPairing;
+        this.pairFeishuBot = deps.beginFeishuBotPairing;
         this.agentResolver = deps.agentResolver;
     }
     async listChannelConnections(req) {
@@ -220,6 +222,25 @@ export class ChannelApplication {
             throw err;
         }
     }
+    async beginFeishuBotPairing(req) {
+        if (!this.pairFeishuBot) {
+            throw channelWireError(503, 'Feishu pairing is unavailable.', 'FEISHU_PAIRING_UNAVAILABLE');
+        }
+        try {
+            return await this.pairFeishuBot(req);
+        }
+        catch (err) {
+            if (err instanceof LocalImConnectionError) {
+                const boundAgentName = err.boundAgentName;
+                throw new ChannelWireError(err.status, {
+                    error: err.message,
+                    code: err.code,
+                    ...(typeof boundAgentName === 'string' && boundAgentName ? { boundAgentName } : {}),
+                });
+            }
+            throw err;
+        }
+    }
     async bindTelegram(req) {
         return gatewayJson(this.gateway, '/mavis/api/channel-bridge/telegram/bind', {
             method: 'POST',
@@ -251,6 +272,7 @@ export class ChannelApplication {
                 ...(req.encryptKey ? { encryptKey: req.encryptKey } : {}),
                 ...(req.agentName ? { agentName: req.agentName } : {}),
                 ...(req.connectionId ? { connectionId: req.connectionId } : {}),
+                ...(req.brand ? { brand: req.brand } : {}),
             },
         });
     }

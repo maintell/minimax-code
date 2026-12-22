@@ -9,10 +9,20 @@ public static class PptxPreviewLimitsV1
         compressionMethod == 0 && partUri.StartsWith("ppt/media/", System.StringComparison.OrdinalIgnoreCase) &&
         partUri.LastIndexOf('.') > partUri.LastIndexOf('/') + 1 &&
         System.IO.Path.GetExtension(partUri).ToLowerInvariant() is ".mp4" or ".m4v" or ".mov" or ".webm" or ".avi" or ".wmv" or ".mpg" or ".mpeg" or ".m4a" or ".mp3" or ".wav" or ".ogg" or ".oga" or ".ogv" or ".wma";
+    public static long MediaEntryLimit(string partUri, int method, long compressedSize, bool allowLargePng)
+    {
+        if (IsStoredMediaEntry(partUri, method)) return MaxStoredMediaEntryBytes;
+        if (allowLargePng && partUri.StartsWith("ppt/media/", System.StringComparison.OrdinalIgnoreCase) &&
+            partUri.LastIndexOf('/') == 9 && partUri.Length > 14 &&
+            partUri.EndsWith(".png", System.StringComparison.OrdinalIgnoreCase))
+            return System.Math.Max(MaxEntryUncompressedBytes, System.Math.Min(MaxPngEntryBytes, 2L * compressedSize));
+        return MaxEntryUncompressedBytes;
+    }
     public const long MaxInputBytes = 134217728L;
     public const long MaxEntries = 4000L;
     public const long MaxEntryUncompressedBytes = 33554432L;
     public const long MaxStoredMediaEntryBytes = 67108864L;
+    public const long MaxPngEntryBytes = 67108864L;
     public const long MaxTotalUncompressedBytes = 268435456L;
     public const long MaxMediaBytes = 201326592L;
     public const long MaxConcurrentEntryReads = 8L;

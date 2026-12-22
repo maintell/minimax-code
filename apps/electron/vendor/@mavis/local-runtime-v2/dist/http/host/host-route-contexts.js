@@ -11,12 +11,15 @@
 import { resolveLocalPermissionService, } from '../../service/permission/index.js';
 import { QuestionnaireSyncWaitRegistry } from '../../infra/legacy-db/questionnaire-sync-wait-registry.js';
 import { settleInBackground } from '../../service/plugin-system/index.js';
+import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 import { agentHomeDirectories } from '../../application/session/agent-homes.js';
 // preview_train read this from the v1 agent templates module, which the Agent
 // cutover deletes. `resolveLocalRuntimeLocale` is the surviving byte-identical
 // implementation.
 import { resolveLocalRuntimeLocale } from '../../infra/config/locale.js';
 import { servesDesktopClients } from '../../application/session/runtime-client-capabilities.js';
+import { createChannelQuestionnaireStatePort, } from './questionnaire-state-port.js';
+import { forgetDeliveredTaskChannelQuestionnaire, hasDeliveredTaskChannelQuestionnaire, } from './interaction/host-questionnaire-delivery.js';
 const questionnaireOwnedActionBindings = new WeakMap();
 /**
  * One RUNTIME-INTERNAL committed-questionnaire-state hub per host.
@@ -39,8 +42,18 @@ function questionnaireStateHubFor(host) {
     }
     return handlers;
 }
+/** Binds the host's committed questionnaire state to the IM answer and update port. */
+export function createHostQuestionnaireStatePort(context, resolveTaskChannel) {
+    return createChannelQuestionnaireStatePort({
+        questionnaireServiceDeps: () => buildQuestionnaireServiceDeps(context),
+        subscribeQuestionnaireStates: (handler) => subscribeHostQuestionnaireStates(context, handler),
+        resolveTaskChannel,
+        wasDeliveredToTaskChannel: hasDeliveredTaskChannelQuestionnaire,
+        forgetDeliveredTaskChannel: forgetDeliveredTaskChannelQuestionnaire,
+    });
+}
 /** Subscribe half of the hub; the returned function detaches this handler. */
-export function subscribeHostQuestionnaireStates(host, handler) {
+function subscribeHostQuestionnaireStates(host, handler) {
     const handlers = questionnaireStateHubFor(host);
     handlers.add(handler);
     return () => {
@@ -119,6 +132,9 @@ export function createHostRouteContext(host) {
         },
         get coordinatorRoster() {
             return host.coordinatorRoster;
+        },
+        get assignmentTools() {
+            return host.assignmentTools;
         },
         get permissionRules() {
             return host.permissionRules;
@@ -203,6 +219,24 @@ export function buildQuestionnaireServiceDeps(host) {
         publishGlobalEvent: (event) => host.publishGlobalEvent(event),
         resolveLocale: () => resolveLocalRuntimeLocale(),
         isGoalActive: (sessionId) => host.isQuestionnaireGoalActive?.(sessionId) ?? Promise.resolve(false),
+        isCoordinatorAgent: async (agentName, sessionId) => {
+            if (!isCoordinatorAgent(host.coordinatorRoster?.coordinationOf(agentName)))
+                return false;
+            if (!sessionId)
+                return true;
+            if (host.assignmentTools?.isBunnyTask?.(sessionId) === true)
+                return false;
+            if ((await host.assignmentTools?.confirmBunnyTask?.(sessionId)) === true)
+                return false;
+            const session = await host.getSessionById(sessionId);
+            if (session &&
+                (session.archived ||
+                    session.sessionType !== 'root' ||
+                    (session.sessionKind !== undefined && session.sessionKind !== 'conversation'))) {
+                return false;
+            }
+            return true;
+        },
         hasPendingUserSteering: (sessionId) => host.hasPendingUserSteeringProbe?.(sessionId) ?? false,
         hasQueuedUserInputSince: async (sessionId, sinceMs) => (await host.hasQueuedUserInputSinceProbe?.(sessionId, sinceMs)) ?? false,
         // AskUser v2 is a Desktop protocol: the Electron-owned runtime and the SSH

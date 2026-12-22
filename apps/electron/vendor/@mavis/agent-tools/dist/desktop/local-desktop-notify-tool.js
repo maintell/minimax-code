@@ -3,18 +3,18 @@ import { callerSessionId, uiRequestTool } from './desktop-tool-factory.js';
 /**
  * `sendDesktopNotification`: ask the desktop UI to raise one system notification.
  *
- * Deliberately not namespaced and not on-demand: while a round is still running
- * and only the user can unblock it, the Agent has to be able to reach for it on
- * its own, without first loading a Skill or running a tool search. The
- * `ui.request` seam is the same one the panel tools use, so the Runtime stays
- * out of the renderer and the Electron main process.
+ * Deliberately not namespaced, and on demand like `listIMBots` / `sendIMMsg`: the
+ * Agent reaches for it only while a round is still running and only the user can
+ * unblock it, so `tool_search` loads its parameters instead of every turn paying
+ * for its description. The `ui.request` seam is the same one the panel tools use,
+ * so the Runtime stays out of the renderer and the Electron main process.
  *
  * Registered only where a `uiRequestAdapter` exists, which is the "this host has
  * a desktop window" signal — cloud and UI-less CLI hosts never see the tool.
  */
 export const SendDesktopNotificationToolDef = {
     name: 'sendDesktopNotification',
-    loading: 'default',
+    loading: 'on_demand',
     description: 'Show a system notification on this computer (macOS Notification Center, Windows Action Center) ' +
         'to bring the user back to this conversation. ' +
         'When a round ends the app already raises its own notification for that conversation, so never call this ' +

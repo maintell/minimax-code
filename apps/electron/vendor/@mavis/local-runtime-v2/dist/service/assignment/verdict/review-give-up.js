@@ -1,11 +1,19 @@
+import { refusalCooldownMs } from '@mavis/agent-core/pi-turn-runner';
 import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
-import { REVIEW_FAILURE_CAUSE, resolveReviewGaveUpWayOut, resolveReviewStopped, resolveReviewStoppedWayOut, reviewGaveUp, } from '../../coordinator-text/index.js';
+import { REVIEW_FAILURE_CAUSE, resolveReviewGaveUpWayOut, resolveReviewStopped, resolveReviewStoppedWayOut, reviewGaveUp, reviewSteeredDeferralExhausted, } from '../../coordinator-text/index.js';
 /**
  * A review that does not finish (its turn fails, or a restart interrupts it)
  * redelivers its report at most this many times. The count is persisted on the
  * assignment, so restarting the runtime does not reset it.
  */
 export const MAX_REVIEW_RETRIES = 2;
+export function steeredReviewErrorFor(review, at) {
+    return {
+        reportKey: review.reportKey,
+        reason: giveUpReason(reviewSteeredDeferralExhausted(MAX_REVIEW_RETRIES), false),
+        at,
+    };
+}
 /**
  * Only an unfinished review is retried, a bounded number of times per report.
  * The returned count is persisted with the assignment; a finished, stopped or
@@ -73,5 +81,9 @@ function reviewFailureCause(restart, detail) {
     if (detail && /timed?\s*out|timeout|超时/i.test(detail))
         return REVIEW_FAILURE_CAUSE.timeout;
     return REVIEW_FAILURE_CAUSE.failed;
+}
+/** The refusal cool-down a failed review names, if any (dogfood fixes spec 5.4). */
+export function reviewCooldownMs(event) {
+    return event.type === 'session.error' ? refusalCooldownMs(event.payload.error) : undefined;
 }
 //# sourceMappingURL=review-give-up.js.map

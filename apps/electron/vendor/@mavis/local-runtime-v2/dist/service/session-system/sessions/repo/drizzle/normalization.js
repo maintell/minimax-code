@@ -77,16 +77,35 @@ export function sessionKindForLegacyPurposePrefix(prefix) {
     return undefined;
 }
 export function applySessionUpdate(existing, fields, fallbackUpdatedAtMs) {
-    return {
+    const effectiveFields = withRestoredStaleEmptyVisibility(existing, fields);
+    const next = {
         ...existing,
-        ...pickDefinedUpdateFields(fields),
-        ...(fields.sessionType === undefined
+        ...pickDefinedUpdateFields(effectiveFields),
+        ...(effectiveFields.sessionType === undefined
             ? {}
-            : { sessionType: normalizeSessionType(fields.sessionType) }),
-        ...pickOwnedUpdateFields(fields),
-        updatedAtMs: fields.updatedAtMs ??
-            (isArchiveOnlyUpdate(fields) ? existing.updatedAtMs : fallbackUpdatedAtMs),
+            : { sessionType: normalizeSessionType(effectiveFields.sessionType) }),
+        ...pickOwnedUpdateFields(effectiveFields),
+        updatedAtMs: effectiveFields.updatedAtMs ??
+            (isArchiveOnlyUpdate(effectiveFields) ? existing.updatedAtMs : fallbackUpdatedAtMs),
     };
+    if (next.staleEmptyHidden !== true)
+        delete next.staleEmptyHidden;
+    return next;
+}
+function withRestoredStaleEmptyVisibility(existing, fields) {
+    if (existing.staleEmptyHidden !== true)
+        return fields;
+    if (fields.archived === false) {
+        return {
+            ...fields,
+            visibility: fields.visibility ?? 'visible',
+            staleEmptyHidden: undefined,
+        };
+    }
+    if (fields.visibility === 'visible' && !own(fields, 'staleEmptyHidden')) {
+        return { ...fields, staleEmptyHidden: undefined };
+    }
+    return fields;
 }
 /**
  * Archiving or unarchiving is not activity: the Session keeps its place in
@@ -151,6 +170,7 @@ const OWNED_UPDATE_FIELDS = [
     'advisor',
     'scratchpadPath',
     'origin',
+    'staleEmptyHidden',
 ];
 function pickDefinedUpdateFields(fields) {
     return Object.fromEntries(DEFINED_UPDATE_FIELDS.filter((key) => fields[key] !== undefined).map((key) => [

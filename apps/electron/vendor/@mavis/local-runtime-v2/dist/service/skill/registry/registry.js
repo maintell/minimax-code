@@ -1,4 +1,6 @@
 import {} from '@mavis/skills';
+import { resolveDefaultInjectableBuiltinSkillNames } from '../runtime/feature-owned-skills.js';
+import { readShippedBuiltinSkillNames } from './registry-family.js';
 import { readConfiguredSkillRoots } from './roots.js';
 import { deleteRegistrySkill, getRegistrySkillDetail, hasRegistryLocationUri, inferAgentNameFromConfiguredLocationUri, listRegistryRuntimeSkills, listRegistrySkillFiles, listRegistrySkillSummaries, readRegistrySkillByName, readRegistrySkillFile, resolveRegistrySkillIdentity, listRegistryCatalogEntries, } from './registry-operations.js';
 import { createRegistryHandle, inheritedRuntimeReadBetaFlags, normalizeAgentName, } from './registry-handle.js';
@@ -115,6 +117,7 @@ export function createLocalSkillRegistryProvider(configGetter, rootsGetter, diag
     }
     return {
         ...createRegistryOperations({
+            configGetter,
             getHandleForAgent,
             withAgentResourceScope,
             resolveSkillHandle,
@@ -134,7 +137,9 @@ export function createLocalSkillRegistryProvider(configGetter, rootsGetter, diag
     };
 }
 function createRegistryOperations(context) {
-    const { getHandleForAgent, withAgentResourceScope, resolveSkillHandle, refreshCachedHandles, enabledState, readMcpServerNames, } = context;
+    const { configGetter, getHandleForAgent, withAgentResourceScope, resolveSkillHandle, refreshCachedHandles, enabledState, readMcpServerNames, } = context;
+    const resolveInjectableBuiltinSkillNames = (registry, scope) => scope.injectableBuiltinSkillNames ??
+        resolveDefaultInjectableBuiltinSkillNames(readShippedBuiltinSkillNames(registry), configGetter(), scope);
     return {
         async listSkills(input, installedHubMetadataByLocationUri) {
             return withAgentResourceScope(input, async (scopedInput) => {
@@ -154,6 +159,10 @@ function createRegistryOperations(context) {
                     installedHubMetadataByLocationUri,
                     disabledLocationUris,
                     betaFlags: scopedInput.betaFlags,
+                    injectableBuiltinSkillNames: resolveInjectableBuiltinSkillNames(registry, {
+                        ...scopedInput,
+                        agentName,
+                    }),
                 });
             });
         },
@@ -170,7 +179,10 @@ function createRegistryOperations(context) {
                     agentName,
                     compatibleAgentNames: scopedInput.compatibleAgentNames,
                     betaFlags: scopedInput.betaFlags,
-                    injectableBuiltinSkillNames: scopedInput.injectableBuiltinSkillNames,
+                    injectableBuiltinSkillNames: resolveInjectableBuiltinSkillNames(registry, {
+                        ...scopedInput,
+                        agentName,
+                    }),
                     allowedSkillNames: scopedInput.allowedSkillNames,
                     allowedExtensionSkillNames: scopedInput.allowedExtensionSkillNames,
                     mcpServerNames,
@@ -190,7 +202,10 @@ function createRegistryOperations(context) {
                 return listRegistryCatalogEntries(registry, {
                     agentName,
                     compatibleAgentNames: scopedInput.compatibleAgentNames,
-                    injectableBuiltinSkillNames: scopedInput.injectableBuiltinSkillNames,
+                    injectableBuiltinSkillNames: resolveInjectableBuiltinSkillNames(registry, {
+                        ...scopedInput,
+                        agentName,
+                    }),
                     allowedSkillNames: scopedInput.allowedSkillNames,
                     allowedExtensionSkillNames: scopedInput.allowedExtensionSkillNames,
                     betaFlags: scopedInput.betaFlags,
@@ -214,7 +229,10 @@ function createRegistryOperations(context) {
                     resourceAmbiguityTelemetry: scopedOptions.resourceAmbiguityTelemetry,
                     disabledLocationUris,
                     betaFlags: scopedOptions.betaFlags ?? inheritedRuntimeReadBetaFlags(registry),
-                    injectableBuiltinSkillNames: scopedOptions.injectableBuiltinSkillNames,
+                    injectableBuiltinSkillNames: resolveInjectableBuiltinSkillNames(registry, {
+                        ...scopedOptions,
+                        agentName,
+                    }),
                     allowedSkillNames: scopedOptions.allowedSkillNames,
                     allowedExtensionSkillNames: scopedOptions.allowedExtensionSkillNames,
                     mcpServerNames,

@@ -71,11 +71,22 @@ export class BoundedRing {
         const boundary = this.parseCursor(watermark);
         return selected !== undefined && boundary !== undefined && selected > boundary;
     }
+    get retainedByteSize() {
+        return this.retainedBytes;
+    }
+    /**
+     * Releases all retained frame payloads while keeping the cursor epoch,
+     * monotonic sequence and `droppedThrough` watermark intact so subsequent
+     * cursor replays distinguish up-to-date clients from evicted cursors.
+     */
+    evictAll() {
+        return this.entries.length === 0 ? 0 : this.evictPrefix(this.entries.length);
+    }
     enforceRetention() {
         let evictedCount = 0;
         while (this.entries.length > 0) {
             const selected = normalizedEvictionCount(this.evictionPolicy?.({
-                entries: [...this.entries],
+                entries: this.entries,
                 retainedBytes: this.retainedBytes,
                 maxItems: this.maxItems,
                 maxBytes: this.maxBytes,
@@ -91,17 +102,21 @@ export class BoundedRing {
         return evictedCount;
     }
     evictPrefix(count) {
-        return Array.from({ length: count }).reduce((evictedCount) => {
-            const evicted = this.entries.shift();
+        const actual = Math.min(count, this.entries.length);
+        if (actual <= 0)
+            return 0;
+        for (let index = 0; index < actual; index += 1) {
+            const evicted = this.entries[index];
             if (!evicted)
-                return evictedCount;
+                continue;
             this.identities.delete(evicted.identity);
             this.retainedBytes -= evicted.byteSize;
             const sequence = this.parseCursor(evicted.cursor);
             if (sequence !== undefined)
                 this.droppedThrough = sequence;
-            return evictedCount + 1;
-        }, 0);
+        }
+        this.entries.splice(0, actual);
+        return actual;
     }
     formatCursor(sequence) {
         return `${this.cursorPrefix}${sequence}`;

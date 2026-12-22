@@ -8,15 +8,64 @@
  * request then fails the same way and the session cannot recover (#425: a
  * gateway rejected `Too many images in request: 31 > 30`).
  *
- * 20 stays below the smallest general-purpose limit seen in practice — the
- * gateway in #425 rejects more than 30 — with headroom for gateways that count
- * images differently, and far below the 100+ images per request that major
- * hosted APIs accept. It still keeps the attachments of the last five turns (at most four
- * inline images per user message) in view. Providers with a smaller limit set
- * `max_images_per_request` on the model; Mistral's API (8) is recognized by
- * host, see `knownMaxImagesPerRequestForBaseUrl`.
+ * 24 stays below the smallest general-purpose gateway limit seen in practice
+ * (#425 rejected `31 > 30`), leaves room for a full 20-attachment user prompt
+ * plus four active-turn tool reads without eviction, and bounds cross-turn
+ * retained history images to a 12-image half-watermark (~15K–35K tokens) so
+ * 400K/512K windows do not enter frequent whole-generation compactions.
+ * Providers with a different limit set `max_images_per_request` on the model;
+ * Mistral's API (8) is recognized by host, see `knownMaxImagesPerRequestForBaseUrl`.
  */
-export const DEFAULT_MAX_IMAGES_PER_REQUEST = 20;
+export const DEFAULT_MAX_IMAGES_PER_REQUEST = 24;
+export function hasExternalRequestMediaRefs(model) {
+    return model?.externalizesRequestMedia === true;
+}
+const CANONICAL_FILE_API_UPLOAD_PATH = '/v1/files/upload';
+const MESSAGES_API = 'anthropic-messages';
+const MESSAGES_COMPATIBILITY_SUFFIX = `/${MESSAGES_API.slice(0, -'-messages'.length)}`;
+function isSafeUploadHttpUrl(value) {
+    return ((value.protocol === 'https:' || value.protocol === 'http:') &&
+        !value.username &&
+        !value.password &&
+        !value.search &&
+        !value.hash);
+}
+/**
+ * Resolves only the canonical same-origin File API upload URL under the model
+ * gateway prefix. Shared by model resolvers and the payload transform so media
+ * externalization admission and actual upload patching never drift.
+ */
+export function resolveGatewayFileUploadEndpoint(configuredEndpoint, modelBaseUrl) {
+    const endpoint = configuredEndpoint?.trim();
+    const baseUrl = modelBaseUrl?.trim();
+    if (!endpoint || !baseUrl)
+        return undefined;
+    try {
+        const base = new URL(baseUrl);
+        if (!isSafeUploadHttpUrl(base))
+            return undefined;
+        const expected = new URL(base);
+        const trimmedPath = base.pathname.replace(/\/+$/u, '');
+        const basePath = trimmedPath.endsWith(MESSAGES_COMPATIBILITY_SUFFIX)
+            ? trimmedPath.slice(0, -MESSAGES_COMPATIBILITY_SUFFIX.length)
+            : trimmedPath;
+        expected.pathname = `${basePath}${CANONICAL_FILE_API_UPLOAD_PATH}`;
+        expected.search = '';
+        expected.hash = '';
+        const configured = endpoint === CANONICAL_FILE_API_UPLOAD_PATH ? expected : new URL(endpoint);
+        const matches = isSafeUploadHttpUrl(configured) &&
+            configured.origin === expected.origin &&
+            configured.pathname.replace(/\/+$/u, '') === expected.pathname;
+        return matches ? expected.toString() : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+export function canResolveGatewayFileUploadEndpoint(configuredEndpoint, modelBaseUrl) {
+    return (typeof configuredEndpoint === 'string' &&
+        resolveGatewayFileUploadEndpoint(configuredEndpoint, modelBaseUrl) !== undefined);
+}
 /** Normalize a configured image ceiling; anything but a positive integer is ignored. */
 export function normalizeMaxImagesPerRequest(value) {
     const parsed = typeof value === 'number'

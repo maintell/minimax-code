@@ -11,6 +11,7 @@ import { resolveAccountOnboardingInstallCohort, resolveDesktopOnboardingMode } f
 import { DEFAULT_DESKTOP_TYPOGRAPHY, getDesktopTypographySnapshot, desktopTypographyEquals } from "../modules/desktop-typography";
 import { DEFAULT_DESKTOP_APPEARANCE_STATE, getDesktopAppearanceState, emitDesktopAppearanceCommitted, desktopAppearanceStatesEqual, mergeDesktopAppearancePatch } from "../modules/desktop-appearance";
 import { emitDesktopLanguageCommitted } from "../modules/desktop-language";
+import { setComputerUseForegroundOverlayEnabled } from "../modules/desktop-computer-use-overlay";
 import { OFFLINE_USER_ID, buildOfflineUser, configureOfflineIdentity, isOffline } from "../modules/connectivity/offline-mode";
 /**
  * 根据国内/海外版本和环境区分存储配置名称
@@ -84,6 +85,8 @@ const defaultConfig = {
     codeFontSize: DEFAULT_DESKTOP_TYPOGRAPHY.codeFontSize,
     appearance: DEFAULT_DESKTOP_APPEARANCE_STATE,
     plainTextEditorEnabled: true,
+    sessionHandoffCommandEnabled: true,
+    computerUseForegroundOverlayEnabled: true,
     activityGroupsExpandedByDefault: false,
     globalAccessShortcut: getDefaultShortcut(),
     shortcutOverrides: {},
@@ -116,6 +119,7 @@ const store = new electronStore({
         localStorageConfig: defaultLocalStorageConfig,
         tokens: {},
         mainWindowState: null,
+        bunnyIslandDock: null,
         miniAppWindowBounds: {},
         pluginAppearance: null,
     },
@@ -147,6 +151,12 @@ export function getStoredMainWindowState() {
 }
 export function setStoredMainWindowState(state) {
     store.set('mainWindowState', state);
+}
+export function getStoredBunnyIslandDock() {
+    return store.get('bunnyIslandDock') ?? null;
+}
+export function setStoredBunnyIslandDock(dock) {
+    store.set('bunnyIslandDock', dock);
 }
 /**
  * 读取某个 pluginId 上次弹出窗口的屏幕 bounds（未记录时为 null）。
@@ -440,6 +450,13 @@ export function getDesktopConfig() {
     if (typeof config.plainTextEditorEnabled !== 'boolean') {
         config.plainTextEditorEnabled = true;
     }
+    if (typeof config.sessionHandoffCommandEnabled !== 'boolean') {
+        config.sessionHandoffCommandEnabled = defaultConfig.sessionHandoffCommandEnabled;
+    }
+    if (typeof config.computerUseForegroundOverlayEnabled !== 'boolean') {
+        config.computerUseForegroundOverlayEnabled = defaultConfig.computerUseForegroundOverlayEnabled;
+    }
+    setComputerUseForegroundOverlayEnabled(config.computerUseForegroundOverlayEnabled);
     if (typeof config.activityGroupsExpandedByDefault !== 'boolean') {
         config.activityGroupsExpandedByDefault = defaultConfig.activityGroupsExpandedByDefault;
         changed = true;
@@ -494,6 +511,7 @@ export function setDesktopConfig(config) {
         : mergeDesktopAppearancePatch(previousAppearance, config.appearance);
     const nextConfig = { ...mergedConfig, ...nextTypography, appearance: nextAppearance };
     store.set('config', nextConfig);
+    setComputerUseForegroundOverlayEnabled(nextConfig.computerUseForegroundOverlayEnabled !== false);
     const appearanceStateChanged = !desktopAppearanceStatesEqual(previousAppearance, nextAppearance);
     const appearanceChanged = !desktopTypographyEquals(previousTypography, nextTypography) || appearanceStateChanged;
     if (appearanceStateChanged && desktopAppearancePluginBridge) {
@@ -551,6 +569,9 @@ export function clearDesktopConfig() {
         codeFontSize: current.codeFontSize ?? defaultConfig.codeFontSize,
         appearance: current.appearance ?? defaultConfig.appearance,
         plainTextEditorEnabled: current.plainTextEditorEnabled ?? true,
+        sessionHandoffCommandEnabled: current.sessionHandoffCommandEnabled ?? defaultConfig.sessionHandoffCommandEnabled,
+        computerUseForegroundOverlayEnabled: current.computerUseForegroundOverlayEnabled ??
+            defaultConfig.computerUseForegroundOverlayEnabled,
         activityGroupsExpandedByDefault: current.activityGroupsExpandedByDefault ?? defaultConfig.activityGroupsExpandedByDefault,
         fileOpenInNewTabEnabled: current.fileOpenInNewTabEnabled ?? defaultConfig.fileOpenInNewTabEnabled,
         sidePanelEntryLayout: current.sidePanelEntryLayout,

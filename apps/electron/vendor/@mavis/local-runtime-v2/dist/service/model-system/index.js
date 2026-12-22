@@ -41,4 +41,5 @@ export { resolveProviderInputLimit } from './resolution/dynamic-max-tokens.js';
 export { buildMessagesVideoPatcher } from './stream/messages-video-patcher.js';
 export { buildOpenPlatformThinkingPatcher } from './stream/openplatform-thinking-patcher.js';
 export { parseByokErrorStatus } from './resolution/byok-error-attribution.js';
+export { MIN_MODEL_CONTEXT_WINDOW, MODEL_CONTEXT_WINDOW_TOO_SMALL_CODE, ModelContextWindowTooSmallError, formatModelContextWindowTooSmallMessage, suggestContextWindowFromUnitTypo, } from './connectivity/context-window-floor.js';
 //# sourceMappingURL=index.js.map

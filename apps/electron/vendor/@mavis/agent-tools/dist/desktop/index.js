@@ -1,6 +1,7 @@
 import { buildLocalCronTools } from './local-cron-tools.js';
-import { buildLocalImNotifyTools, } from './local-im-notify-tools.js';
+import { buildLocalImNotifyTools } from './local-im-notify-tools.js';
 import { buildLocalAssignmentTools } from './local-assignment-tools.js';
+import { buildLocalTaskFileTools, } from './local-task-file-tools.js';
 import { buildLocalSessionCreateTool } from './local-session-create-tool.js';
 import { buildLocalSidebarSectionTools } from './local-section-tools.js';
 import { buildLocalSidebarTools } from './local-sidebar-tools.js';
@@ -29,8 +30,10 @@ import { LocalTodoWriteTool } from './local-todowrite.js';
 import { LocalWebFetchTool } from './local-webfetch.js';
 import { LocalWebSearchTool } from './local-web-search.js';
 import { LocalWebsiteDeployTool } from './local-website-deploy.js';
+import { buildLocalWebsiteManageTools } from './local-website-manage-tools.js';
+import { buildLocalGenUiTools } from './local-gen-ui.js';
 import { LocalWorkspaceSemanticSearchTool } from './local-workspace-semantic-search.js';
-import { buildSpaceTools, sharedSpaceSkillGate, trackSpaceSkillLoads, } from '../space/index.js';
+import { buildSpaceTools, nodeFsSpaceLocalFileAccess, sharedSpaceSkillGate, SpaceError, trackSpaceSkillLoads, } from '../space/index.js';
 import { resolveDesktopSpaceLocalPath } from './space-drive-backend.js';
 export * from './builtin-defs.js';
 export * from './canonical-tool-policy.js';
@@ -78,6 +81,7 @@ export * from './local-todowrite.js';
 export * from './local-webfetch.js';
 export * from './local-web-search.js';
 export * from './local-website-deploy.js';
+export * from './local-gen-ui.js';
 export * from './local-workspace-semantic-search.js';
 export * from '../account-hold.js';
 export * from './matrix-client.js';
@@ -128,7 +132,11 @@ export function buildLocalToolRegistry(deps) {
         tools.push(...buildLocalAssignmentTools({
             sessionAdapter: deps.mavisSessionAdapter,
             ...(deps.bunnyVerdictGate === true ? { verdictGate: true } : {}),
+            ...(deps.bunnySshAssignmentEnabled === true ? { sshAssignmentEnabled: true } : {}),
         }));
+    if (deps.bunnySshAssignmentEnabled === true && deps.taskFileAdapter) {
+        tools.push(...buildLocalTaskFileTools(deps.taskFileAdapter));
+    }
     if (deps.mavisAgentAdapter && deps.mavisSessionAdapter) {
         tools.push(buildLocalSessionCreateTool({
             agentAdapter: deps.mavisAgentAdapter,
@@ -195,10 +203,19 @@ export function buildLocalToolRegistry(deps) {
     if (deps.websiteDeployAdapter) {
         tools.push(toRuntimeTool(new LocalWebsiteDeployTool(deps.websiteDeployAdapter, deps.workspaceRoot)));
     }
+    if (deps.websiteManagementAdapter) {
+        tools.push(...buildLocalWebsiteManageTools(deps.websiteManagementAdapter));
+    }
+    if (deps.genUiAvailable === true) {
+        tools.push(...buildLocalGenUiTools());
+    }
     if (deps.space) {
         tools.push(...buildSpaceTools({
             backend: deps.space.backend,
             ...(deps.space.fetchImpl ? { fetchImpl: deps.space.fetchImpl } : {}),
+            ...(deps.space.assertLocalWriteAllowed
+                ? { localFiles: createGuardedSpaceLocalFiles(deps.space.assertLocalWriteAllowed) }
+                : {}),
             resolveLocalPath: (input) => resolveDesktopSpaceLocalPath(input, deps.workspaceRoot),
             // Only with a `skill` tool registered: a gated tool the model cannot ungate would be
             // blocked forever.
@@ -219,10 +236,32 @@ export function buildLocalToolRegistry(deps) {
     }
     return map;
 }
+function createGuardedSpaceLocalFiles(assertLocalWriteAllowed) {
+    const guard = (target) => {
+        try {
+            assertLocalWriteAllowed(target);
+        }
+        catch (error) {
+            throw new SpaceError('NOT_ALLOWED', error instanceof Error ? error.message : String(error));
+        }
+    };
+    return {
+        ...nodeFsSpaceLocalFileAccess,
+        async mkdirp(absolutePath) {
+            guard(absolutePath);
+            await nodeFsSpaceLocalFileAccess.mkdirp(absolutePath);
+        },
+        async receive(input) {
+            guard(input.destination);
+            return nodeFsSpaceLocalFileAccess.receive(input);
+        },
+    };
+}
 export { CloudSessionReader, CloudSessionReadError, readRemoteMessageResult, remoteMessageBody, } from './cloud-session-reader.js';
 export { RcSessionReader } from './rc-session-reader.js';
 export { buildCanvasPluginTools } from './canvas-plugin-tool.js';
 export { buildLocalCronTools } from './local-cron-tools.js';
+export { buildLocalTaskFileTools, TASK_FILE_READ_CHUNK_LIMIT_BYTES, TASK_FILE_TOOL_NAMES, } from './local-task-file-tools.js';
 export { buildLocalSidebarSectionTools, sidebarSectionToolDefinitions, } from './local-section-tools.js';
 export { buildLocalSidebarManageTools, buildLocalSidebarUiTools, } from './local-sidebar-manage-tools.js';
 export { CRON_TOOL_NAMES, MAVIS_CAPABILITY_TOOL_NAMES, LocalSelfReminderToolDef, LocalSelfReminderToolDef as SelfReminderToolDef, cronToolDefinitions, selfReminderIntervalMinutes, } from '../cron/tool-defs.js';

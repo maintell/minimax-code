@@ -128,18 +128,22 @@ export function readSubagentModelRules(value, catalog) {
     return parseSubagentModelRules(value.value, catalog);
 }
 /**
- * Applies the trigger conditions in order. Every non-substituting outcome keeps
- * today's inheritance, and names why.
+ * Applies the trigger conditions in order: an explicit task model, then the
+ * target Agent's own tier, then the configuration, then the rules. Every
+ * non-substituting outcome keeps today's inheritance, and names why.
  */
 export function decideSubagentModelRule(input) {
-    if (input.rules.state !== 'present')
-        return { decision: 'kept', reason: 'config_unavailable' };
-    if (input.targetAgentModel !== undefined) {
-        return { decision: 'kept', reason: 'target_agent_has_model' };
-    }
     if (input.taskModel !== undefined) {
         return { decision: 'kept', reason: 'task_specified_model' };
     }
+    if (input.targetAgentModel !== undefined) {
+        return { decision: 'kept', reason: 'target_agent_has_model' };
+    }
+    if (input.targetAgentFollowsParent === true) {
+        return { decision: 'kept', reason: 'target_agent_follows_parent' };
+    }
+    if (input.rules.state !== 'present')
+        return { decision: 'kept', reason: 'config_unavailable' };
     const rule = matchSubagentModelRule(input.rules.rules, input.parentModel);
     if (!rule)
         return { decision: 'kept', reason: 'no_rule_match' };

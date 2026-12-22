@@ -8,6 +8,7 @@ const WAKE_REASON_ORDER = [
     'user',
     'user_answer',
     'task_report',
+    'attention',
     'cron',
     'self_reminder',
     'background_task',
@@ -16,6 +17,7 @@ const WAKE_REASON_ORDER = [
 /** System events a Turn may end on without saying anything. */
 const SILENCEABLE_WAKE_REASONS = new Set([
     'task_report',
+    'attention',
     'cron',
     'self_reminder',
     'background_task',
@@ -174,6 +176,11 @@ const ORIGIN_WAKE_RULES = [
         reason: 'task_report',
         sources: new Set(['communication']),
         matches: (origin) => 'assignmentReport' in origin,
+    },
+    {
+        reason: 'attention',
+        sources: new Set(['communication']),
+        matches: (origin) => 'assignmentAttention' in origin,
     },
     {
         reason: 'peer',

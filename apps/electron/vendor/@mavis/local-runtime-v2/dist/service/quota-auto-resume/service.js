@@ -1,131 +1,424 @@
-import { decideQuotaResetResume, isQuotaWindowRestored } from './reset-decision.js';
-import { QUOTA_AUTO_RESUME_JITTER_MAX_MS, QUOTA_AUTO_RESUME_MAX_AUTO_RETRY, QUOTA_AUTO_RESUME_STALE_MS, quotaAutoResumeTurnKey as turnKey, } from './contracts.js';
-const defaultTimers = {
-    setTimeout: (handler, delayMs) => setTimeout(handler, delayMs),
-    clearTimeout: (handle) => clearTimeout(handle),
-};
+import { QuotaAutoResumeCoordinator } from './coordinator.js';
+import { arrivalJitterMs, decideQuotaResetResume, describeQuotaAutoResumeError as describe, evaluateSessionGuardDropReason, evaluateSessionPlanningSkip, isPersistedTransientRecheckPlan, isQuotaWindowRestored, isTerminalRescheduleSkip, shouldHoldDuePlansForConfirmation, } from './reset-decision.js';
+import { QuotaAutoResumeTurnTracker } from './turn-tracker.js';
+import { QUOTA_AUTO_RESUME_MAX_AUTO_RETRY, QUOTA_AUTO_RESUME_STALE_MS, QUOTA_AUTO_RESUME_TRANSIENT_RECHECK_MS, quotaAutoResumeTurnKey as turnKey, } from './contracts.js';
 /**
  * Continues an ordinary conversation Turn that ended on the product quota code
  * (42212) once the account's own 5h Token Plan window resets.
  *
- * The wait lives outside the Turn: nothing stays running for hours, and every
- * step that cannot be proven falls back to today's behaviour — the failed Turn
- * leaves the quota reminder above the input box, which offers to buy credits
- * rather than a Retry action. One `setTimeout` per plan, re-armed on startup
- * and on system wake, because a suspended process does not advance its timers.
+ * Resumptions run strictly one at a time, re-check remaining quota before each
+ * subsequent queued Session, and hold multi-Session batches or hidden Mini App
+ * Sessions for explicit Desktop confirmation.
  */
 export class QuotaAutoResumeServiceImpl {
     ports;
     store;
-    timers = new Map();
-    /** Auto-resume Turns this process admitted, so their own limit can re-plan. */
-    autoResumeTurns = new Map();
-    /**
-     * Continuations still being opened, by Session. The continued Turn can settle
-     * before open() returns its id, so the count is carried by Session meanwhile.
-     */
-    openingResumes = new Map();
-    /** In-flight arrivals, so an uninstall can wait for one to finish opening. */
-    firing = new Map();
-    sessionEpochs = new Map();
-    /** Sessions of an uninstalled Mini App, kept until the Session is used again. */
-    uninstalledSessions = new Set();
-    /** Continuations opened for an uninstalled Mini App: still this service's own Turns. */
-    orphanedTurns = new Map();
-    /** Uninstalled Mini Apps, with when: a Turn already running then plans nothing for them. */
-    uninstalledPlugins = new Map();
-    /** When each running Turn started, so a settlement can tell it from one after an uninstall. */
-    turnStartedAt = new Map();
-    /** Sessions with a plan() in flight, which has stored nothing yet. */
-    planning = new Map();
+    state;
+    coordinator;
+    reconciling;
+    pumping;
+    pumpAgain = false;
     closed = false;
     constructor(ports, store) {
         this.ports = ports;
         this.store = store;
+        this.state = new QuotaAutoResumeTurnTracker(ports);
+        this.coordinator = new QuotaAutoResumeCoordinator(undefined, this.ports.nowMs());
     }
     async noteTurnStarted(turn) {
         if (this.closed)
             return;
-        // Every Turn, this service's own included: the settlement compares its first start with an
-        // uninstall, so a repeated `running` event for the same Turn keeps the original time.
         const key = turnKey(turn);
-        if (!this.turnStartedAt.has(key))
-            this.turnStartedAt.set(key, this.ports.nowMs());
-        // A Turn this service admitted is not the user taking over.
-        if (this.autoResumeTurns.has(key) || this.orphanedTurns.has(key))
+        if (!this.state.turnStartedAt.has(key)) {
+            this.state.turnStartedAt.set(key, this.ports.nowMs());
+        }
+        if (this.state.autoResumeTurns.has(key) || this.state.orphanedTurns.has(key))
             return;
-        // Before open() returns, the Turn starting is the continuation being opened.
-        if (this.uninstalledSessions.has(turn.sessionId) && this.openingResumes.has(turn.sessionId)) {
+        if (this.state.deactivatedSessions.has(turn.sessionId) &&
+            this.state.openingResumes.has(turn.sessionId)) {
             return;
         }
-        this.uninstalledSessions.delete(turn.sessionId);
-        this.bumpSessionEpoch(turn.sessionId);
-        if (!this.store.get(turn.sessionId))
+        this.coordinator.markConfirmationQuotaStale();
+        this.state.deactivatedSessions.delete(turn.sessionId);
+        this.state.clearSessionCoordinationFlags(turn.sessionId);
+        this.state.bumpSessionEpoch(turn.sessionId);
+        const removedRuntimeState = this.coordinator.removeSession(turn.sessionId, {
+            keepActive: this.state.hasInFlightTurnForSession(turn.sessionId),
+        });
+        if (!this.readPlan(turn.sessionId)) {
+            if (removedRuntimeState)
+                this.emitStateChanged();
             return;
-        await this.drop(turn.sessionId, 'user-took-over');
+        }
+        await this.evictSessionBestEffort(turn.sessionId, 'user-took-over');
     }
     async settleTurn(settlement) {
         if (this.closed)
             return;
-        const key = turnKey(settlement);
-        const startedAtMs = this.turnStartedAt.get(key);
-        this.turnStartedAt.delete(key);
-        let carried = this.autoResumeTurns.get(key)?.autoRetryCount;
-        this.autoResumeTurns.delete(key);
-        this.orphanedTurns.delete(key);
-        const opening = this.openingResumes.get(settlement.sessionId);
-        if (carried === undefined && opening && opening.sourceTurnId !== settlement.turnId) {
-            carried = opening.autoRetryCount;
-            this.openingResumes.delete(settlement.sessionId);
+        const { startedAtMs, carried, wasOrphaned } = this.state.consumeTurnTracking(settlement);
+        const wasAutoResumeTurn = carried !== undefined || wasOrphaned;
+        this.state.confirmedSessions.delete(settlement.sessionId);
+        this.state.earlyResetSessions.delete(settlement.sessionId);
+        this.coordinator.clearActive(settlement.sessionId);
+        const quotaFailed = settlement.status === 'failed' && settlement.quotaExceeded;
+        try {
+            if (quotaFailed)
+                await this.plan(settlement, carried, startedAtMs);
         }
-        if (settlement.status !== 'failed' || !settlement.quotaExceeded)
+        catch (error) {
+            this.state.logWarn('plan_failed', {
+                session_id: settlement.sessionId,
+                error: describe(error),
+            });
+        }
+        finally {
+            if (wasAutoResumeTurn) {
+                queueMicrotask(() => void this.advanceAfterAutoResumeSettlement(quotaFailed));
+            }
+        }
+    }
+    async advanceAfterAutoResumeSettlement(quotaFailed) {
+        if (this.closed)
             return;
-        await this.plan(settlement, carried, startedAtMs);
+        try {
+            if (quotaFailed) {
+                await this.rescheduleQueuedRemainder();
+                this.emitStateChanged();
+            }
+            await this.pumpSerialQueue();
+        }
+        catch (error) {
+            this.state.logWarn('serial_advance_failed', { error: describe(error) });
+        }
+    }
+    async abandonTurn(turn) {
+        if (this.closed)
+            return;
+        const { carried, wasOrphaned } = this.state.consumeTurnTracking({
+            ...turn,
+            status: 'aborted',
+            quotaExceeded: false,
+        });
+        this.state.confirmedSessions.delete(turn.sessionId);
+        this.state.earlyResetSessions.delete(turn.sessionId);
+        this.coordinator.clearActive(turn.sessionId);
+        if (carried !== undefined || wasOrphaned) {
+            queueMicrotask(() => void this.pumpSerialQueue());
+        }
     }
     async reconcile(reason) {
+        let shouldPump = false;
+        const previous = this.reconciling;
+        const run = (async () => {
+            await previous;
+            shouldPump = await this.runReconcile(reason);
+        })();
+        this.reconciling = run;
+        try {
+            await run;
+        }
+        finally {
+            if (this.reconciling === run) {
+                this.reconciling = undefined;
+            }
+        }
+        if (shouldPump) {
+            await this.pumpSerialQueue();
+        }
+    }
+    markPersistedPlansForStartupRecheck() {
+        for (const existing of this.listPlans()) {
+            if (!this.state.createdInThisProcess.has(existing.sessionId)) {
+                this.state.transientRecheckSessions.add(existing.sessionId);
+            }
+        }
+    }
+    dispatchReconciledDuePlans(reason, duePlans) {
+        if (reason === 'quota-reset') {
+            for (const entry of duePlans)
+                this.state.earlyResetSessions.add(entry.plan.sessionId);
+        }
+        if (shouldHoldDuePlansForConfirmation(duePlans) || this.coordinator.hasPendingConfirmation()) {
+            this.holdDuePlans(reason, duePlans);
+            return false;
+        }
+        this.enqueueDuePlans(reason, duePlans);
+        return true;
+    }
+    async runReconcile(reason) {
         if (this.closed || !this.ports.desktopHost)
-            return;
+            return false;
         if (!this.ports.enabled()) {
             await this.applySetting(false);
-            return;
+            return false;
         }
+        if (reason === 'startup')
+            this.markPersistedPlansForStartupRecheck();
+        const duePlans = await this.collectDuePlans(reason);
+        if (duePlans.length === 0)
+            return false;
+        return this.dispatchReconciledDuePlans(reason, duePlans);
+    }
+    async collectDuePlans(reason) {
         const now = this.ports.nowMs();
         const restored = new Map();
-        for (const plan of this.store.list()) {
-            await this.reconcilePlan(plan, reason, now, restored);
+        const duePlans = [];
+        for (const plan of this.listPlans()) {
+            const outcome = await this.inspectPlanOnReconcile(plan, reason, now, restored);
+            if (outcome)
+                duePlans.push(outcome);
+        }
+        return duePlans.filter((entry) => this.isPlanStillActive(entry.plan, entry.epoch));
+    }
+    holdDuePlans(reason, duePlans) {
+        const candidates = duePlans.map((entry) => ({
+            sessionId: entry.plan.sessionId,
+            isMiniApp: entry.isMiniApp,
+        }));
+        const preemptUnconfirmed = new Set(candidates
+            .map((item) => item.sessionId)
+            .filter((sessionId) => !this.state.confirmedSessions.has(sessionId)));
+        for (const entry of duePlans)
+            this.state.clearTimer(entry.plan.sessionId);
+        if (!this.coordinator.holdForConfirmation(candidates, {
+            preemptUnconfirmed,
+            nowMs: this.ports.nowMs(),
+            fromReconcile: true,
+        })) {
+            return;
+        }
+        this.state.log('held_for_confirmation', {
+            reason,
+            count: candidates.length,
+            miniapp_count: candidates.filter((item) => item.isMiniApp).length,
+        });
+        this.emitStateChanged();
+    }
+    enqueueDuePlans(reason, duePlans) {
+        for (const entry of duePlans) {
+            this.state.clearTimer(entry.plan.sessionId);
+            this.state.log('reconciled', {
+                reason,
+                action: 'retry-now',
+                session_id: entry.plan.sessionId,
+                turn_id: entry.plan.turnId,
+                resume_at_ms: entry.plan.resumeAtMs,
+            });
+        }
+        const first = duePlans[0]?.plan;
+        const verifyFirst = this.state.hasInFlightAutoResume() ||
+            (first ? this.requiresQuotaVerification(first, false) : false);
+        this.coordinator.enqueueSerial(duePlans.map((entry) => entry.plan.sessionId), { verifyFirstQuota: verifyFirst });
+    }
+    async getState() {
+        await this.hydrateMiniAppTags();
+        return this.coordinator.snapshot(this.listPlans());
+    }
+    async confirmPending(batchId) {
+        if (this.closed || !this.ports.desktopHost)
+            return this.getState();
+        const quotaStale = this.coordinator.isConfirmationQuotaStale(this.ports.nowMs());
+        const confirmed = this.coordinator.takeConfirmed(batchId);
+        if (!confirmed || confirmed.length === 0)
+            return this.getState();
+        for (const sessionId of confirmed)
+            this.state.confirmedSessions.add(sessionId);
+        const firstPlan = confirmed[0] ? this.readPlan(confirmed[0]) : undefined;
+        const verifyFirst = quotaStale ||
+            this.state.hasInFlightAutoResume() ||
+            (firstPlan ? this.requiresQuotaVerification(firstPlan, false) : false);
+        this.coordinator.enqueueSerial(confirmed, { verifyFirstQuota: verifyFirst });
+        this.emitStateChanged();
+        await this.pumpSerialQueue();
+        return this.getState();
+    }
+    async dismissPending(batchId) {
+        const targets = this.coordinator.peekConfirmationBatch(batchId);
+        if (!targets || targets.length === 0)
+            return this.getState();
+        let firstError;
+        let changed = false;
+        for (const sessionId of targets) {
+            try {
+                await this.forgetSessionInternal(sessionId, 'batch-dismissed', {
+                    preserveConfirmationBatchId: true,
+                    emit: false,
+                });
+                changed = true;
+            }
+            catch (error) {
+                firstError ??= error;
+                this.state.logWarn('dismiss_persist_failed', {
+                    session_id: sessionId,
+                    error: describe(error),
+                });
+            }
+        }
+        if (changed)
+            this.emitStateChanged();
+        if (firstError !== undefined)
+            throw firstError;
+        return this.getState();
+    }
+    async applySetting(enabled) {
+        if (enabled || this.closed)
+            return;
+        const dropped = this.listPlans();
+        const hadRuntimeState = this.coordinator.snapshot(dropped).pendingConfirmation !== null || dropped.length > 0;
+        this.state.clearAllTimers();
+        for (const plan of dropped)
+            this.state.bumpSessionEpoch(plan.sessionId);
+        for (const sessionId of [...this.state.openingResumes.keys()]) {
+            this.state.bumpSessionEpoch(sessionId);
+        }
+        this.state.clearAllCoordinationFlags();
+        this.coordinator.clearAll();
+        this.store.deleteAll();
+        for (const plan of dropped)
+            this.state.logDelete(plan, 'setting-disabled');
+        if (hadRuntimeState)
+            this.emitStateChanged();
+    }
+    async forgetSession(sessionId, reason) {
+        await this.forgetSessionInternal(sessionId, reason, {
+            preserveConfirmationBatchId: false,
+            emit: true,
+        });
+    }
+    async forgetSessionInternal(sessionId, reason, options) {
+        const persisted = this.store.get(sessionId);
+        const plan = this.readPlan(sessionId) ?? persisted;
+        if (persisted) {
+            this.store.delete(sessionId);
+        }
+        this.releaseSessionRuntimeState(sessionId, plan, reason, options);
+    }
+    async evictSessionBestEffort(sessionId, reason) {
+        const persisted = this.store.get(sessionId);
+        const plan = this.readPlan(sessionId) ?? persisted;
+        if (persisted) {
+            try {
+                this.store.delete(sessionId);
+            }
+            catch (error) {
+                this.state.logWarn('plan_delete_failed', {
+                    session_id: sessionId,
+                    reason,
+                    error: describe(error),
+                });
+            }
+        }
+        this.releaseSessionRuntimeState(sessionId, plan, reason, {
+            preserveConfirmationBatchId: false,
+            emit: true,
+        });
+    }
+    releaseSessionRuntimeState(sessionId, plan, reason, options) {
+        this.state.clearSessionCoordinationFlags(sessionId);
+        this.state.bumpSessionEpoch(sessionId);
+        this.state.clearTimer(sessionId);
+        const removedCoord = this.coordinator.removeSession(sessionId, {
+            keepActive: this.state.hasInFlightTurnForSession(sessionId),
+            preserveConfirmationBatchId: options.preserveConfirmationBatchId,
+        });
+        if (!plan) {
+            if (removedCoord && options.emit)
+                this.emitStateChanged();
+            return;
+        }
+        this.state.logDelete(plan, reason);
+        if (options.emit)
+            this.emitStateChanged();
+    }
+    async forgetMiniApp(pluginId, reason = 'miniapp-uninstalled') {
+        this.state.deactivatedPlugins.set(pluginId, { atMs: this.ports.nowMs(), reason });
+        const seen = new Set();
+        try {
+            for (;;) {
+                const candidates = [...this.state.activeSessions(this.store)].filter((sessionId) => !seen.has(sessionId));
+                if (candidates.length === 0)
+                    return;
+                for (const sessionId of candidates) {
+                    seen.add(sessionId);
+                    await this.forgetMiniAppSession(sessionId, pluginId, reason);
+                }
+            }
+        }
+        catch (error) {
+            this.state.logWarn('miniapp_forget_failed', {
+                plugin_id: pluginId,
+                reason,
+                error: describe(error),
+            });
         }
     }
-    async reconcilePlan(plan, reason, now, restored) {
-        if (plan.resumeAtMs > now) {
-            if (reason === 'quota-reset' && (await this.readQuotaRestored(plan, restored))) {
-                this.log('reconciled', {
-                    reason,
-                    action: 'retry-now',
-                    session_id: plan.sessionId,
-                    turn_id: plan.turnId,
-                    resume_at_ms: plan.resumeAtMs,
-                });
-                await this.fire(plan.sessionId, { early: true });
-                return;
-            }
+    close() {
+        this.closed = true;
+        this.state.resetOnClose();
+        this.coordinator.clearAll();
+    }
+    isAlreadyHeldOrConfirmed(sessionId) {
+        if (!this.coordinator.hasPendingOrQueued(sessionId))
+            return false;
+        return (this.coordinator.isHeldForConfirmation(sessionId) ||
+            this.state.confirmedSessions.has(sessionId));
+    }
+    async inspectFuturePlanOnReconcile(plan, reason, restored) {
+        if (reason === 'quota-reset' && (await this.readQuotaRestored(plan, restored))) {
+            const due = await this.validatePlanForDue(plan);
+            if (due)
+                this.state.earlyResetSessions.add(plan.sessionId);
+            return due;
+        }
+        if (await this.validateEarlyMiniAppGuard(plan)) {
             this.arm(plan, reason);
-            return;
+        }
+        return undefined;
+    }
+    async inspectPlanOnReconcile(plan, reason, now, restored) {
+        if (this.coordinator.isActiveSession(plan.sessionId) ||
+            this.state.rescheduling.has(plan.sessionId)) {
+            return undefined;
+        }
+        if (this.isAlreadyHeldOrConfirmed(plan.sessionId)) {
+            await this.revalidateHeldOrQueuedPlan(plan, now);
+            return undefined;
+        }
+        if (plan.resumeAtMs > now) {
+            return this.inspectFuturePlanOnReconcile(plan, reason, restored);
         }
         if (now - plan.interruptedAtMs > QUOTA_AUTO_RESUME_STALE_MS) {
-            await this.drop(plan.sessionId, 'stale-after-restart');
+            await this.evictSessionBestEffort(plan.sessionId, 'stale-after-restart');
+            return undefined;
+        }
+        return this.validatePlanForDue(plan);
+    }
+    async revalidateHeldOrQueuedPlan(plan, now) {
+        if (now - plan.interruptedAtMs > QUOTA_AUTO_RESUME_STALE_MS) {
+            await this.evictSessionBestEffort(plan.sessionId, 'stale-after-restart');
             return;
         }
-        this.log('reconciled', {
-            reason,
-            action: 'retry-now',
-            session_id: plan.sessionId,
-            turn_id: plan.turnId,
-            resume_at_ms: plan.resumeAtMs,
-        });
-        await this.fire(plan.sessionId);
+        await this.guards(plan, this.state.sessionEpoch(plan.sessionId));
+    }
+    async validateEarlyMiniAppGuard(plan) {
+        const session = await this.state.read(() => this.ports.sessions.get(plan.sessionId), undefined);
+        if (!session)
+            return true;
+        this.coordinator.recordSessionMiniApp(plan.sessionId, session.miniAppPluginId);
+        if (session.miniAppPluginId && !this.isMiniAppCurrentlyRunning(session.miniAppPluginId)) {
+            await this.evictSessionBestEffort(plan.sessionId, 'guard-miniapp-not-running');
+            return false;
+        }
+        return true;
+    }
+    async validatePlanForDue(plan) {
+        const epoch = this.state.sessionEpoch(plan.sessionId);
+        const session = await this.guards(plan, epoch);
+        if (!session)
+            return undefined;
+        return { plan, epoch, isMiniApp: Boolean(session.miniAppPluginId) };
     }
     readQuotaRestored(plan, restored) {
-        // Sessions of one account share the quota: read it once per model.
         let read = restored.get(plan.modelName);
         if (!read) {
             read = this.quotaRestored(plan);
@@ -133,139 +426,70 @@ export class QuotaAutoResumeServiceImpl {
         }
         return read;
     }
-    async applySetting(enabled) {
-        if (enabled || this.closed)
-            return;
-        const dropped = this.store.list();
-        for (const sessionId of [...this.timers.keys()])
-            this.clearTimer(sessionId);
-        for (const plan of dropped)
-            this.bumpSessionEpoch(plan.sessionId);
-        for (const sessionId of [...this.openingResumes.keys()])
-            this.bumpSessionEpoch(sessionId);
-        this.store.deleteAll();
-        for (const plan of dropped)
-            this.logDelete(plan, 'setting-disabled');
-    }
-    async forgetSession(sessionId, reason) {
-        this.bumpSessionEpoch(sessionId);
-        this.clearTimer(sessionId);
-        const plan = this.store.get(sessionId);
-        if (!plan)
-            return;
-        this.store.delete(sessionId);
-        this.logDelete(plan, reason);
-    }
-    async forgetMiniApp(pluginId) {
-        this.uninstalledPlugins.set(pluginId, this.ports.nowMs());
-        const seen = new Set();
-        try {
-            // A plan can start while the loop awaits, so the candidates are re-read until none is new.
-            for (;;) {
-                const candidates = [...this.activeSessions()].filter((sessionId) => !seen.has(sessionId));
-                if (candidates.length === 0)
-                    return;
-                for (const sessionId of candidates) {
-                    seen.add(sessionId);
-                    await this.forgetMiniAppSession(sessionId, pluginId);
-                }
-            }
-        }
-        catch (error) {
-            this.logWarn('miniapp_forget_failed', { plugin_id: pluginId, error: describe(error) });
-        }
-    }
-    /**
-     * Every Session this service may still continue. One whose continuation is
-     * opening or running, or whose plan is still being decided, has no stored plan.
-     */
-    activeSessions() {
-        return new Set([
-            ...this.store.list().map((plan) => plan.sessionId),
-            ...this.planning.keys(),
-            ...this.firing.keys(),
-            ...this.openingResumes.keys(),
-            ...[...this.autoResumeTurns.values()].map((turn) => turn.sessionId),
-        ]);
-    }
-    async forgetMiniAppSession(sessionId, pluginId) {
-        const session = await this.read(() => this.ports.sessions.get(sessionId), undefined);
+    async forgetMiniAppSession(sessionId, pluginId, reason) {
+        const session = await this.state.read(() => this.ports.sessions.get(sessionId), undefined);
         if (session?.miniAppPluginId !== pluginId)
             return;
-        this.uninstalledSessions.add(sessionId);
-        await this.forgetSession(sessionId, 'miniapp-uninstalled');
-        await this.firing.get(sessionId);
-        for (const [key, turn] of this.autoResumeTurns) {
+        this.state.deactivatedSessions.set(sessionId, reason);
+        await this.evictSessionBestEffort(sessionId, reason);
+        await this.state.firing.get(sessionId);
+        for (const [key, turn] of this.state.autoResumeTurns) {
             if (turn.sessionId !== sessionId)
                 continue;
-            this.autoResumeTurns.delete(key);
-            this.orphanedTurns.set(key, { sessionId, turnId: turn.turnId });
+            this.state.autoResumeTurns.delete(key);
+            this.state.orphanedTurns.set(key, { sessionId, turnId: turn.turnId });
         }
-        // Only the continuations this service opened; a Turn the user started is left running.
-        for (const turn of this.orphanedTurns.values()) {
+        for (const turn of this.state.orphanedTurns.values()) {
             if (turn.sessionId !== sessionId)
                 continue;
-            await this.read(() => this.ports.continuation.abortRunning(sessionId, turn.turnId), undefined);
-            this.log('continuation_aborted', {
+            await this.state.read(() => this.ports.continuation.abortRunning(sessionId, turn.turnId), undefined);
+            this.state.log('continuation_aborted', {
                 session_id: sessionId,
                 turn_id: turn.turnId,
-                reason: 'miniapp-uninstalled',
+                reason,
             });
         }
     }
-    close() {
-        this.closed = true;
-        for (const sessionId of [...this.timers.keys()])
-            this.clearTimer(sessionId);
-        for (const sessionId of [...this.openingResumes.keys()]) {
-            this.ports.continuation.cancelOpening?.(sessionId);
-        }
-        this.autoResumeTurns.clear();
-        this.orphanedTurns.clear();
-        this.turnStartedAt.clear();
-        this.openingResumes.clear();
-    }
     async plan(settlement, carriedAutoRetryCount, startedAtMs) {
         const { sessionId } = settlement;
-        this.planning.set(sessionId, (this.planning.get(sessionId) ?? 0) + 1);
+        this.state.planning.set(sessionId, (this.state.planning.get(sessionId) ?? 0) + 1);
         try {
             await this.decidePlan(settlement, carriedAutoRetryCount, startedAtMs);
         }
         finally {
-            const remaining = (this.planning.get(sessionId) ?? 1) - 1;
+            const remaining = (this.state.planning.get(sessionId) ?? 1) - 1;
             if (remaining > 0)
-                this.planning.set(sessionId, remaining);
+                this.state.planning.set(sessionId, remaining);
             else
-                this.planning.delete(sessionId);
+                this.state.planning.delete(sessionId);
         }
     }
-    /** Records a plan for a quota-failed Turn, or explains why it cannot. */
     async decidePlan(settlement, carriedAutoRetryCount, startedAtMs) {
         const { sessionId, turnId } = settlement;
-        if (this.uninstalledSessions.has(sessionId)) {
-            this.skip(sessionId, turnId, 'miniapp-uninstalled');
+        const deactivatedReason = this.state.deactivatedSessions.get(sessionId);
+        if (deactivatedReason) {
+            this.state.skip(sessionId, turnId, deactivatedReason);
             return;
         }
-        const epoch = this.sessionEpoch(sessionId);
+        const epoch = this.state.sessionEpoch(sessionId);
         const autoRetryCount = carriedAutoRetryCount === undefined ? 0 : carriedAutoRetryCount + 1;
         if (autoRetryCount >= QUOTA_AUTO_RESUME_MAX_AUTO_RETRY) {
-            await this.forgetSession(sessionId, 'continuation-rejected');
-            this.skip(sessionId, turnId, 'auto-retry-limit-reached');
+            await this.evictSessionBestEffort(sessionId, 'continuation-rejected');
+            this.state.skip(sessionId, turnId, 'auto-retry-limit-reached');
             return;
         }
         const model = await this.checkPlanningConditions(sessionId, turnId, startedAtMs);
         if (model === undefined)
             return;
-        const decision = decideQuotaResetResume(await this.readQuota(sessionId, turnId, model.modelName));
+        const decision = decideQuotaResetResume(await this.state.readQuota(sessionId, turnId, model.modelName));
         if (!this.isEpochActive(sessionId, epoch))
             return;
         if (decision.kind === 'skip') {
-            this.skip(sessionId, turnId, decision.reason);
+            this.state.skip(sessionId, turnId, decision.reason);
             return;
         }
         const now = this.ports.nowMs();
         const resetAtMs = now + decision.delaySeconds * 1000;
-        // The spread is stored with the plan, so a restart keeps the same arrival.
         const jitterMs = arrivalJitterMs(this.ports.random ?? Math.random);
         const plan = {
             sessionId,
@@ -276,8 +500,11 @@ export class QuotaAutoResumeServiceImpl {
             modelName: model.modelName,
             updatedAtMs: now,
         };
+        this.state.createdInThisProcess.add(sessionId);
+        this.state.unpersistedPlans.delete(sessionId);
+        this.coordinator.recordSessionMiniApp(sessionId, model.miniAppPluginId);
         this.store.upsert(plan);
-        this.log('planned', {
+        this.state.log('planned', {
             session_id: sessionId,
             turn_id: turnId,
             reset_at_ms: resetAtMs,
@@ -287,136 +514,404 @@ export class QuotaAutoResumeServiceImpl {
             model_source: model.modelSource,
         });
         this.arm(plan, 'plan');
+        this.emitStateChanged();
     }
-    /** The planning conditions that do not need the account; the model ends the chain. */
     async checkPlanningConditions(sessionId, turnId, startedAtMs) {
         if (!this.ports.enabled()) {
-            this.skip(sessionId, turnId, 'setting-disabled');
+            this.state.skip(sessionId, turnId, 'setting-disabled');
             return undefined;
         }
         if (!this.ports.desktopHost) {
-            this.skip(sessionId, turnId, 'not-desktop-host');
+            this.state.skip(sessionId, turnId, 'not-desktop-host');
             return undefined;
         }
-        const session = await this.read(() => this.ports.sessions.get(sessionId), undefined);
+        const session = await this.state.read(() => this.ports.sessions.get(sessionId), undefined);
         if (!session) {
-            this.skip(sessionId, turnId, 'session-missing');
+            this.state.skip(sessionId, turnId, 'session-missing');
             return undefined;
         }
+        return this.resolveEligiblePlanModel(sessionId, turnId, session, startedAtMs);
+    }
+    async resolveEligiblePlanModel(sessionId, turnId, session, startedAtMs) {
         const sessionSkip = this.sessionSkipReason(session, startedAtMs);
         if (sessionSkip) {
-            this.skip(sessionId, turnId, sessionSkip);
+            this.state.skip(sessionId, turnId, sessionSkip);
             return undefined;
         }
-        if (await this.read(() => this.ports.goals.hasUnfinishedGoal(sessionId), true)) {
-            this.skip(sessionId, turnId, 'goal-active');
+        if (await this.state.read(() => this.ports.goals.hasUnfinishedGoal(sessionId), true)) {
+            this.state.skip(sessionId, turnId, 'goal-active');
             return undefined;
         }
         const modelName = session.modelName?.trim();
         if (!modelName || !this.ports.usesBuiltinAccountModel(modelName)) {
-            // The model source says which rule answered, so a Session that resolved
-            // to a BYOK model stays distinguishable from one with no model at all.
-            this.skip(sessionId, turnId, 'byok-model', session.modelSource);
+            this.state.skip(sessionId, turnId, 'byok-model', session.modelSource);
             return undefined;
         }
-        if ((await this.read(() => this.ports.continuation.inspect(sessionId), 'unavailable')) !==
-            'available') {
-            this.skip(sessionId, turnId, 'history-unavailable');
+        if (!(await this.verifyPlanningHistory(sessionId, turnId, session, startedAtMs))) {
             return undefined;
         }
-        return { modelName, modelSource: session.modelSource };
+        return {
+            modelName,
+            modelSource: session.modelSource,
+            ...(session.miniAppPluginId ? { miniAppPluginId: session.miniAppPluginId } : {}),
+        };
     }
-    /** The Session facts alone that rule a plan out. */
-    sessionSkipReason(session, startedAtMs) {
-        if (this.ranBeforeUninstall(session.miniAppPluginId, startedAtMs)) {
-            return 'miniapp-uninstalled';
-        }
-        if (session.archived)
-            return 'session-archived';
-        if (session.parentSessionId)
-            return 'not-root-session';
-        return undefined;
-    }
-    /** A Turn already running when its Mini App was uninstalled; a later one follows a reinstall. */
-    ranBeforeUninstall(pluginId, startedAtMs) {
-        const uninstalledAtMs = pluginId === undefined ? undefined : this.uninstalledPlugins.get(pluginId);
-        if (uninstalledAtMs === undefined)
+    async verifyPlanningHistory(sessionId, turnId, session, startedAtMs) {
+        const state = await this.state.read(() => this.ports.continuation.inspect(sessionId), 'unavailable');
+        if (state !== 'available') {
+            this.state.skip(sessionId, turnId, 'history-unavailable');
             return false;
-        return startedAtMs === undefined || startedAtMs <= uninstalledAtMs;
+        }
+        const postSkip = this.sessionSkipReason(session, startedAtMs);
+        if (postSkip) {
+            this.state.skip(sessionId, turnId, postSkip);
+            return false;
+        }
+        return true;
+    }
+    sessionSkipReason(session, startedAtMs) {
+        const pluginId = session.miniAppPluginId;
+        const deactivated = pluginId ? this.state.deactivatedPlugins.get(pluginId) : undefined;
+        const running = pluginId ? this.isMiniAppCurrentlyRunning(pluginId) : true;
+        return evaluateSessionPlanningSkip(session, startedAtMs, deactivated, running);
+    }
+    isMiniAppCurrentlyRunning(pluginId) {
+        return this.ports.isMiniAppRunning ? this.ports.isMiniAppRunning(pluginId) : true;
     }
     arm(plan, reason) {
-        this.clearTimer(plan.sessionId);
-        const delayMs = Math.max(0, plan.resumeAtMs - this.ports.nowMs());
-        const timers = this.ports.timers ?? defaultTimers;
-        const handle = timers.setTimeout(() => {
-            this.startFire(plan.sessionId);
-        }, delayMs);
-        handle.unref?.();
-        this.timers.set(plan.sessionId, handle);
-        this.log('timer_armed', {
-            reason,
-            session_id: plan.sessionId,
-            turn_id: plan.turnId,
-            resume_at_ms: plan.resumeAtMs,
-            delay_ms: delayMs,
-        });
+        this.state.armTimer(plan, reason, (id) => void this.handleTimerDue(id));
     }
-    /** Runs the arrival off the timer callback, which cannot await it. */
-    startFire(sessionId) {
-        queueMicrotask(() => void this.fire(sessionId));
+    async waitForReconcile() {
+        for (;;) {
+            const active = this.reconciling;
+            if (!active)
+                return;
+            await active;
+        }
     }
-    /** The 5h window has room again before its reset, as a reset card leaves it. */
-    async quotaRestored(plan) {
-        return isQuotaWindowRestored(await this.readQuota(plan.sessionId, plan.turnId, plan.modelName, { bypassCache: true }));
+    canProceedWithDueTimer(sessionId) {
+        return (!this.closed &&
+            !this.state.rescheduling.has(sessionId) &&
+            !this.coordinator.hasPendingOrQueued(sessionId) &&
+            !this.coordinator.isActiveSession(sessionId));
     }
-    async fire(sessionId, options) {
-        if (this.closed || this.firing.has(sessionId))
+    holdDueTimer(sessionId, isMiniApp) {
+        if (this.coordinator.holdForConfirmation([{ sessionId, isMiniApp }], {
+            nowMs: this.ports.nowMs(),
+        })) {
+            this.state.log('held_for_confirmation', {
+                reason: 'timer',
+                count: 1,
+                miniapp_count: isMiniApp ? 1 : 0,
+            });
+            this.emitStateChanged();
+        }
+    }
+    async dispatchDueTimerPlan(sessionId, due) {
+        await this.waitForReconcile();
+        if (!this.canProceedWithDueTimer(sessionId) || !this.isPlanStillActive(due.plan, due.epoch)) {
             return;
-        const arrival = this.arrive(sessionId, options);
-        this.firing.set(sessionId, arrival);
-        try {
-            await arrival;
         }
-        finally {
-            this.firing.delete(sessionId);
+        if (due.isMiniApp || this.coordinator.shouldHoldOrdinaryTimer()) {
+            this.holdDueTimer(sessionId, due.isMiniApp);
+            return;
         }
+        const verifyFirst = this.state.hasInFlightAutoResume() || this.requiresQuotaVerification(due.plan, false);
+        this.coordinator.enqueueSerial([sessionId], { verifyFirstQuota: verifyFirst });
+        await this.pumpSerialQueue();
     }
-    async arrive(sessionId, options) {
+    async handleTimerDue(sessionId) {
+        if (this.closed)
+            return;
         try {
-            const plan = this.store.get(sessionId);
+            await this.waitForReconcile();
+            if (!this.canProceedWithDueTimer(sessionId))
+                return;
+            const plan = this.readPlan(sessionId);
             if (!plan)
                 return;
-            // A suspended or re-set system clock can reach this timer early.
-            if (options?.early !== true && plan.resumeAtMs - this.ports.nowMs() > 0) {
+            if (plan.resumeAtMs - this.ports.nowMs() > 0) {
                 this.arm(plan, 'clock-behind');
                 return;
             }
-            const epoch = this.sessionEpoch(sessionId);
-            if (!(await this.guards(plan, epoch)))
-                return;
-            this.clearTimer(sessionId);
-            this.store.delete(sessionId);
-            this.logDelete(plan, 'fired');
-            await this.openContinuation(plan, epoch);
+            this.state.clearTimer(sessionId);
+            const due = await this.validatePlanForDue(plan);
+            if (due)
+                await this.dispatchDueTimerPlan(sessionId, due);
         }
         catch (error) {
-            this.logWarn('retry_failed', { session_id: sessionId, error: describe(error) });
+            this.state.logWarn('retry_failed', { session_id: sessionId, error: describe(error) });
+        }
+    }
+    async pumpSerialQueue() {
+        this.pumpAgain = true;
+        while (this.pumpAgain && !this.closed) {
+            if (this.pumping) {
+                await this.pumping;
+                continue;
+            }
+            const active = this.drainSerialPump();
+            this.pumping = active;
+            await active;
+        }
+    }
+    async drainSerialPump() {
+        try {
+            while (this.pumpAgain && !this.closed) {
+                this.pumpAgain = false;
+                await this.runSerialPump();
+            }
+        }
+        catch (error) {
+            this.state.logWarn('serial_pump_failed', { error: describe(error) });
         }
         finally {
-            this.openingResumes.delete(sessionId);
+            this.pumping = undefined;
         }
+    }
+    async runSerialPump() {
+        while (!this.closed && !this.state.hasInFlightAutoResume()) {
+            const next = this.coordinator.shiftNextQueued();
+            if (!next)
+                break;
+            await this.executeSerialItem(next.sessionId, next.verifyQuotaFirst);
+        }
+    }
+    async executeSerialItem(sessionId, verifyQuotaFirst) {
+        if (this.closed ||
+            this.state.preparingSerial.has(sessionId) ||
+            this.state.firing.has(sessionId)) {
+            this.coordinator.clearPreparing(sessionId);
+            return;
+        }
+        this.state.preparingSerial.add(sessionId);
+        try {
+            await this.arriveSerial(sessionId, verifyQuotaFirst);
+        }
+        finally {
+            this.state.preparingSerial.delete(sessionId);
+            this.coordinator.clearPreparing(sessionId);
+        }
+    }
+    requiresQuotaVerification(plan, verifyQuotaFirst) {
+        return (verifyQuotaFirst ||
+            this.state.earlyResetSessions.has(plan.sessionId) ||
+            this.state.transientRecheckSessions.has(plan.sessionId) ||
+            isPersistedTransientRecheckPlan(plan));
+    }
+    canCommitSerialOpen(plan, epoch) {
+        return (this.isPlanStillActive(plan, epoch) && !this.coordinator.isHeldForConfirmation(plan.sessionId));
+    }
+    readPlan(sessionId) {
+        return this.state.readPlan(this.store, sessionId);
+    }
+    listPlans() {
+        return this.state.listPlans(this.store);
+    }
+    async recheckSyncSessionGuards(plan, session) {
+        if (!this.ports.enabled()) {
+            await this.evictSessionBestEffort(plan.sessionId, 'setting-disabled');
+            return false;
+        }
+        const postDrop = this.sessionGuardDropReason(plan, session);
+        if (postDrop) {
+            await this.evictSessionBestEffort(plan.sessionId, postDrop);
+            return false;
+        }
+        return true;
+    }
+    async prepareSerialOpen(plan, epoch, verifyQuotaFirst) {
+        const hadActiveReconcile = Boolean(this.reconciling);
+        let session = await this.guards(plan, epoch);
+        if (!session)
+            return false;
+        const mustVerify = this.requiresQuotaVerification(plan, verifyQuotaFirst);
+        if (!(await this.verifySerialQuotaIfNeeded(plan, epoch, mustVerify)))
+            return false;
+        const needGuardRecheck = mustVerify || hadActiveReconcile || Boolean(this.reconciling);
+        await this.waitForReconcile();
+        if (needGuardRecheck) {
+            session = await this.guards(plan, epoch);
+            if (!session)
+                return false;
+        }
+        if (!(await this.recheckSyncSessionGuards(plan, session)))
+            return false;
+        return this.canCommitSerialOpen(plan, epoch);
+    }
+    async arriveSerial(sessionId, verifyQuotaFirst) {
+        try {
+            const plan = this.readPlan(sessionId);
+            if (!plan)
+                return;
+            if (plan.resumeAtMs > this.ports.nowMs() && !this.state.earlyResetSessions.has(sessionId)) {
+                this.arm(plan, 'clock-behind');
+                return;
+            }
+            const epoch = this.state.sessionEpoch(sessionId);
+            if (!(await this.prepareSerialOpen(plan, epoch, verifyQuotaFirst)))
+                return;
+            if (!this.deletePlanBeforeOpen(plan, epoch))
+                return;
+            this.state.unpersistedPlans.delete(sessionId);
+            this.state.earlyResetSessions.delete(sessionId);
+            this.state.createdInThisProcess.delete(sessionId);
+            this.coordinator.markActive(sessionId);
+            const startedNotice = this.coordinator.consumeStartedNotice(sessionId);
+            this.state.clearTimer(sessionId);
+            this.state.logDelete(plan, 'fired');
+            this.emitStateChanged(startedNotice);
+            const opening = this.openContinuation(plan, epoch);
+            this.state.firing.set(sessionId, opening);
+            try {
+                await opening;
+            }
+            finally {
+                this.state.firing.delete(sessionId);
+            }
+            if (!this.state.hasInFlightAutoResume()) {
+                this.coordinator.clearActive(sessionId);
+            }
+        }
+        catch (error) {
+            this.coordinator.clearActive(sessionId);
+            this.state.logWarn('retry_failed', { session_id: sessionId, error: describe(error) });
+        }
+        finally {
+            this.state.openingResumes.delete(sessionId);
+        }
+    }
+    deletePlanBeforeOpen(plan, epoch) {
+        if (this.state.tryDeletePersisted(this.store, plan.sessionId, 'fire_delete_failed')) {
+            return true;
+        }
+        this.armFallbackTransientRecheck(plan, epoch);
+        this.emitStateChanged();
+        return false;
+    }
+    armFallbackTransientRecheck(plan, epoch) {
+        if (!this.isEpochActive(plan.sessionId, epoch))
+            return;
+        this.coordinator.removeSession(plan.sessionId, {
+            keepActive: this.state.hasInFlightTurnForSession(plan.sessionId),
+        });
+        this.arm(this.state.stageTransientFallback(plan), 'transient-quota-recheck');
+    }
+    async verifySerialQuotaIfNeeded(plan, epoch, verifyQuotaFirst) {
+        if (!verifyQuotaFirst)
+            return true;
+        const quota = await this.state.readQuota(plan.sessionId, plan.turnId, plan.modelName, {
+            bypassCache: true,
+        });
+        await this.waitForReconcile();
+        if (!this.canCommitSerialOpen(plan, epoch))
+            return false;
+        if (isQuotaWindowRestored(quota)) {
+            this.state.transientRecheckSessions.delete(plan.sessionId);
+            return true;
+        }
+        await this.reschedulePlanWithQuota(plan, epoch, quota);
+        await this.rescheduleQueuedRemainder({ modelName: plan.modelName, quota });
+        this.emitStateChanged();
+        return false;
+    }
+    async rescheduleQueuedRemainder(shared) {
+        const remaining = this.coordinator.drainRemainingQueued();
+        if (remaining.length === 0)
+            return;
+        for (const sessionId of remaining) {
+            this.state.transientRecheckSessions.add(sessionId);
+            this.state.rescheduling.add(sessionId);
+        }
+        try {
+            for (const sessionId of remaining) {
+                await this.rescheduleDrainedItem(sessionId, shared);
+            }
+        }
+        finally {
+            for (const sessionId of remaining) {
+                this.state.rescheduling.delete(sessionId);
+            }
+        }
+    }
+    async rescheduleDrainedItem(sessionId, shared) {
+        try {
+            const plan = this.readPlan(sessionId);
+            if (!plan)
+                return;
+            const epoch = this.state.sessionEpoch(sessionId);
+            try {
+                const quota = shared && shared.modelName === plan.modelName
+                    ? shared.quota
+                    : await this.state.readQuota(plan.sessionId, plan.turnId, plan.modelName, {
+                        bypassCache: true,
+                    });
+                await this.reschedulePlanWithQuota(plan, epoch, quota);
+            }
+            catch (error) {
+                this.state.logWarn('reschedule_item_failed', {
+                    session_id: sessionId,
+                    error: describe(error),
+                });
+                this.armFallbackTransientRecheck(plan, epoch);
+            }
+        }
+        finally {
+            this.state.rescheduling.delete(sessionId);
+        }
+    }
+    async reschedulePlanWithQuota(plan, epoch, quota) {
+        if (!this.isPlanStillActive(plan, epoch))
+            return;
+        const decision = decideQuotaResetResume(quota);
+        const now = this.ports.nowMs();
+        if (decision.kind === 'skip' && isTerminalRescheduleSkip(decision.reason)) {
+            try {
+                await this.forgetSession(plan.sessionId, 'continuation-rejected');
+                this.state.transientRecheckSessions.delete(plan.sessionId);
+            }
+            catch (error) {
+                this.state.logWarn('reschedule_delete_failed', {
+                    session_id: plan.sessionId,
+                    error: describe(error),
+                });
+                this.armFallbackTransientRecheck(plan, epoch);
+            }
+            return;
+        }
+        this.state.confirmedSessions.delete(plan.sessionId);
+        this.state.earlyResetSessions.delete(plan.sessionId);
+        this.coordinator.removeSession(plan.sessionId, {
+            keepActive: this.state.hasInFlightTurnForSession(plan.sessionId),
+        });
+        const isTransient = decision.kind === 'skip';
+        if (isTransient)
+            this.state.transientRecheckSessions.add(plan.sessionId);
+        else
+            this.state.transientRecheckSessions.delete(plan.sessionId);
+        const delayMs = isTransient
+            ? QUOTA_AUTO_RESUME_TRANSIENT_RECHECK_MS
+            : decision.delaySeconds * 1000 + arrivalJitterMs(this.ports.random ?? Math.random);
+        const updated = { ...plan, resumeAtMs: now + delayMs, updatedAtMs: now };
+        this.state.persistRescheduledPlan(this.store, plan, updated, isTransient);
+        this.arm(updated, isTransient ? 'transient-quota-recheck' : 'rescheduled-serial');
+    }
+    async quotaRestored(plan) {
+        return isQuotaWindowRestored(await this.state.readQuota(plan.sessionId, plan.turnId, plan.modelName, {
+            bypassCache: true,
+        }));
     }
     async openContinuation(plan, epoch) {
         const { sessionId } = plan;
-        this.openingResumes.set(sessionId, {
+        this.state.openingResumes.set(sessionId, {
             autoRetryCount: plan.autoRetryCount,
             sourceTurnId: plan.turnId,
         });
         const opened = await this.ports.continuation.open(sessionId);
-        // Settled already when the entry is gone; keeping it would never be cleared.
-        const stillOpening = this.openingResumes.delete(sessionId);
+        const stillOpening = this.state.openingResumes.delete(sessionId);
         if (!opened.accepted) {
-            this.logWarn('continuation_rejected', {
+            this.coordinator.clearActive(sessionId);
+            this.state.logWarn('continuation_rejected', {
                 session_id: sessionId,
                 turn_id: plan.turnId,
                 resume_at_ms: plan.resumeAtMs,
@@ -424,8 +919,9 @@ export class QuotaAutoResumeServiceImpl {
             return;
         }
         if (!this.isEpochActive(sessionId, epoch)) {
-            if (stillOpening && this.uninstalledSessions.has(sessionId)) {
-                this.orphanedTurns.set(turnKey({ sessionId, turnId: opened.turnId }), {
+            this.coordinator.clearActive(sessionId);
+            if (stillOpening && this.state.deactivatedSessions.has(sessionId)) {
+                this.state.orphanedTurns.set(turnKey({ sessionId, turnId: opened.turnId }), {
                     sessionId,
                     turnId: opened.turnId,
                 });
@@ -433,13 +929,13 @@ export class QuotaAutoResumeServiceImpl {
             return;
         }
         if (stillOpening) {
-            this.autoResumeTurns.set(turnKey({ sessionId, turnId: opened.turnId }), {
+            this.state.autoResumeTurns.set(turnKey({ sessionId, turnId: opened.turnId }), {
                 sessionId,
                 turnId: opened.turnId,
                 autoRetryCount: plan.autoRetryCount,
             });
         }
-        this.log('retried', {
+        this.state.log('retried', {
             session_id: sessionId,
             turn_id: opened.turnId,
             resume_at_ms: plan.resumeAtMs,
@@ -447,131 +943,70 @@ export class QuotaAutoResumeServiceImpl {
         });
     }
     async guards(plan, epoch) {
-        // The setting can be switched off after the timer was armed, and nothing
-        // watches it; the plan is only retired here, when it would have run.
         if (!this.ports.enabled()) {
-            await this.drop(plan.sessionId, 'setting-disabled');
-            return false;
+            await this.evictSessionBestEffort(plan.sessionId, 'setting-disabled');
+            return undefined;
         }
-        const session = await this.read(() => this.ports.sessions.get(plan.sessionId), undefined);
-        if (!session || session.archived) {
-            await this.drop(plan.sessionId, 'guard-session');
-            return false;
+        const session = await this.state.read(() => this.ports.sessions.get(plan.sessionId), undefined);
+        const sessionDrop = this.sessionGuardDropReason(plan, session);
+        if (!session || sessionDrop) {
+            await this.evictSessionBestEffort(plan.sessionId, sessionDrop ?? 'guard-session');
+            return undefined;
         }
-        // The model can change while the plan waits (a BYOK pick or an API key
-        // source); a continuation on it would spend the user's own credits.
-        if (session.modelName?.trim() !== plan.modelName ||
-            !this.ports.usesBuiltinAccountModel(plan.modelName)) {
-            await this.drop(plan.sessionId, 'guard-model');
-            return false;
-        }
-        const latestTurnId = await this.read(() => this.ports.sessions.latestTurnId(plan.sessionId), undefined);
+        this.coordinator.recordSessionMiniApp(plan.sessionId, session.miniAppPluginId);
+        if (!(await this.turnAndHistoryGuards(plan)))
+            return undefined;
+        if (!(await this.recheckSyncSessionGuards(plan, session)))
+            return undefined;
+        return this.isPlanStillActive(plan, epoch) ? session : undefined;
+    }
+    sessionGuardDropReason(plan, session) {
+        const canResumeMiniApp = session?.miniAppPluginId
+            ? !this.state.deactivatedSessions.has(plan.sessionId) &&
+                this.isMiniAppCurrentlyRunning(session.miniAppPluginId)
+            : true;
+        return evaluateSessionGuardDropReason(plan, session, {
+            canResumeMiniApp,
+            isBuiltinModel: this.ports.usesBuiltinAccountModel(plan.modelName),
+        });
+    }
+    async turnAndHistoryGuards(plan) {
+        const latestTurnId = await this.state.read(() => this.ports.sessions.latestTurnId(plan.sessionId), undefined);
         if (latestTurnId !== undefined && latestTurnId !== plan.turnId) {
-            await this.drop(plan.sessionId, 'guard-latest-turn');
+            await this.evictSessionBestEffort(plan.sessionId, 'guard-latest-turn');
             return false;
         }
-        const state = await this.read(() => this.ports.continuation.inspect(plan.sessionId), 'unavailable');
+        const state = await this.state.read(() => this.ports.continuation.inspect(plan.sessionId), 'unavailable');
         if (state !== 'available') {
-            await this.drop(plan.sessionId, 'guard-history');
+            await this.evictSessionBestEffort(plan.sessionId, 'guard-history');
             return false;
         }
-        return this.isPlanStillActive(plan, epoch);
+        return true;
     }
-    sessionEpoch(sessionId) {
-        return this.sessionEpochs.get(sessionId) ?? 0;
+    async hydrateMiniAppTags() {
+        for (const plan of this.listPlans()) {
+            const session = await this.state.read(() => this.ports.sessions.get(plan.sessionId), undefined);
+            if (session) {
+                this.coordinator.recordSessionMiniApp(plan.sessionId, session.miniAppPluginId);
+            }
+        }
     }
-    bumpSessionEpoch(sessionId) {
-        this.sessionEpochs.set(sessionId, this.sessionEpoch(sessionId) + 1);
-        if (this.openingResumes.has(sessionId)) {
-            this.ports.continuation.cancelOpening?.(sessionId);
+    emitStateChanged(startedNotice) {
+        if (this.closed || !this.ports.desktopHost || !this.ports.onStateChanged)
+            return;
+        try {
+            this.ports.onStateChanged(this.coordinator.toStateEvent(this.listPlans(), startedNotice));
+        }
+        catch {
+            // Event publication is best effort and must never alter a plan or Turn.
         }
     }
     isEpochActive(sessionId, epoch) {
-        return !this.closed && this.ports.enabled() && this.sessionEpoch(sessionId) === epoch;
+        return !this.closed && this.ports.enabled() && this.state.sessionEpoch(sessionId) === epoch;
     }
     isPlanStillActive(plan, epoch) {
         return (this.isEpochActive(plan.sessionId, epoch) &&
-            this.store.get(plan.sessionId)?.turnId === plan.turnId);
+            this.readPlan(plan.sessionId)?.turnId === plan.turnId);
     }
-    async drop(sessionId, reason) {
-        await this.forgetSession(sessionId, reason);
-    }
-    clearTimer(sessionId) {
-        const handle = this.timers.get(sessionId);
-        if (handle === undefined)
-            return;
-        this.timers.delete(sessionId);
-        (this.ports.timers ?? defaultTimers).clearTimeout(handle);
-    }
-    async readQuota(sessionId, turnId, modelName, options) {
-        const result = await this.read(() => options ? this.ports.quota.read(modelName, options) : this.ports.quota.read(modelName), {
-            status: 'unknown',
-            reason: 'quota-request-unavailable',
-        });
-        if (result.status !== 'available') {
-            this.logWarn('quota_unreadable', {
-                session_id: sessionId,
-                turn_id: turnId,
-                status: result.status,
-            });
-        }
-        return result;
-    }
-    /** Every dependency is read fail-safe: an unreadable answer never schedules a retry. */
-    async read(load, fallback) {
-        try {
-            return await load();
-        }
-        catch (error) {
-            this.logWarn('read_failed', { error: describe(error) });
-            return fallback;
-        }
-    }
-    skip(sessionId, turnId, reason, modelSource) {
-        this.log('skipped', {
-            session_id: sessionId,
-            turn_id: turnId,
-            reason,
-            ...(modelSource ? { model_source: modelSource } : {}),
-        });
-    }
-    logDelete(plan, reason) {
-        this.log('plan_deleted', {
-            session_id: plan.sessionId,
-            turn_id: plan.turnId,
-            resume_at_ms: plan.resumeAtMs,
-            reason,
-        });
-    }
-    log(event, fields) {
-        try {
-            this.ports.logger?.info({ event: `quota_auto_resume_${event}`, ...fields }, '[quota-auto-resume]');
-        }
-        catch {
-            // Diagnostics must never change a Turn outcome or a plan.
-        }
-    }
-    logWarn(event, fields) {
-        try {
-            this.ports.logger?.warn({ event: `quota_auto_resume_${event}`, ...fields }, '[quota-auto-resume]');
-        }
-        catch {
-            // Diagnostics must never change a Turn outcome or a plan.
-        }
-    }
-}
-/**
- * The random spread that keeps one account's Sessions from continuing in the
- * same millisecond: they share a 5h window, so they all read the same reset.
- * A misbehaving source must never push an arrival outside the window.
- */
-function arrivalJitterMs(random) {
-    const drawn = random();
-    if (!Number.isFinite(drawn) || drawn <= 0)
-        return 0;
-    return Math.min(Math.floor(drawn * QUOTA_AUTO_RESUME_JITTER_MAX_MS), QUOTA_AUTO_RESUME_JITTER_MAX_MS - 1);
-}
-function describe(error) {
-    return error instanceof Error ? error.message : String(error);
 }
 //# sourceMappingURL=service.js.map

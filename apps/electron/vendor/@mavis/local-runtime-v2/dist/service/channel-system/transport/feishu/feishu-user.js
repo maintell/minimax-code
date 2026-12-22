@@ -1,7 +1,7 @@
 /**
  * Migration copy (MR1) of v1 `channels/adapters/feishu/feishu-user.ts`.
  */
-const FEISHU_API_BASE = 'https://open.feishu.cn/open-apis';
+import { FEISHU_OPEN_API_BASE_URL } from './feishu-adapter-utils.js';
 export async function getFeishuUserDisplayName(input) {
     const id = input.openId.trim();
     if (!id)
@@ -10,7 +10,8 @@ export async function getFeishuUserDisplayName(input) {
     if (cached)
         return cached;
     const token = await input.ensureToken();
-    const url = new URL(`${FEISHU_API_BASE}/contact/v3/users/${encodeURIComponent(id)}`);
+    const apiBase = (input.apiBaseUrl ?? FEISHU_OPEN_API_BASE_URL).replace(/\/$/u, '');
+    const url = new URL(`${apiBase}/contact/v3/users/${encodeURIComponent(id)}`);
     url.searchParams.set('user_id_type', 'open_id');
     const response = await input.fetcher(url.toString(), {
         method: 'GET',

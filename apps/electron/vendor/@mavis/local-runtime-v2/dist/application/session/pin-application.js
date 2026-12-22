@@ -2,7 +2,7 @@ import { PinnedItemType, } from '@mavis/thrift-gen/generated/desktop-service/typ
 import { AppError } from '../errors.js';
 import { publishBestEffort } from '../events.js';
 import { toProjectDetail } from '../project/wire.js';
-import { readSessionAssignments, toSessionInfoView } from './wire.js';
+import { readSessionAssignments, toSessionInfoView, } from './wire.js';
 import { PinService, PinServiceError } from '../../service/pin/index.js';
 export class PinApplication {
     options;

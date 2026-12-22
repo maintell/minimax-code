@@ -75,6 +75,47 @@ const editingCommandScript = (commands) => `(() => {
   return true;
 })()`;
 /**
+ * In an unfocused `<webview>` guest (`!doc.hasFocus()`, because host focus
+ * stays on the MCode window), `DOM.focus` / `element.focus()` updates
+ * `activeElement` without firing `focus`, and host focus restoration after a
+ * pointer click blurs the guest input. Editors that gate keydown/paste on focus
+ * events (Monaco `TextAreaInput._isFocused`) drop shortcuts like Select-All
+ * unless woken before key/text delivery. Returns true when focus sits inside a
+ * code editor that handles Select-All itself.
+ */
+export let WAKE_GUEST_ACTIVE_FOCUS_SCRIPT = `(() => {
+  let doc = document;
+  let active = doc.activeElement;
+  for (let depth = 0; active && depth < 32; depth += 1) {
+    if (active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+      continue;
+    }
+    if (active.tagName !== 'IFRAME' && active.tagName !== 'FRAME') break;
+    let inner = null;
+    try { inner = active.contentDocument; } catch { inner = null; }
+    if (!inner || !inner.activeElement || inner.activeElement === inner.body) break;
+    doc = inner;
+    active = inner.activeElement;
+  }
+  const inCodeEditor = Boolean(
+    active &&
+      typeof active.closest === 'function' &&
+      active.closest('.monaco-editor, .cm-content, .CodeMirror'),
+  );
+  if (inCodeEditor && !doc.hasFocus()) {
+    const view = doc.defaultView || window;
+    const woken = view.__mavisGuestFocusWoken || (view.__mavisGuestFocusWoken = new WeakSet());
+    if (!woken.has(active)) {
+      woken.add(active);
+      active.addEventListener('blur', () => woken.delete(active), { once: true });
+      active.dispatchEvent(new view.FocusEvent('focus', { bubbles: false }));
+      active.dispatchEvent(new view.FocusEvent('focusin', { bubbles: true, composed: true }));
+    }
+  }
+  return inCodeEditor;
+})()`;
+/**
  * sendInputEvent reports no completion. The barrier sends an otherwise unused
  * key (F24) and waits until an isolated-world listener has seen it, which
  * proves the earlier input reached the page before anything reads it.
@@ -270,6 +311,8 @@ export async function sendGuestKeyboardCommand(webContents, sendCommand, attache
         if (!text)
             return {};
         throwIfAborted(signal);
+        await wakeUnfocusedGuestActiveElement(webContents);
+        throwIfAborted(signal);
         if (target.kind === 'guest') {
             await webContents.insertText(text);
             return {};
@@ -283,16 +326,28 @@ export async function sendGuestKeyboardCommand(webContents, sendCommand, attache
         return {};
     }
     throwIfAborted(signal);
+    const inCodeEditor = params.type === 'keyUp' ? false : await wakeUnfocusedGuestActiveElement(webContents);
+    throwIfAborted(signal);
     for (const event of cdpKeyEventToElectron(params))
         webContents.sendInputEvent(event);
     await inputBarrier(webContents);
-    const commands = editingCommands(params);
+    const commands = editingCommands(params).filter((command) => !(inCodeEditor && command === 'selectAll'));
     throwIfAborted(signal);
     if (commands.length > 0 && params.type !== 'keyUp')
         await webContents.executeJavaScriptInIsolatedWorld(BARRIER_WORLD_ID, [
             { code: editingCommandScript(commands) },
         ]);
     return {};
+}
+async function wakeUnfocusedGuestActiveElement(webContents) {
+    try {
+        return ((await webContents.executeJavaScriptInIsolatedWorld(BARRIER_WORLD_ID, [
+            { code: WAKE_GUEST_ACTIVE_FOCUS_SCRIPT },
+        ])) === true);
+    }
+    catch {
+        return false;
+    }
 }
 async function inputBarrier(webContents) {
     try {

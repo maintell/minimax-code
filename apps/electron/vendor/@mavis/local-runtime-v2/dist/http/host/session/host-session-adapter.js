@@ -15,6 +15,7 @@ function hostRemoteSessions(host) {
                 fetchImpl: host.fetchImpl,
             },
             ...(host.remoteSessionHost ? { host: host.remoteSessionHost } : {}),
+            ...(host.peerRuntimeHost ? { peerRuntimeHost: host.peerRuntimeHost } : {}),
         });
         remoteSessionReaders.set(host, reader);
     }

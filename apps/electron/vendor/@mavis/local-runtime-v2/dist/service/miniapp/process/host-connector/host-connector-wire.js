@@ -60,11 +60,12 @@ function isAgentShortMethod(method) {
         method === 'agent.session');
 }
 /**
- * Turn-following requests: no request timeout, streamed events, aborted on cutover. The short
+ * Turn-following requests: no request timeout, streamed events, ended on cutover (a
+ * `agent.sessionRun` only lets go of a turn already running in the user's session). The short
  * `agent.*` requests are drained and timed like a connector call.
  */
 function isAgentTurnMethod(method) {
-    return method === 'agent.run' || method === 'agent.answer';
+    return method === 'agent.run' || method === 'agent.answer' || method === 'agent.sessionRun';
 }
 /**
  * `agent.*` calls that only read the user's sessions. They change nothing, so losing one is

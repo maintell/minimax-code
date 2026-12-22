@@ -33,9 +33,28 @@ export function taskStateSnapshot(input) {
         readSnapshot: async () => {
             const [view, spaces] = await Promise.all([input.stateView.read(), input.worklines.list()]);
             const names = new Map(spaces.map((space) => [space.id, space.name]));
+            const deletedSpaceIds = input.worklines.deletedSpaceIds;
+            const deletedSpaceTaskIds = input.worklines.deletedSpaceTaskIds;
+            const isDeletedSpace = input.worklines.isDeletedSpace;
+            const isDeletedSpaceTask = input.worklines.isDeletedSpaceTask;
             // A view never loaded has no read time of its own.
             return {
-                lines: renderTaskSnapshot(view, names),
+                lines: renderTaskSnapshot(view, names, {
+                    ...(deletedSpaceIds
+                        ? { deletedSpaceIds: () => deletedSpaceIds.call(input.worklines) }
+                        : {}),
+                    ...(deletedSpaceTaskIds
+                        ? {
+                            deletedSpaceTaskIds: (spacesSet) => deletedSpaceTaskIds.call(input.worklines, spacesSet),
+                        }
+                        : {}),
+                    ...(isDeletedSpace
+                        ? { isDeletedSpace: (id) => isDeletedSpace.call(input.worklines, id) }
+                        : {}),
+                    ...(isDeletedSpaceTask
+                        ? { isDeletedSpaceTask: (id) => isDeletedSpaceTask.call(input.worklines, id) }
+                        : {}),
+                }),
                 cutoffAtMs: shown(view.asOfMs > 0 ? view.asOfMs : input.nowMs()),
             };
         },
@@ -166,22 +185,41 @@ async function applyLedgerDelta(service, input) {
         revisionChanged: result.revisionChanged,
     };
 }
+function toWorkingStateAddOperation(operation, sourceMessageId) {
+    return {
+        op: 'add',
+        kind: operation.kind,
+        scope: operation.scope,
+        text: operation.text,
+        ...(operation.replaces === undefined ? {} : { replaces: operation.replaces }),
+        ...(operation.supersedes === undefined ? {} : { supersedes: operation.supersedes }),
+        sourceMessageId,
+    };
+}
+function toWorkingStateUpdateOperation(service, operation, sourceMessageId) {
+    const target = activeEntry(service, operation.entryId);
+    if (!target) {
+        return { op: 'close', entryId: operation.entryId, reason: 'done', sourceMessageId };
+    }
+    return {
+        op: 'add',
+        kind: target.kind,
+        scope: operation.scope ?? target.scope,
+        text: operation.text,
+        ...(target.replaces === undefined ? {} : { replaces: target.replaces }),
+        ...(target.expiresAtMs === undefined ? {} : { expiresAtMs: target.expiresAtMs }),
+        supersedes: target.id,
+        sourceMessageId,
+    };
+}
 /**
  * An `update` replaces an active entry with a new one of the same kind, scope,
  * rejected way and expiry; the compactor only rewords it (13.2, 13.3).
  */
 function toWorkingStateOperation(service, operation) {
     const sourceMessageId = operation.sourceMessageId ?? '';
-    if (operation.op === 'add') {
-        return {
-            op: 'add',
-            kind: operation.kind,
-            scope: operation.scope,
-            text: operation.text,
-            ...(operation.replaces === undefined ? {} : { replaces: operation.replaces }),
-            sourceMessageId,
-        };
-    }
+    if (operation.op === 'add')
+        return toWorkingStateAddOperation(operation, sourceMessageId);
     if (operation.op === 'close') {
         return {
             op: 'close',
@@ -191,21 +229,7 @@ function toWorkingStateOperation(service, operation) {
             sourceMessageId,
         };
     }
-    const target = activeEntry(service, operation.entryId);
-    if (!target) {
-        // The ledger drops a close of an entry that is not active as `target-not-active`.
-        return { op: 'close', entryId: operation.entryId, reason: 'done', sourceMessageId };
-    }
-    return {
-        op: 'add',
-        kind: target.kind,
-        scope: target.scope,
-        text: operation.text,
-        ...(target.replaces === undefined ? {} : { replaces: target.replaces }),
-        ...(target.expiresAtMs === undefined ? {} : { expiresAtMs: target.expiresAtMs }),
-        supersedes: target.id,
-        sourceMessageId,
-    };
+    return toWorkingStateUpdateOperation(service, operation, sourceMessageId);
 }
 function activeEntry(service, id) {
     try {
@@ -228,7 +252,9 @@ export function spaceHighlights(input) {
                 input.assignments.list(BUNNY_AGENT_NAME, 10_000),
             ]);
             return spaces.map((space) => {
-                const open = tasks.filter((task) => task.worklineId === space.id && !task.assignment?.completion);
+                const open = tasks.filter((task) => task.worklineId === space.id &&
+                    !task.assignment?.completion &&
+                    task.state !== 'stopped');
                 const identity = {
                     ...spaceIdentity(space),
                     lastActiveAtMs: Math.max(space.updatedAt, ...open.map(taskActivityAtMs)),

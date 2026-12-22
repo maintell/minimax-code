@@ -1,5 +1,5 @@
 import { v1ContentSafetyAccountHoldOptions } from './host-account-hold.js';
-import { isBackgroundTelemetryDisabled, memoryV2OffConfigUpdates, resolveEffectivePtc, } from '@mavis/config';
+import { isBackgroundTelemetryDisabled, memoryV2OffConfigUpdates, parseSubagentConfig, resolveEffectivePtc, } from '@mavis/config';
 import { closeAgentDb } from '../../infra/legacy-db/agent-db.js';
 import { createLocalWorkspaceGitFacade, listFileTree, searchFiles, scanWorkspace, ManagedWorktreeService, } from '../../service/workspace/index.js';
 import { resolveTaskTarget } from '../../service/agent/index.js';
@@ -99,7 +99,12 @@ function buildBackgroundTaskCompatibility(api, notifications) {
         bindRuntimeOwner: (owner) => api.backgroundTaskService.bindRuntimeOwner(owner),
         bindNotificationReceipts: (receipts) => notifications.bind(receipts),
         recover: async (recoveredTurnIds) => {
-            await api.backgroundTaskService.reconcileStartupLostTasks({ recoveredTurnIds });
+            const lost = await api.backgroundTaskService.reconcileStartupLostTasks({ recoveredTurnIds });
+            for (const task of lost ?? []) {
+                if (task.metadata?.deliveryRequested === true) {
+                    api.backgroundTasks.scheduleDelivery(task.taskId);
+                }
+            }
             return api.backgroundTaskService.hasPendingStartupRecovery();
         },
         pollRecovery: () => api.backgroundTaskService.pollStartupLostTasks(),
@@ -500,9 +505,18 @@ function createPeripheralApplication(host, notifications, mergeRequests) {
                 await host.apiHost.updateConfig({ field: 'advisor.enabled', set: enabled });
                 return host.apiHost.configGetter().advisor?.enabled === true;
             },
+            getSubagentConcurrencyLimit: async () => parseSubagentConfig(host.apiHost.configGetter().subagent).maxConcurrentPerSession,
+            setSubagentConcurrencyLimit: async ({ limit }) => {
+                // The writer behind the Desktop subagent concurrency setting; live Turn admission reads the refreshed config.
+                await host.apiHost.updateConfig({
+                    field: 'subagent.maxConcurrentPerSession',
+                    set: limit,
+                });
+                return parseSubagentConfig(host.apiHost.configGetter().subagent).maxConcurrentPerSession;
+            },
         },
         backgroundTasks: {
-            list: async ({ ownerSessionId, statuses, kinds, undeliveredOnly, excludeDeliveryDeferred, limit, includeNotification, }) => {
+            list: async ({ ownerSessionId, statuses, kinds, undeliveredOnly, excludeDeliveryDeferred, limit, cursor, includeNotification, }) => {
                 const { items } = await host.apiHost.backgroundTaskService.list({
                     ownerSessionId,
                     ...(statuses ? { statuses: [...statuses] } : {}),
@@ -510,6 +524,7 @@ function createPeripheralApplication(host, notifications, mergeRequests) {
                     ...(undeliveredOnly !== undefined ? { undeliveredOnly } : {}),
                     ...(excludeDeliveryDeferred !== undefined ? { excludeDeliveryDeferred } : {}),
                     limit: Math.min(Math.max(1, limit ?? 50), 100),
+                    ...(cursor !== undefined ? { cursor } : {}),
                     orderBy: 'updated_at',
                     order: 'desc',
                 });

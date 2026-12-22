@@ -1,9 +1,9 @@
 import { combineAgentEventObservers, } from '../../service/turn-system/index.js';
 /**
  * Feeds the auto-resume owner from Turn facts: lifecycle events carry the
- * quota code and tell the owner the user came back, and the post-settlement
- * hook is the only place a plan may be recorded. The hook never rejects, so a
- * Turn outcome can never change because of it.
+ * quota code and tell the owner the user came back, the post-settlement hook
+ * is the only place a plan may be recorded, and abandon releases serial in-flight
+ * tracking if durable settlement gives up.
  */
 export function withQuotaAutoResumeProduct(product, observer) {
     const baseSettlement = product.turnSettlement;
@@ -15,7 +15,10 @@ export function withQuotaAutoResumeProduct(product, observer) {
                 await baseSettlement?.settle(input);
                 await observer.settlement.settle(input);
             },
-            ...(baseSettlement?.abandon ? { abandon: baseSettlement.abandon } : {}),
+            abandon: async (input) => {
+                await baseSettlement?.abandon?.(input);
+                await observer.settlement.abandon(input);
+            },
         },
     };
 }

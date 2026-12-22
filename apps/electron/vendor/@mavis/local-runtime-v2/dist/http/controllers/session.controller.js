@@ -7,6 +7,7 @@ export class SessionController extends SessionControllerBase {
     conversation;
     sessionActivity;
     remoteMessage;
+    genUi;
     constructor(options = {}) {
         super();
         if (options.applications)
@@ -19,6 +20,35 @@ export class SessionController extends SessionControllerBase {
             this.sessionActivity = options.sessionActivity;
         if (options.remoteMessage)
             this.remoteMessage = options.remoteMessage;
+        if (options.genUi)
+            this.genUi = options.genUi;
+    }
+    /**
+     * 上次发布记录只能由 Runtime 填写：先丢掉请求体里同名字段，再补上查到的记录。
+     * 带回模型的状态只保留会话里仍存在的 widget。
+     */
+    async withGenUiFacts(req) {
+        const { genUiPublishPrevious: _forged, ...clean } = req;
+        void _forged;
+        if (!this.genUi || !req.genUi)
+            return clean;
+        const { genUi: _original, ...rest } = clean;
+        void _original;
+        const genUi = await this.genUi.filterPresentStates(req.id, req.genUi);
+        const withStates = (genUi ? { ...rest, genUi } : rest);
+        if (!genUi?.publish)
+            return withStates;
+        return { ...withStates, ...(await this.genUi.admitPublish(req.id, genUi.publish)) };
+    }
+    async listGenUiWidgetStates(_ctx, req) {
+        if (!this.genUi)
+            throw new NotImplementedError('gen ui');
+        return this.genUi.listGenUiWidgetStates(req);
+    }
+    async setGenUiWidgetState(_ctx, req) {
+        if (!this.genUi)
+            throw new NotImplementedError('gen ui');
+        return this.genUi.setGenUiWidgetState(req);
     }
     async getSessionActivity(ctx, req) {
         if (!this.sessionActivity)
@@ -71,10 +101,14 @@ export class SessionController extends SessionControllerBase {
         return this.requireApplications().session.conversationMutation.getSessionRewindPreview(ctx, req);
     }
     async rewindSession(ctx, req) {
-        return this.requireApplications().session.conversationMutation.rewindSession(ctx, req);
+        const result = await this.requireApplications().session.conversationMutation.rewindSession(ctx, req);
+        await this.genUi?.cleanupAfterMutation(req.id, 'message.rewind');
+        return result;
     }
     async editSessionMessage(ctx, req) {
-        return this.requireApplications().session.conversationMutation.editSessionMessage(ctx, req);
+        const result = await this.requireApplications().session.conversationMutation.editSessionMessage(ctx, req);
+        await this.genUi?.cleanupAfterMutation(req.id, 'message.rewind');
+        return result;
     }
     async getSessionUsage(ctx, req) {
         return this.requireApplications().session.content.getSessionUsage(ctx, req);
@@ -86,7 +120,9 @@ export class SessionController extends SessionControllerBase {
         return this.requireApplications().session.diff.getSessionDiff(ctx, req);
     }
     async deleteSession(ctx, req) {
-        return this.requireApplications().session.lifecycle.deleteSession(ctx, req);
+        const result = await this.requireApplications().session.lifecycle.deleteSession(ctx, req);
+        await this.genUi?.cleanupAfterMutation(req.id, 'session.deleted');
+        return result;
     }
     async archiveSession(ctx, req) {
         return this.requireApplications().session.lifecycle.archiveSession(ctx, req);
@@ -133,7 +169,7 @@ export class SessionController extends SessionControllerBase {
         return this.requireApplications().queue.getQueueItem(ctx, req);
     }
     async enqueueMessage(ctx, req) {
-        return this.requireConversation().enqueueMessage(ctx, req);
+        return this.requireConversation().enqueueMessage(ctx, await this.withGenUiFacts(req));
     }
     async updateQueueItem(ctx, req) {
         return this.requireApplications().queue.updateQueueItem(ctx, req);
@@ -230,7 +266,7 @@ export class SessionController extends SessionControllerBase {
         return this.cronDelivery.deliver({ cronId, runId, sessionId, text: req.text });
     }
     async sendMessage(ctx, req) {
-        return this.requireConversation().sendMessage(ctx, req);
+        return this.requireConversation().sendMessage(ctx, await this.withGenUiFacts(req));
     }
     async resumeSession(ctx, req) {
         return this.requireConversation().resumeSession(ctx, req);

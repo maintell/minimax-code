@@ -24,7 +24,9 @@ export function toDiscoveredModel(model) {
         ...(model.displayName ? { displayName: model.displayName } : {}),
         ...(model.contextWindow !== undefined ? { contextLimit: model.contextWindow } : {}),
         ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens } : {}),
-        ...(model.reasoningEfforts?.length ? { effortOptions: [...model.reasoningEfforts] } : {}),
+        // An empty list means the upstream declared "no thinking"; only an absent
+        // declaration omits the field, so the form can tell the two apart.
+        ...(model.reasoningEfforts !== undefined ? { effortOptions: [...model.reasoningEfforts] } : {}),
         ...(model.input?.length ? { modalities: { input: [...model.input], output: ['text'] } } : {}),
     };
 }

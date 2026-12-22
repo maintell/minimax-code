@@ -20,7 +20,11 @@ export function parseSessionWindowTarget(value) {
     if (!isSessionWindowSessionId(candidate.sessionId)) {
         return null;
     }
-    return { source: 'local', sessionId: candidate.sessionId };
+    return {
+        source: 'local',
+        sessionId: candidate.sessionId,
+        ...(candidate.bunnyMain === true ? { bunnyMain: true } : {}),
+    };
 }
 /** Default number of Session windows open at the same time (`DesktopConfig.sessionWindowLimit`). */
 export let DEFAULT_SESSION_WINDOW_LIMIT = 5;

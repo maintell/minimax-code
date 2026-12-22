@@ -207,6 +207,7 @@ function isQuoted(value) {
 }
 function validMessageOptionals(value) {
     return (optionalBoolean(value.hideUserMessage) &&
+        (value.genUi === undefined || record(value.genUi)) &&
         optionalBoolean(value.remoteControl) &&
         [value.displayContent, value.queueItemId, value.source, value.clientIntent].every(optionalString));
 }

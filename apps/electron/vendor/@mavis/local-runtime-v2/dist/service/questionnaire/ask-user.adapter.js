@@ -41,6 +41,7 @@ async function beginLocalAskUserQuestionnaire(host, toolCtx, toolInput, signal) 
     }
     const policy = await decideQuestionnaireResponseMode(ctx, {
         sessionId: toolCtx.sessionId,
+        agentName: toolCtx.agentName,
         toolInput,
         fromMiniAppSession: toolCtx.askUserMiniAppSession === true,
         planActive: toolCtx.askUserPlanActive === true,

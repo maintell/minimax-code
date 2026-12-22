@@ -8,6 +8,7 @@ import { resolveLocalRuntimeDataDir } from "../modules/local-runtime/data-dir";
 import logger from "../utils/logger";
 import { getMainWindow } from "../windows/mainWindow";
 import { isSessionWindow } from "../windows/sessionWindowIdentity";
+import { setMacWindowButtonVisibility } from "../windows/window-button-visibility";
 /**
  * Window controls act on the calling window when it is an independent Session
  * window; every other caller keeps the historical main-window behavior.
@@ -17,6 +18,23 @@ function controlTarget(event) {
     if (sender && !sender.isDestroyed() && isSessionWindow(sender))
         return sender;
     return getMainWindow();
+}
+/**
+ * Traffic-light visibility belongs strictly to the calling product window
+ * (main window or an independent Session window), never falling back to the
+ * main window from another surface such as Mini Chat or a subframe.
+ */
+function macWindowButtonTarget(event) {
+    if (!event.sender)
+        return null;
+    if (event.senderFrame && event.senderFrame !== event.sender.mainFrame)
+        return null;
+    const sender = BrowserWindow.fromWebContents(event.sender);
+    if (!sender || sender.isDestroyed())
+        return null;
+    if (sender === getMainWindow() || isSessionWindow(sender))
+        return sender;
+    return null;
 }
 function getExternalUrlLogContext(url) {
     try {
@@ -66,6 +84,14 @@ export function setupWindowIPC() {
     ipcMain.handle(IPC_CHANNELS.WINDOW_IS_FULL_SCREEN, (event) => {
         const mainWindow = controlTarget(event);
         return mainWindow?.isFullScreen();
+    });
+    ipcMain.handle(IPC_CHANNELS.WINDOW_SET_BUTTON_VISIBILITY, (event, visible) => {
+        if (typeof visible !== 'boolean')
+            return;
+        const target = macWindowButtonTarget(event);
+        if (!target)
+            return;
+        setMacWindowButtonVisibility(target, visible);
     });
     ipcMain.handle(IPC_CHANNELS.OPEN_EXTERNAL, async (_, url) => {
         try {

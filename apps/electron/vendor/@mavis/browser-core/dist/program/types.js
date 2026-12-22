@@ -15,6 +15,7 @@ const ELEMENT_STATES = {
 };
 const READ_KINDS = {
     text: true,
+    textContent: true,
     innerText: true,
     value: true,
     selectedText: true,
@@ -27,6 +28,7 @@ const READ_KINDS = {
 };
 const FIELD_KINDS = {
     text: true,
+    textContent: true,
     innerText: true,
     value: true,
     checked: true,
@@ -257,6 +259,7 @@ export function parseProgramOp(raw) {
         case 'hover':
         case 'check':
         case 'uncheck':
+        case 'scrollIntoView':
             return { ...base, op: raw.op, target: parseLocator(raw.target) };
         case 'fill':
             return {
@@ -549,27 +552,142 @@ function quoteMatch(value) {
 export function describeProgramLocator(locator) {
     return describeChain(locator.chain).slice(0, 200);
 }
+/**
+ * Executable guest-library expression (`page.<steps>`) for `locator`, or
+ * `undefined` when any literal would have to be truncated or the expression is
+ * too long to suggest reliably in an error hint.
+ */
+export function formatProgramLocatorExpression(locator) {
+    const formatted = formatExecutableChain(locator.chain, 'page');
+    return formatted && formatted.length < 200 ? formatted : undefined;
+}
+function quoteExactMatch(value) {
+    if (typeof value === 'string') {
+        return value.length <= 120 ? JSON.stringify(value) : undefined;
+    }
+    if (value.regex.length > 120)
+        return undefined;
+    try {
+        return new RegExp(value.regex, value.flags ?? '').toString();
+    }
+    catch {
+        return undefined;
+    }
+}
+function formatExecutableChain(chain, root) {
+    let expr = root;
+    for (const step of chain) {
+        const next = formatExecutableStep(step, expr);
+        if (!next)
+            return undefined;
+        expr = step.by === 'or' ? next : `${expr}.${next}`;
+    }
+    return expr === root ? undefined : expr;
+}
+function formatExecutableStep(step, prefix) {
+    const exactOpt = 'exact' in step && step.exact === true ? ', { exact: true }' : '';
+    switch (step.by) {
+        case 'role': {
+            const opts = [];
+            if (step.name !== undefined) {
+                const quoted = quoteExactMatch(step.name);
+                if (!quoted)
+                    return undefined;
+                opts.push(`name: ${quoted}`);
+            }
+            if (step.exact === true)
+                opts.push('exact: true');
+            return `getByRole(${JSON.stringify(step.role)}${opts.length > 0 ? `, { ${opts.join(', ')} }` : ''})`;
+        }
+        case 'text':
+        case 'label':
+        case 'placeholder': {
+            const quoted = quoteExactMatch(step.value);
+            if (!quoted)
+                return undefined;
+            const method = step.by === 'text' ? 'getByText' : step.by === 'label' ? 'getByLabel' : 'getByPlaceholder';
+            return `${method}(${quoted}${exactOpt})`;
+        }
+        case 'css':
+            return step.selector.length <= 120 ? `locator(${JSON.stringify(step.selector)})` : undefined;
+        case 'ref':
+            return `ref(${JSON.stringify(step.ref)})`;
+        case 'nth':
+            return step.index === 0 ? 'first()' : step.index === -1 ? 'last()' : `nth(${step.index})`;
+        case 'filter': {
+            const opts = [];
+            if (step.hasText !== undefined) {
+                const quoted = quoteExactMatch(step.hasText);
+                if (!quoted)
+                    return undefined;
+                opts.push(`hasText: ${quoted}`);
+            }
+            if (step.hasNotText !== undefined) {
+                const quoted = quoteExactMatch(step.hasNotText);
+                if (!quoted)
+                    return undefined;
+                opts.push(`hasNotText: ${quoted}`);
+            }
+            if (step.visible !== undefined)
+                opts.push(`visible: ${String(step.visible)}`);
+            return opts.length > 0 ? `filter({ ${opts.join(', ')} })` : undefined;
+        }
+        case 'or': {
+            const branches = [];
+            for (const branch of step.chains) {
+                const formatted = formatExecutableChain(branch, prefix);
+                if (!formatted)
+                    return undefined;
+                branches.push(formatted);
+            }
+            const [first, ...rest] = branches;
+            return first && rest.length > 0
+                ? rest.reduce((acc, item) => `${acc}.or(${item})`, first)
+                : undefined;
+        }
+        default:
+            return undefined;
+    }
+}
 function describeChain(chain) {
     return chain
         .map((step, index) => {
         const dot = index === 0 ? '' : '.';
+        // exact is shown: it is often why nothing matched ("Create blank project"
+        // against the link's whole name "Create blank project Create a blank…").
+        const exact = 'exact' in step && step.exact === true ? ', { exact: true }' : '';
         switch (step.by) {
             case 'role':
-                return `${dot}getByRole(${JSON.stringify(step.role)}${step.name === undefined ? '' : `, ${quoteMatch(step.name)}`})`;
+                return `${dot}getByRole(${JSON.stringify(step.role)}${step.name === undefined
+                    ? ''
+                    : exact
+                        ? `, { name: ${quoteMatch(step.name)}, exact: true }`
+                        : `, ${quoteMatch(step.name)}`})`;
             case 'text':
-                return `${dot}getByText(${quoteMatch(step.value)})`;
+                return `${dot}getByText(${quoteMatch(step.value)}${exact})`;
             case 'label':
-                return `${dot}getByLabel(${quoteMatch(step.value)})`;
+                return `${dot}getByLabel(${quoteMatch(step.value)}${exact})`;
             case 'placeholder':
-                return `${dot}getByPlaceholder(${quoteMatch(step.value)})`;
+                return `${dot}getByPlaceholder(${quoteMatch(step.value)}${exact})`;
             case 'css':
                 return `${dot}locator(${JSON.stringify(step.selector.slice(0, 120))})`;
             case 'ref':
                 return `${dot}ref(${JSON.stringify(step.ref)})`;
             case 'nth':
                 return `${dot}nth(${step.index})`;
-            case 'filter':
-                return `${dot}filter(${step.hasText === undefined ? '' : quoteMatch(step.hasText)})`;
+            case 'filter': {
+                if (step.hasNotText === undefined && step.visible === undefined) {
+                    return `${dot}filter(${step.hasText === undefined ? '' : quoteMatch(step.hasText)})`;
+                }
+                const options = [
+                    ...(step.hasText === undefined ? [] : [`hasText: ${quoteMatch(step.hasText)}`]),
+                    ...(step.hasNotText === undefined
+                        ? []
+                        : [`hasNotText: ${quoteMatch(step.hasNotText)}`]),
+                    ...(step.visible === undefined ? [] : [`visible: ${String(step.visible)}`]),
+                ];
+                return `${dot}filter({ ${options.join(', ')} })`;
+            }
             case 'or':
                 return `${dot}or(${step.chains.map(describeChain).join(', ')})`;
             default:

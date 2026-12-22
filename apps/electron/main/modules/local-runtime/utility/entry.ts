@@ -37,6 +37,7 @@ import { UtilityDiagnosticsBrokerClient } from "./diagnostics-broker";
 import { UtilityAuthRecoveryBrokerClient } from "./auth-recovery-broker";
 import { UtilityNetworkProbeBrokerClient } from "./network-probe-broker";
 import { UtilityRemoteSessionBrokerClient } from "./remote-session-broker";
+import { UtilitySshPeerBrokerClient } from "./ssh-peer-broker";
 import { UtilityMiniAppBrokerServer } from "./miniapp-broker";
 import { UtilityMiniAppSurfaceClient } from "./miniapp-surface-broker";
 import { UtilityMiniAppToolBroker } from "./miniapp-tool-broker";
@@ -254,6 +255,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
     let runawayGuardConfig = init.runawayGuardConfig ?? {};
     let accountHoldPolicy = init.accountHoldPolicy ?? {};
     let promptSuggestionPolicy = init.promptSuggestionPolicy ?? {};
+    let genUiPolicy = init.genUiPolicy ?? {};
     let advisorPolicy = init.advisorPolicy ?? {};
     // No policy from main yet: Runtime's config boundary holds the missing policy of the package it
     // resolves as, so inside, public prod and `productionParity` fail closed.
@@ -333,6 +335,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         getRunawayGuardConfig: () => runawayGuardConfig,
         getAccountHoldPolicy: () => accountHoldPolicy,
         getPromptSuggestionPolicy: () => promptSuggestionPolicy,
+        getGenUiPolicy: () => genUiPolicy,
         getAdvisorPolicy: () => advisorPolicy,
         ...electronDeviceOnlineOption(),
         ...(brokers.networkProbe
@@ -445,6 +448,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
             }
             : {}),
         remoteSessionHost: brokers.remoteSession.host,
+        peerRuntimeHost: brokers.sshPeer.host,
         enableLiveMcp: true,
         ...(wechatRuntimeSdk ? { wechatRuntimeSdk } : {}),
     });
@@ -529,6 +533,9 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
         setPromptSuggestionPolicy: (policy) => {
             promptSuggestionPolicy = policy;
         },
+        setGenUiPolicy: (policy) => {
+            genUiPolicy = policy;
+        },
         setAdvisorPolicy: (policy) => {
             advisorPolicy = policy;
         },
@@ -555,6 +562,7 @@ async function prepareRuntimeWithProxyFetch(init, brokers, proxyFetch, transferr
             brokers.pluginAppearance.close();
             brokers.diagnostics.close();
             brokers.remoteSession.close();
+            brokers.sshPeer.close();
             brokers.miniApp.close();
             brokers.miniAppSurface.close();
             brokers.miniAppTool.close();
@@ -652,6 +660,9 @@ if (parentPort) {
     const remoteSession = new UtilityRemoteSessionBrokerClient({
         postMessage: (message) => parentPort.postMessage(message),
     });
+    const sshPeer = new UtilitySshPeerBrokerClient({
+        postMessage: (message) => parentPort.postMessage(message),
+    });
     startLocalRuntimeUtilityServer({
         parentPort,
         prepareRuntime: async (init, ports) => {
@@ -667,6 +678,7 @@ if (parentPort) {
                 diagnostics,
                 computerUse,
                 remoteSession,
+                sshPeer,
                 reportSkillRegistryDiagnostic: (event) => {
                     try {
                         const message = {
@@ -739,6 +751,7 @@ if (parentPort) {
                 },
             };
         },
+        onSshPeerPortConnect: (message, port) => sshPeer.handleConnectPort(message, port),
         handleMainMessage: (message) => storageCleanup.handleMessage(message) ||
             auth.handleMessage(message) ||
             networkProbe.handleMessage(message) ||
@@ -749,6 +762,7 @@ if (parentPort) {
             diagnostics.handleMessage(message) ||
             computerUse.handleMessage(message) ||
             remoteSession.handleMessage(message) ||
+            sshPeer.handleMessage(message) ||
             miniApp.handleMessage(message) ||
             miniAppSurface.handleMessage(message) ||
             miniAppTool.handleMessage(message) ||

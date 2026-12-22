@@ -22615,7 +22615,7 @@ var {
 // src/build-info.ts
 var BUILD_ENV = "prod";
 var BEDROCK_LANE = "";
-var PACKAGE_VERSION = "0.0.6";
+var PACKAGE_VERSION = "0.0.8";
 
 // src/config.ts
 import { homedir } from "node:os";
@@ -22655,8 +22655,8 @@ var ENV_PROFILES = {
       en: "https://account.minimax.io"
     },
     apiBaseUrls: {
-      cn: "https://agent.minimax.cn",
-      en: "https://agent.minimax.io"
+      cn: "https://code.minimax.cn",
+      en: "https://code.minimax.io"
     },
     clientId: "mcode_tool",
     scope: "agent.mcp.matrix agent.mcp.app",
@@ -22951,7 +22951,7 @@ async function postApiJson(config, path2, body, provider, options) {
   if (config.authProviderMode !== provider.mode) {
     throw new Error("Auth provider mode does not match configuration.");
   }
-  const url = `${config.apiBaseUrl}${path2}`;
+  const url = withClientPlatform(`${config.apiBaseUrl}${path2}`, config);
   const logUrl = safeLogUrl(url);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const auth = await resolveRequestAuth(provider);
@@ -23061,6 +23061,24 @@ async function resolveRequestAuth(provider) {
     accessToken: lease.accessToken,
     generation: lease.generation
   };
+}
+function clientPlatformFor(config, env = process.env) {
+  if (config.authProviderMode !== "sandbox-egress") {
+    return "desktop";
+  }
+  const platform = (env.MCODE_CLIENT_PLATFORM ?? "").trim().toLowerCase();
+  return platform === "desktop" || platform === "web" || platform === "app" ? platform : void 0;
+}
+function withClientPlatform(url, config) {
+  const client = clientPlatformFor(config);
+  if (!client) return url;
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set("client", client);
+    return parsed.toString();
+  } catch {
+    return url;
+  }
 }
 function safeLogUrl(value) {
   try {

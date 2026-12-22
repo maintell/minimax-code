@@ -1,20 +1,48 @@
+const locations = new WeakMap();
+export function islandLocation(found) {
+    return locations.get(found);
+}
+export function relocateIslandNode(found, tree) {
+    const location = locations.get(found);
+    if (location === undefined || found.node.type === 'host')
+        return undefined;
+    const { type, key } = found.node;
+    const candidates = findNodes(tree, { type, ...(key === undefined ? {} : { key }) });
+    const samePath = candidates.find((candidate) => Array.isArray(candidate.path) &&
+        candidate.path.length === location.innerPath.length &&
+        candidate.path.every((part, index) => part === location.innerPath[index]));
+    return samePath ?? (key === undefined ? undefined : candidates[0]);
+}
 /** Depth-first, document order. */
-export function findNodes(tree, query) {
+export function findNodes(tree, query, islandTree) {
     const found = [];
-    const visit = (node, path) => {
+    const visit = (node, path, island) => {
         if (typeof node === 'string')
             return;
-        if (matches(node, query))
-            found.push({ node, path });
+        if (matches(node, query)) {
+            const result = { node, path: island ? `${island.prefix}${pathString(path)}` : path };
+            if (island)
+                locations.set(result, { island: island.node, innerPath: path });
+            found.push(result);
+        }
         if (node.type === 'host')
             return;
-        (node.children ?? []).forEach((child, index) => visit(child, [...path, index]));
+        if (node.type === 'Island' && islandTree && !island) {
+            visitTree(islandTree(node), (child, innerPath) => visit(child, innerPath, { node, prefix: `${pathString(path)}/@island` }));
+        }
+        (node.children ?? []).forEach((child, index) => visit(child, [...path, index], island));
     };
+    visitTree(tree, visit);
+    return found;
+}
+function pathString(path) {
+    return path.length === 0 ? '' : `/${path.join('/')}`;
+}
+function visitTree(tree, visit) {
     if (isNodeList(tree))
         tree.forEach((node, index) => visit(node, [index]));
     else
         visit(tree, []);
-    return found;
 }
 function isNodeList(tree) {
     return Array.isArray(tree);

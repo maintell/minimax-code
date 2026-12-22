@@ -23,6 +23,14 @@ const ROWS_MAX_FIELD_NAME = 100;
 const ROWS_MAX_FIELD_SPEC = 1_000;
 /** Same page budget as `all: true` and editable pages, below the 64 KiB compact result cap. */
 export const ROWS_PAGE_BYTES = 56 * 1024;
+/**
+ * The page budget of a list read (kind "rows", `all: true`) and the default length of a single
+ * dom read when the caller asks for compact pages (`__compactPage`: the model's single-step query,
+ * not a program) and sets no limit (maxChars for a single dom read). The bench's single-step
+ * queries averaged 2.9k characters against 1.0k for the old evaluate reads, with rows and dom
+ * pages up to 33k; a page past this budget ends with its exact continuation.
+ */
+export const COMPACT_QUERY_PAGE_BYTES = 4 * 1024;
 /** Rows a first page spills into `fullOutputPath` when it cannot hold them all. */
 export const ROWS_FILE_MAX_ROWS = 5_000;
 /**
@@ -74,12 +82,15 @@ export function parseRowsRequest(input) {
             input: Object.fromEntries(specs),
         };
     }
+    const compactDefault = input.__compactPage === true && input.limit === undefined;
     return {
         selector,
         ...(fields ? { fields } : {}),
         offset: Math.max(0, Math.floor(asNumber(input.offset, 0))),
         limit: Math.max(1, Math.min(ROWS_MAX_LIMIT, Math.floor(asNumber(input.limit, ROWS_DEFAULT_LIMIT)))),
         maxChars: Math.max(1, Math.min(ROWS_MAX_CELL_CHARS, Math.floor(asNumber(input.maxChars, ROWS_DEFAULT_CELL_CHARS)))),
+        pageBytes: compactDefault ? COMPACT_QUERY_PAGE_BYTES : ROWS_PAGE_BYTES,
+        compactDefault,
     };
 }
 /**
@@ -205,12 +216,12 @@ function shapeRows(request, read, count) {
     }));
     return { rows, truncatedCells };
 }
-/** One page of rows trimmed to `ROWS_PAGE_BYTES`, with an exact continuation when more remain. */
+/** One page of rows trimmed to the request's page budget, with an exact continuation when more remain. */
 export function rowsPage(request, read) {
     const { selector, offset, limit, maxChars } = request;
     let count = read.rows.length;
     let shaped = shapeRows(request, read, count);
-    while (count > 1 && byteLength(shaped) > ROWS_PAGE_BYTES) {
+    while (count > 1 && byteLength(shaped) > request.pageBytes) {
         count -= 1;
         shaped = shapeRows(request, read, count);
     }
@@ -238,7 +249,7 @@ export function rowsPage(request, read) {
                         selector,
                         ...(request.fields ? { fields: request.fields.input } : {}),
                         offset: end,
-                        limit,
+                        ...(request.compactDefault ? {} : { limit }),
                         maxChars,
                     },
                 },

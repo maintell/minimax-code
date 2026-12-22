@@ -1,6 +1,6 @@
 import { listInternalDefaultRootIds } from '../../shared/internal-default-roots.js';
 import { projectListActivityExpression } from '../repo/activity.js';
-import { and, asc, desc, eq, getTableColumns, gt, inArray, lte, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, exists as sqlExists, getTableColumns, inArray, lte, sql, } from 'drizzle-orm';
 import { projectListPositionExpression } from '../../shared/project-list-position.js';
 import { sessions as s } from '../../../../infra/db/schema/sessions.js';
 import { DEFAULT_PROJECT_ORDER_INDEX, projects as p, } from '../../../../infra/db/schema/projects.js';
@@ -47,33 +47,29 @@ export class SidebarQueryService {
         const cursorKind = projectCursorKind(q.projectOrder);
         const last = readCursor(input.cursor, q, cursorKind);
         return this.db.transaction((tx) => {
-            const count = tx.$count(s, and(eq(s.projectId, p.projectId), sidebarPredicate(q)));
+            const matchingSessionPredicate = and(eq(s.projectId, p.projectId), sidebarPredicate(q));
+            const count = tx.$count(s, matchingSessionPredicate);
+            const hasMatchingSession = sqlExists(tx
+                .select({ one: sql `1` })
+                .from(s)
+                .where(matchingSessionPredicate)
+                .limit(1));
             // Preview/count still exclude pinned sessions through sidebarPredicate.
             const isListedProject = listedProjectPredicate(tx, {
                 internalRootIds: q.internalRootIds,
                 query: q,
             });
-            const counts = tx
-                .select({ projectId: s.projectId, total: sql `count(*)`.as('total') })
-                .from(s)
-                .innerJoin(p, eq(p.projectId, s.projectId))
-                .where(sidebarPredicate(q))
-                .groupBy(s.projectId)
-                .as('sidebar_project_counts');
-            const rows = tx
-                .select({
-                project: { ...getTableColumns(p), latestActivityAtMs: projectListActivityExpression },
-                matchedCount: sql `coalesce(${counts.total}, 0)`,
-                // The cursor carries the same values the page is ordered by.
+            const rows = selectProjectPageRows(tx, {
+                q,
+                hasFilters,
+                limit,
+                last,
                 listOrderIndex,
                 listPosition,
-            })
-                .from(p)
-                .leftJoin(counts, eq(counts.projectId, p.projectId))
-                .where(and(sidebarProjectPredicate(q), hasFilters ? gt(counts.total, 0) : isListedProject, tupleAfter([sql `${p.pinned}`, listOrderIndex, listPosition, sql `${p.projectId}`], last, [true, false, true, false])))
-                .orderBy(desc(p.pinned), asc(listOrderIndex), desc(listPosition), asc(p.projectId))
-                .limit(limit + 1)
-                .all();
+                count,
+                hasMatchingSession,
+                isListedProject,
+            });
             const page = rows.slice(0, limit);
             // Resolve selection by session ID, not by the current project page. Only the
             // first page may carry an extra group; later pages retain ordinary boundaries.
@@ -114,7 +110,7 @@ export class SidebarQueryService {
                     matchedCount: count,
                 })
                     .from(p)
-                    .where(and(eq(p.projectKind, 'default'), sidebarProjectPredicate(q), hasFilters ? gt(count, 0) : isListedProject))
+                    .where(and(eq(p.projectKind, 'default'), sidebarProjectPredicate(q), hasFilters ? hasMatchingSession : isListedProject))
                     .get();
             })();
             const extraRows = [defaultProject, selectedProject].filter((row) => row !== undefined);
@@ -264,6 +260,27 @@ export class SidebarQueryService {
         }
         return entry(row, q);
     }
+}
+function selectProjectPageRows(tx, options) {
+    const { q, hasFilters, limit, last, listOrderIndex, listPosition, count, hasMatchingSession, isListedProject, } = options;
+    return tx
+        .select({
+        project: { ...getTableColumns(p), latestActivityAtMs: projectListActivityExpression },
+        matchedCount: count,
+        // The cursor carries the same values the page is ordered by.
+        listOrderIndex,
+        listPosition,
+    })
+        .from(p)
+        .where(and(sidebarProjectPredicate(q), hasFilters ? hasMatchingSession : isListedProject, tupleAfter([sql `${p.pinned}`, listOrderIndex, listPosition, sql `${p.projectId}`], last, [
+        true,
+        false,
+        true,
+        false,
+    ])))
+        .orderBy(desc(p.pinned), asc(listOrderIndex), desc(listPosition), asc(p.projectId))
+        .limit(limit + 1)
+        .all();
 }
 function cursor(q, kind, last, projectId) {
     return encodeObject({

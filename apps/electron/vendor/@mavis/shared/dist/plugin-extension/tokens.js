@@ -14,6 +14,8 @@ export const TONE_TOKENS = [
     'success',
     'warning',
 ];
+export const DIMENSION_MAX = 4096;
+export const Z_INDEX_MAX = 20;
 export function isHexColor(value) {
     return (typeof value === 'string' &&
         /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value));
@@ -24,12 +26,46 @@ export function isColorValue(value) {
 export function isPercentWidth(value) {
     return typeof value === 'string' && /^(?:100|[1-9]\d?)%$/.test(value);
 }
+export function isSignedPercent(value) {
+    return typeof value === 'string' && /^(?:0|-?(?:100|[1-9]\d?))%$/.test(value);
+}
+export function isDimensionValue(value) {
+    return ((typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= DIMENSION_MAX) ||
+        isPercentWidth(value));
+}
+export function isOffsetValue(value) {
+    return ((typeof value === 'number' &&
+        Number.isFinite(value) &&
+        value >= -DIMENSION_MAX &&
+        value <= DIMENSION_MAX) ||
+        isSignedPercent(value));
+}
+export function isOpacityValue(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+export const DISPLAY_VALUES = ['flex', 'none'];
+export const VISIBILITY_VALUES = [
+    'visible',
+    'hidden',
+];
+export const POSITION_VALUES = ['relative', 'absolute'];
+export const ALIGN_SELF_VALUES = [
+    'auto',
+    'start',
+    'center',
+    'end',
+    'stretch',
+];
+export const PORTAL_TARGETS = ['site'];
+export function isPortalValue(value) {
+    return typeof value === 'boolean' || value === 'site';
+}
 export const RADIUS_TOKENS = ['sm', 'md', 'lg', 'full'];
 export const BOX_DIRECTIONS = ['row', 'column'];
 export const BOX_ALIGNS = ['start', 'center', 'end', 'stretch'];
 export const BOX_JUSTIFIES = ['start', 'center', 'end', 'between'];
-/** Visibility of a `Box` while its hover `scope` is hovered. */
-export const HOVER_DISPLAYS = ['show', 'hide'];
+/** Visibility/display of an element while its hover `scope` is hovered. */
+export const HOVER_DISPLAYS = ['flex', 'none', 'show', 'hide'];
 export const BUTTON_VARIANTS = ['default', 'plain'];
 /** A drawing hint: `dismiss` draws a compact close control, with `label` as its accessible name. */
 export const BUTTON_ROLES = ['dismiss'];

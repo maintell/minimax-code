@@ -64,6 +64,7 @@
 #include <wrl/client.h>
 #include <errno.h>
 #include <set>
+#include <stddef.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -91,10 +92,29 @@ const wchar_t kFrameMutexPrefix[] = L"Local\\MiniMaxShadowFrame-";
 
 const CLSID CLSID_MsRdpClient = {0xa0c63c30, 0xf08d, 0x4ab4, {0x90, 0x7c, 0x34, 0x90, 0x5d, 0x77, 0x0c, 0x7d}};
 const IID IID_IMsRdpExtendedSettings = {0x302D8188, 0x0052, 0x4807, {0x80, 0x6A, 0x36, 0x2B, 0x62, 0x8F, 0x9A, 0xC5}};
+const IID IID_IMsRdpClientNonScriptable5 = {0x4f6996d5, 0xd7b1, 0x412c, {0xb0, 0xff, 0x06, 0x37, 0x18, 0x56, 0x69, 0x07}};
 struct IMsRdpExtendedSettings : IUnknown {
   virtual HRESULT STDMETHODCALLTYPE put_Property(BSTR name, VARIANT* value) = 0;
   virtual HRESULT STDMETHODCALLTYPE get_Property(BSTR name, VARIANT* value) = 0;
 };
+static_assert(sizeof(void*) == 8, "ShadowDesktopHost targets 64-bit Windows only");
+// IMsRdpClientNonScriptable5 vtable in mstscax.dll: IUnknown (3) + IMsTscNonScriptable (10, slot 12
+// is ResetPassword) + IMsRdpClientNonScriptable..4 (2 + 2 + 20 + 16) + 10 preceding methods = 63.
+struct IMsRdpClientNonScriptable5Vtbl {
+  HRESULT(STDMETHODCALLTYPE* QueryInterface)(void* self, REFIID riid, void** object);
+  ULONG(STDMETHODCALLTYPE* AddRef)(void* self);
+  ULONG(STDMETHODCALLTYPE* Release)(void* self);
+  void* slots_3_11[9];
+  HRESULT(STDMETHODCALLTYPE* ResetPassword)(void* self);
+  void* slots_13_62[50];
+  HRESULT(STDMETHODCALLTYPE* put_AllowPromptingForCredentials)(void* self, VARIANT_BOOL allow);
+  HRESULT(STDMETHODCALLTYPE* get_AllowPromptingForCredentials)(void* self, VARIANT_BOOL* allow);
+};
+static_assert(offsetof(IMsRdpClientNonScriptable5Vtbl, ResetPassword) == 96, "ResetPassword vtable offset");
+static_assert(offsetof(IMsRdpClientNonScriptable5Vtbl, put_AllowPromptingForCredentials) == 504,
+              "put_AllowPromptingForCredentials vtable offset");
+static_assert(offsetof(IMsRdpClientNonScriptable5Vtbl, get_AllowPromptingForCredentials) == 512,
+              "get_AllowPromptingForCredentials vtable offset");
 
 const wchar_t kRdpClientKey[] = L"Software\\Microsoft\\Terminal Server Client";
 const wchar_t kSuppressValue[] = L"RemoteDesktop_SuppressWhenMinimized";
@@ -109,6 +129,10 @@ const wchar_t kTsPolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Term
 const wchar_t kRdpTcpKey[] = L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp";
 const wchar_t kDenyValue[] = L"fDenyTSConnections";
 const wchar_t kUserAuthValue[] = L"UserAuthentication";
+const wchar_t kPromptForPasswordValue[] = L"fPromptForPassword";
+const wchar_t kPasswordLessKey[] = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\PasswordLess\\Device";
+const wchar_t kPasswordLessBuildValue[] = L"DevicePasswordLessBuildVersion";
+const wchar_t kEnablePasswordlessValue[] = L"EnablePasswordlessExperience";
 const wchar_t kChildFile[] = L"child-session";
 const wchar_t kCredTargetPrefix[] = L"MiniMax/ShadowDesktop";
 // Window title and launch-task name. Desktop passes the title of its UI language; every title
@@ -842,6 +866,21 @@ bool ClearSavedCredentialsIfUnchanged(const FILETIME& expectedWritten, ULONG64 e
   return ClearSavedCredentials();
 }
 
+// A machine DWORD, or -1 when it is absent or unreadable.
+long MachineDword(const wchar_t* key, const wchar_t* name) {
+  DWORD value = 0, size = sizeof value;
+  LSTATUS st = RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, nullptr, &value, &size);
+  return st == ERROR_SUCCESS ? (long)value : -1L;
+}
+
+// Windows 11 "For improved security, only allow Windows Hello sign-in for Microsoft accounts on
+// this device" (CloudAP pwdlesspolicy: EnablePasswordlessExperience overrides DevicePasswordLessBuildVersion>=2).
+bool MicrosoftPasswordlessEnabled() {
+  long policy = MachineDword(kPasswordLessKey, kEnablePasswordlessValue);
+  if (policy >= 0) return policy > 0;
+  return MachineDword(kPasswordLessKey, kPasswordLessBuildValue) >= 2;
+}
+
 std::string SanitizeTabLine(std::string s) {
   for (char& c : s)
     if (c == '\t' || c == '\r' || c == '\n' || c == '\0') c = ' ';
@@ -855,6 +894,7 @@ int PrintAccountInfo() {
   std::string line = std::string("kind=") + (acc.microsoft ? "microsoft" : "local") + "\tusername=" +
                      SanitizeTabLine(Narrow(DefaultAccountUsername(acc))) + "\tsaved=" + (saved ? "1" : "0");
   if (saved) line += "\tsavedUser=" + SanitizeTabLine(Narrow(savedUser));
+  if (acc.microsoft && MicrosoftPasswordlessEnabled()) line += "\tpasswordless=1";
   line += "\n";
   HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
   if (out && out != INVALID_HANDLE_VALUE) {
@@ -1127,13 +1167,6 @@ void Place(bool takeover) {
   Log("placement takeover=%d at %d,%d", takeover, x, y);
 }
 
-// A machine DWORD, or -1 when it is absent or unreadable.
-long MachineDword(const wchar_t* key, const wchar_t* name) {
-  DWORD value = 0, size = sizeof value;
-  LSTATUS st = RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, nullptr, &value, &size);
-  return st == ERROR_SUCCESS ? (long)value : -1L;
-}
-
 // Group Policy overrides RDP-Tcp: 0 turns off Network Level Authentication (CredSSP SSO
 // delegation), so connecting without explicit credentials lands on an offscreen LogonUI prompt.
 bool RdpNlaEnabled() {
@@ -1142,10 +1175,33 @@ bool RdpNlaEnabled() {
   return MachineDword(kRdpTcpKey, kUserAuthValue) != 0;
 }
 
+// When saved credentials are supplied, mstscax must not open a CredentialUIBroker prompt on the
+// user's desktop if CredSSP rejects them: with prompting off, mstscax disconnects to connected=0
+// so Poll() trips the single-strike circuit breaker (auth=rejected) and clears the bad password.
+HRESULT SetAllowPromptingForCredentials(IUnknown* control, bool allow, bool resetPassword = false) {
+  if (!control) return E_POINTER;
+  void* raw = nullptr;
+  HRESULT hr = control->QueryInterface(IID_IMsRdpClientNonScriptable5, &raw);
+  if (FAILED(hr) || !raw) return FAILED(hr) ? hr : E_NOINTERFACE;
+  const auto* vtbl = *reinterpret_cast<IMsRdpClientNonScriptable5Vtbl* const*>(raw);
+  if (resetPassword) vtbl->ResetPassword(raw);
+  VARIANT_BOOL desired = allow ? VARIANT_TRUE : VARIANT_FALSE;
+  hr = vtbl->put_AllowPromptingForCredentials(raw, desired);
+  if (SUCCEEDED(hr)) {
+    VARIANT_BOOL actual = desired;
+    if (SUCCEEDED(vtbl->get_AllowPromptingForCredentials(raw, &actual)) && (actual != VARIANT_FALSE) != allow) {
+      hr = E_UNEXPECTED;
+    }
+  }
+  vtbl->Release(raw);
+  return hr;
+}
+
 // Connect pumps COM messages, so a pipe request can re-enter while the call is still running.
 bool g_connectCalling = false;
 // Disconnect is asynchronous; a second Disconnect while one is in flight throws DISP_E_EXCEPTION.
 bool g_disconnecting = false;
+bool g_everAppliedSavedCreds = false;
 
 HRESULT DisconnectRdp() {
   if (!g_rdp || GetLong(g_rdp, L"Connected") == 0) {
@@ -1172,6 +1228,7 @@ HRESULT Connect() {
   std::wstring storedUser, password;
   FILETIME credWritten{};
   ULONG64 credDigest = 0;
+  IUnknown* control = g_ole ? static_cast<IUnknown*>(g_ole) : static_cast<IUnknown*>(g_rdp);
   if (ReadSavedCredentials(&storedUser, &password, &credWritten, &credDigest)) {
     SessionAccount acc = QuerySessionAccount();
     std::wstring domain, user;
@@ -1184,11 +1241,27 @@ HRESULT Connect() {
         adv->Release();
       }
       g_usedSavedCreds = true;
+      g_everAppliedSavedCreds = true;
       g_usedCredWritten = credWritten;
       g_usedCredDigest = credDigest;
-      Log("credentials applied saved=1");
+      HRESULT promptHr = SetAllowPromptingForCredentials(control, false);
+      Log("credentials applied saved=1 allowPrompt=0 hr=0x%08X nla=%ld/%ld promptForPassword=%ld/%ld passwordless=%ld/%ld",
+          (unsigned)promptHr, MachineDword(kRdpTcpKey, kUserAuthValue), MachineDword(kTsPolicyKey, kUserAuthValue),
+          MachineDword(kRdpTcpKey, kPromptForPasswordValue), MachineDword(kTsPolicyKey, kPromptForPasswordValue),
+          MachineDword(kPasswordLessKey, kPasswordLessBuildValue),
+          MachineDword(kPasswordLessKey, kEnablePasswordlessValue));
     }
     WipeString(&password);
+  }
+  if (!g_usedSavedCreds) {
+    bool resetPrev = g_everAppliedSavedCreds;
+    if (resetPrev) {
+      PutString(g_rdp, L"Domain", L"");
+      PutString(g_rdp, L"UserName", L"");
+      g_everAppliedSavedCreds = false;
+    }
+    HRESULT promptHr = SetAllowPromptingForCredentials(control, true, resetPrev);
+    if (FAILED(promptHr)) Log("SetAllowPromptingForCredentials(1) hr=0x%08X", (unsigned)promptHr);
   }
   if (!g_usedSavedCreds && !RdpNlaEnabled()) {
     g_authState = "required";

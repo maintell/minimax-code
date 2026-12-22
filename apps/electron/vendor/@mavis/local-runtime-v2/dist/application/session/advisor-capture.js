@@ -1,3 +1,4 @@
+import { isAdvisorReviewMarker, isAdvisorReviewUserContent, readAdvisorReviewLag, } from '@mavis/shared/advisor-call';
 import { projectAgentMessagesForModel, resolveRequestMediaSupport, } from '@mavis/agent-core/pi-turn-runner';
 import { ADVISOR_TOOL_NAME, readAdvisorToolBinding } from '../../service/turn-system/index.js';
 /** The main model's question tool; the advisor is told whether the agent could ask the user. */
@@ -28,15 +29,36 @@ Give the advice serious weight. If a step fails empirically, or you have primary
  * proactive review both build it here, so the advisor reads the same conversation in either mode.
  */
 export function buildAdvisorMaterial(input) {
+    const projected = projectAgentMessagesForModel(input.messages, input.model).messages;
+    const snapshotEndsBeforeIndices = resolveSnapshotBreakpoints(input.messages, projected);
     return {
         systemPrompt: input.systemPrompt,
-        messages: projectAgentMessagesForModel(input.messages, input.model).messages,
+        messages: projected,
+        ...(snapshotEndsBeforeIndices ? { snapshotEndsBeforeIndices } : {}),
         canAskUser: input.tools.some((tool) => tool.name === ASK_USER_TOOL_NAME),
         // The test the projection above uses, so a video-only model counts as reading no images.
         imagesKept: resolveRequestMediaSupport(input.model).image,
         binding: input.binding,
         ...(input.userInput === undefined ? {} : { userInput: input.userInput }),
     };
+}
+function resolveSnapshotBreakpoints(source, projected) {
+    const lags = source.filter(isAdvisorReviewMarker).map(readAdvisorReviewLag);
+    if (lags.length === 0)
+        return undefined;
+    const projectedReviewIndices = [];
+    projected.forEach((message, index) => {
+        if (message.role === 'user' && isAdvisorReviewUserContent(message.content)) {
+            projectedReviewIndices.push(index);
+        }
+    });
+    if (projectedReviewIndices.length !== lags.length)
+        return undefined;
+    const indices = new Set();
+    projectedReviewIndices.forEach((projIdx, cursor) => {
+        indices.add(Math.max(0, projIdx - (lags[cursor] ?? 0)));
+    });
+    return indices.size > 0 ? indices : undefined;
 }
 /**
  * Turn-scoped material for `advisor` calls. The latest prepared main request is kept per Turn;

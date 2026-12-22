@@ -49,10 +49,9 @@ class PtcQuickJsExecution {
     /** Values this program persisted; undefined until it commits. */
     storeWrites;
     /**
-     * The outcome the program itself reached, recorded as soon as it is known.
-     * A stop that lands after the store commit is published cannot undo it, so it
-     * keeps this outcome instead of reporting a cancellation the stored values
-     * would contradict.
+     * Recorded as soon as it is known: a stop that lands after the store commit
+     * is published cannot undo it, so it keeps this outcome instead of reporting
+     * a cancellation the stored values would contradict.
      */
     guestResult;
     storeLoads = 0;
@@ -105,10 +104,9 @@ class PtcQuickJsExecution {
         }
         const remainingMs = deadlineAtMs === undefined ? 0 : deadlineAtMs - Date.now();
         if (remainingMs > 0 && !this.finished && !this.stopReason) {
-            // Admission time does not count against the program, so a paused
-            // deadline keeps the same time left; checking it again after that small
-            // remainder would spin the timer for as long as an approval stays open.
-            // At most one recheck interval of program time can pass the deadline.
+            // Admission time does not count against the program, so a paused deadline
+            // keeps the same time left; rechecking sooner would spin the timer while
+            // an approval stays open, at the cost of one recheck interval.
             const delayMs = paused ? Math.max(remainingMs, PAUSED_DEADLINE_RECHECK_MS) : remainingMs;
             this.wallTimer = setTimeout(this.onWallClock, delayMs);
             return;
@@ -188,8 +186,7 @@ class PtcQuickJsExecution {
     /**
      * A QuickJS teardown that failed after the program already produced its
      * result. Logged so a lost runtime leaves a trace; nothing else changes. The
-     * text is the runtime's own assertion, bounded by the Worker, and carries no
-     * script body and no path.
+     * text is the runtime's own assertion, bounded and path-free.
      */
     logDiagnostic(message) {
         const logContext = this.input.logContext;
@@ -218,8 +215,7 @@ class PtcQuickJsExecution {
     }
     ignoreMessage(message) {
         // Console lines printed before a stop are still shown, like the facts of
-        // children that settled before it. Store counts are kept for the same
-        // reason: the program really did make those calls before it was stopped.
+        // children that settled before it, and store counts for the same reason.
         return (this.finished ||
             Boolean(this.stopReason &&
                 message.type !== 'activity' &&
@@ -264,8 +260,7 @@ class PtcQuickJsExecution {
     }
     /**
      * One source entry per file, so a module imported twice is listed once; the
-     * load record still counts every attempt, because the metric asks how often
-     * `import()` runs, not how many distinct files exist.
+     * load record still counts every attempt.
      */
     recordScriptSource(source) {
         this.scriptLoads.push({ scope: source.scope, status: 'ok' });
@@ -298,6 +293,7 @@ class PtcQuickJsExecution {
                 ? { hiddenToolNames: this.input.hiddenToolNames }
                 : {}),
             ...(this.input.store ? { storeIndex: this.input.store.index() } : {}),
+            ...(this.input.inputsJson === undefined ? {} : { inputsJson: this.input.inputsJson }),
             limits: {
                 maxHeapBytes: this.limits.maxHeapBytes,
                 maxComputeMs: this.limits.maxComputeMs,
@@ -309,8 +305,7 @@ class PtcQuickJsExecution {
     }
     /**
      * Answers one blocked `load`. The Worker is parked on the shared memory, so
-     * the value goes in as bytes and the wait is released; a key the Session no
-     * longer holds answers with the missing marker.
+     * the value goes in as bytes and a missing key answers with the marker.
      */
     async handleStoreLoad(message) {
         const control = new Int32Array(message.buffer, 0, 2);
@@ -353,9 +348,8 @@ class PtcQuickJsExecution {
     }
     /**
      * The Worker's running `store` / `load` tally. It arrives as the calls happen,
-     * not with the terminal message, so a program that is stopped or killed still
-     * reports what it really did; the values are absolute, so replaying one is
-     * harmless and a terminal message cannot double-count.
+     * so a stopped or killed program still reports what it really did; the values
+     * are absolute, so a late or repeated message cannot double-count.
      */
     readGuestStoreCounts(message) {
         this.storeLoads = message.loads;
@@ -378,11 +372,10 @@ class PtcQuickJsExecution {
     }
     /**
      * Persists this program's staged writes; only its own end commits them.
-     *
      * `programEnded` is false for every host stop (cancel, wall clock, compute
-     * budget, Worker crash), which discards instead. The commit itself is also
-     * abandonable: a stop that arrives while the bytes are going out rolls the
-     * write back, so a cancelled result never leaves visible values behind.
+     * budget, Worker crash), which discards instead. A stop that arrives while
+     * the bytes are going out rolls the write back, so a cancelled result never
+     * leaves visible values behind.
      */
     async commitStore(programEnded = true) {
         if (!this.input.store || this.storeWrites)
@@ -403,9 +396,8 @@ class PtcQuickJsExecution {
         }
     }
     /**
-     * False once this execution stopped or finished; asked before the commit's
-     * bytes go out and again in the same synchronous block that publishes the
-     * index, so a stop either rolls the write back or finds nothing to roll back.
+     * False once this execution stopped or finished; asked before the bytes go
+     * out and again in the block that publishes the index.
      */
     isStoreCommitAllowed() {
         return !this.stopReason && !this.finished;
@@ -419,9 +411,8 @@ class PtcQuickJsExecution {
     }
     /**
      * A return value larger than the outer result is no longer an error: the
-     * children already ran, so run_code shows its beginning with a note rather
-     * than discarding all of it. Only values the bridge could carry are parsed
-     * to validate them; larger ones are only ever shown as a text prefix.
+     * children already ran, so run_code shows its beginning with a note. Only
+     * values the bridge could carry are parsed; larger ones are a text prefix.
      */
     async completeGuest(message) {
         const pending = message.pendingRequestIds.length > 0;
@@ -513,10 +504,9 @@ class PtcQuickJsExecution {
         this.acceptingCalls = false;
         this.stopReason = reason;
         // A stopped, timed-out or crashed program keeps nothing it stored, unless
-        // its commit was already published: then the values are visible and the
-        // only self-consistent answer is the outcome the program itself reached.
-        // `published()` is set in the same synchronous block as the store's index
-        // update, so this never sees "not stored yet" for values already visible.
+        // its commit was already published: then the values are visible and the only
+        // self-consistent answer is the program's own outcome. `published()` is set
+        // in the same block as the index update, so this never sees "not yet".
         const stored = this.input.store?.published() ?? this.storeWrites;
         this.resultAfterGrace = plannedResult ?? (stored ? this.guestResult : undefined);
         this.input.store?.discard();
@@ -673,8 +663,7 @@ class PtcQuickJsExecution {
         catch (error) {
             if (error instanceof PtcSerializationError && error.code === 'bridge_limit_exceeded') {
                 // Child results are no longer cut to the model caps, so one can be
-                // larger than a bridge message. The tool already ran: fail only this
-                // call so the program can narrow its arguments, instead of stopping.
+                // larger than a bridge message; the tool ran, so fail only this call.
                 return this.oversizedChildResult(childToolCallId ?? message.requestId, error.bytes);
             }
             const failure = {
@@ -725,9 +714,8 @@ class PtcQuickJsExecution {
     sendReply(requestId, resultJson, childToolCallId) {
         const bytes = new TextEncoder().encode(resultJson).byteLength;
         if (this.pendingBridgeBytes + bytes > this.limits.maxBridgeResultBytes) {
-            // The Worker has not taken earlier results yet (parallel large calls
-            // while the guest is busy). Fail only this call, uncounted, and keep the
-            // program running; a call-budget refusal is tiny and goes as it is.
+            // The Worker has not taken earlier results yet (parallel large calls while
+            // the guest is busy): fail only this call, uncounted, and keep it running.
             this.postReply(requestId, childToolCallId === undefined
                 ? resultJson
                 : this.unconsumedResultsTooLarge(childToolCallId, bytes));
@@ -866,8 +854,7 @@ class PtcQuickJsExecution {
 }
 /**
  * The Worker module beside this one. A Host that loads this package from an
- * archive the Worker cannot run from (Electron's app.asar) passes its own
- * `workerUrl` through `HarnessDependencies.ptc`.
+ * archive the Worker cannot run from (Electron app.asar) passes `workerUrl`.
  */
 export function defaultPtcWorkerUrl() {
     return new URL('./quickjs-worker.js', import.meta.url);
@@ -907,8 +894,7 @@ const REFUSED_BY_CALL_BUDGET = Symbol('refused-by-call-budget');
  * The guest payload of one settled child. A tool failure resolves with
  * `isError: true` and an `error` object instead of rejecting, so one failing
  * call inside Promise.all no longer discards its siblings. `isError` is always
- * present and always the host's verdict. Only a settled call that produced no
- * guest payload at all (an internal error) still rejects.
+ * the host's verdict; only a settled call with no guest payload at all rejects.
  */
 function guestResultFor(result, toolCallId) {
     const isFailure = result.isError === true ||

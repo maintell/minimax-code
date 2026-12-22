@@ -9,7 +9,11 @@ export function createRuntimeSkillReads(deps, registryProvider) {
         const canonicalName = resolved.canonicalName.trim() || requested;
         const compatibleNames = [canonicalName, ...(resolved.compatibleNames ?? [])].filter((name, index, names) => name.trim().length > 0 &&
             names.findIndex((candidate) => candidate.trim() === name.trim()) === index);
-        return { canonicalName, compatibleNames };
+        return {
+            canonicalName,
+            compatibleNames,
+            ...(resolved.trustedBuiltin !== undefined ? { trustedBuiltin: resolved.trustedBuiltin } : {}),
+        };
     };
     const betaFlags = () => ({
         ...(deps.configGetter().beta ?? {}),
@@ -22,6 +26,9 @@ export function createRuntimeSkillReads(deps, registryProvider) {
             return registryProvider.listRuntimeSkills({
                 agentName: readScope.canonicalName,
                 ...(deps.resolveAgentReadScope ? { compatibleAgentNames: readScope.compatibleNames } : {}),
+                ...(readScope.trustedBuiltin !== undefined
+                    ? { trustedBuiltin: readScope.trustedBuiltin }
+                    : {}),
                 workspaceDir: scope.workspaceDir,
                 betaFlags: betaFlags(),
                 ...resolveRuntimeSkillOptions(scope),
@@ -34,6 +41,9 @@ export function createRuntimeSkillReads(deps, registryProvider) {
             return registryProvider.listCatalogEntries({
                 agentName: readScope.canonicalName,
                 ...(deps.resolveAgentReadScope ? { compatibleAgentNames: readScope.compatibleNames } : {}),
+                ...(readScope.trustedBuiltin !== undefined
+                    ? { trustedBuiltin: readScope.trustedBuiltin }
+                    : {}),
                 workspaceDir: scope.workspaceDir,
                 betaFlags: betaFlags(),
                 ...resolveRuntimeSkillOptions(scope),
@@ -46,6 +56,9 @@ export function createRuntimeSkillReads(deps, registryProvider) {
             return registryProvider.readSkillByName(name, {
                 agentName: readScope.canonicalName,
                 ...(deps.resolveAgentReadScope ? { compatibleAgentNames: readScope.compatibleNames } : {}),
+                ...(readScope.trustedBuiltin !== undefined
+                    ? { trustedBuiltin: readScope.trustedBuiltin }
+                    : {}),
                 workspaceDir: scope.workspaceDir,
                 ...(deps.resourceAmbiguityTelemetry
                     ? { resourceAmbiguityTelemetry: deps.resourceAmbiguityTelemetry }

@@ -17,10 +17,10 @@ export function resolveAdvisorSwitch(config) {
     return isAdvisorReleasedInConfig(config) && resolveAdvisorEnabled(config, getRuntimePresetKey());
 }
 /**
- * Fills the effective switch, join mode and review interval into a config snapshot, so the
- * runtime and the config the settings page reads see one value instead of each re-deriving it.
- * `remote` is the Apollo default for the mode and interval the user never chose; without it they
- * keep the built-in default. Nothing here is written back to config.yaml.
+ * Fills the effective switch, join mode, proactive schedule/intervals and call timeout into a
+ * config snapshot, so the runtime and the config the settings page reads see one value instead of
+ * each re-deriving it. `remote` is the Apollo default for fields the user never chose; without it
+ * they keep the built-in default. Nothing here is written back to config.yaml.
  */
 export function withEffectiveAdvisor(config, remote) {
     return {

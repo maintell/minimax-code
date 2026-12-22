@@ -23,7 +23,7 @@ export function createBuiltinPromptContext(input, featurePrompts) {
             work: promptMode === 'work',
             tui: promptMode === 'tui',
         },
-        memory: { enabled: input.memoryEnabled ?? capabilities.features.mavis },
+        memory: { enabled: input.memoryEnabled === true },
         cron: { enabled: input.cronEnabled ?? capabilities.features.mavis },
         surface: {
             interactive: input.surface !== 'task-child',

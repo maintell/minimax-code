@@ -21,8 +21,7 @@ import { assertLocalOutputFormatCapability, buildTurnPayloadTransforms, resolveC
 import { AgentHostDependencyUnavailableError } from '../empty-dependencies.js';
 import { createLocalTurnEventWriter, } from '../events/runtime-event-writer.js';
 import { inputReviewRunnerOptions } from '../runner/policy/input-review-runner-options.js';
-import { applyProcessLocalToolResultPolicy } from '../runner/policy/process-local-tool-result-policy.js';
-import { joinUserPrompt, isLightweightRootSession, readPreparedSystemPrompt, renderAgentRuntimeReminders, resolveProviderContextMode, resolveTurnUserPrefixFacts, sentSystemPrompt, } from './prompt.js';
+import { joinUserPrompt, isLightweightRootSession, prepareRequestProviderContext, renderAgentRuntimeReminders, resolveTurnUserPrefixFacts, } from './prompt.js';
 import {} from '../tools/index.js';
 import { withPluginAutomaticCompactionLifecycle } from './model-hooks/plugin-hook-compaction-lifecycle.js';
 import { createControlledToolHooks } from './plugin-hook-tool-lifecycle.js';
@@ -35,7 +34,7 @@ import { cleanupPluginHookTranscriptBestEffort, lightweightToolCallFallback, plu
 import { withExecutionObservability } from './model-hooks/execution-observability.js';
 import { withProviderRequestDiagnostics } from '../runner/observability/provider-request-diagnostics.js';
 import { ackCommittedToolResultTailClaims, attachCommittedFacts, attachWaitingForUser, continuationLeaseOf, continuationRunMode, contentReviewOptions, createInitialHookInput, describeUnknownError, hostOutputTokenCap, isTurnUserMessage, preparedTurnTiming, productRequestTurn, providerHistory, reconcileIntent, requestControlledRunOptions, toolCallContentOption, toRunnerLlmConfig, turnYieldRunOptions, userTypedTurnField, withoutInitialHistoryMessages, } from './turn-execution-policy.js';
-import { validateOptions, validateResolvedInput, validateRoutedTurnTools, } from './executor-validation.js';
+import { validateOptions, validateResolvedInput } from './executor-validation.js';
 /**
  * Host-owned orchestration around a neutral runtime port. All work that can
  * fail before runtime invocation stays inside `execute()`, so LocalAgentHost
@@ -275,7 +274,6 @@ export class LocalRuntimeTurnExecutor {
                 ...userTypedTurnField(input),
                 ...inputReviewRunnerOptions(input, this.options.onInputReviewResolved),
                 ...contentReviewOptions(input, this.options),
-                ...(this.options.tuiProductPolicy === true ? { deferInputReviewResolution: true } : {}),
                 llm: {
                     ...prepared.llm,
                     ...hostOutputTokenCap(this.options.outputTokenCap, input),
@@ -305,6 +303,8 @@ export class LocalRuntimeTurnExecutor {
                     hostBeforeLlmCallHooks: prepared.beforeLlmCallHooks,
                     hostAfterLlmCallHooks: withSendToUserReplyGuard(prepared.afterLlmCallHooks, replyGuard),
                     productAfterLlmCallHooks: prepared.productResponseHooks,
+                    productOnHistoryChangedHooks: prepared.productHistoryHooks,
+                    productOnLlmCallPreparedHooks: prepared.productPreparedHooks,
                     readTaskOutputTaskIds,
                     savedPtcScripts,
                     ptcObserver: prepared.ptcObserver,
@@ -317,6 +317,7 @@ export class LocalRuntimeTurnExecutor {
                     reportCommittedHistory: (messages) => this.reportUserMessageSubmitted(input, prepared.userMessage, messages),
                     toolContentReview: this.options.toolContentReview,
                     deferredExecutionReason: this.pluginHooks.deferredExecutionReason,
+                    logger: this.options.logger,
                 }), promptSuggestion?.capture), input.request.provenance.sourceContext?.executionDiagnostics === true),
                 caller: prepared.caller,
                 ...agentKindField(prepared.agentKind),
@@ -373,6 +374,7 @@ export class LocalRuntimeTurnExecutor {
             });
         }
         finally {
+            prepared.closeProductHooks?.();
             preemption?.close();
             await childBash?.close();
         }
@@ -421,7 +423,6 @@ export class LocalRuntimeTurnExecutor {
     }
     async prepareRunnerInput(input, eventWriter) {
         const llm = toRunnerLlmConfig(input.preparation.llm);
-        const baseSystemPrompt = readPreparedSystemPrompt(input.preparation.agentConfig);
         const lightweightMode = isLightweightRootSession(input.session);
         const preparedExecution = await this.options.executionPreparation.prepare({
             execution: input,
@@ -432,10 +433,17 @@ export class LocalRuntimeTurnExecutor {
         const savedPtcScripts = new Map();
         const strippedInput = withoutInitialHistoryMessages(input);
         const toolResolution = preparedExecution.toolResolution;
-        const admittedTools = applyProcessLocalToolResultPolicy(validateRoutedTurnTools(strippedInput.assembly.tools), this.options.cliProductPolicy === true);
-        const ptc = preparePtcExecution(strippedInput.assembly.tools, admittedTools, this.options, strippedInput);
-        const canConsumeNativeTaskOutput = ptc.canConsumeNativeTaskOutput;
-        const standardTools = this.prepareBashTools(admittedTools, canConsumeNativeTaskOutput, this.options.nativeDelete?.() === true, strippedInput.preparation.agentShell);
+        const { ptcTools, canConsumeNativeTaskOutput, providerContext } = prepareRequestProviderContext({
+            session: input.session,
+            preparation: strippedInput.preparation,
+            assembly: strippedInput.assembly,
+            policy: {
+                cliProductPolicy: this.options.cliProductPolicy,
+                nativeDelete: this.options.nativeDelete,
+                prepareBashTools: this.prepareBashTools,
+            },
+        });
+        const ptc = preparePtcExecution(ptcTools, this.options, strippedInput);
         const toolContext = {
             ...toolResolution.context,
             ...pluginToolContext(strippedInput, this.pluginHooks.coordinator),
@@ -448,10 +456,6 @@ export class LocalRuntimeTurnExecutor {
             ...ptc.context,
         };
         const caller = preparedExecution.caller;
-        const providerContext = resolveProviderContextMode(input.session, {
-            ...sentSystemPrompt(input.preparation.agentConfig, input.assembly.systemPromptPrefix, baseSystemPrompt),
-            tools: standardTools,
-        });
         const genuineUserQueryText = resolveCoordinatorGenuineUserQueryText(input, preparedExecution.genuineUserQueryText ?? input.request.genuineUserQueryText);
         // A coordinator's main conversation (spec 8, 9): a frozen prefix and a delta block.
         const { systemPrompt, tools, contextUsagePromptRanges, deltaBlocks } = await resolveTurnPrefix(input, this.options, providerContext, genuineUserQueryText);
@@ -512,7 +516,7 @@ export class LocalRuntimeTurnExecutor {
             logger: this.options.logger,
             canAppend: this.options.canAppendExecutionBudgetReminder,
         });
-        const { beforeLlmCallHooks, productResponseHooks } = await this.resolveBeforeLlmCallHooks(strippedInput, 
+        const { beforeLlmCallHooks, productResponseHooks, productHistoryHooks, productPreparedHooks, closeProductHooks, } = await this.resolveBeforeLlmCallHooks(strippedInput, 
         // Tool Search's iteration hook only rewrites the request and goes first.
         [
             toolSearchContext.iteration,
@@ -522,15 +526,21 @@ export class LocalRuntimeTurnExecutor {
             lastHook: toolSearchContext.initial,
             ptcReminderInStaticFirstMessage: staticPtcReminder !== undefined,
         });
-        validateResolvedInput({
-            input: strippedInput,
-            llm,
-            systemPrompt,
-            userMessage,
-            tools: toolResolution,
-            toolContext,
-            beforeLlmCallHooks,
-        });
+        try {
+            validateResolvedInput({
+                input: strippedInput,
+                llm,
+                systemPrompt,
+                userMessage,
+                tools: toolResolution,
+                toolContext,
+                beforeLlmCallHooks,
+            });
+        }
+        catch (error) {
+            closeProductHooks?.();
+            throw error;
+        }
         return {
             llm,
             systemPrompt,
@@ -553,6 +563,9 @@ export class LocalRuntimeTurnExecutor {
                 createSkillCatalogResponseHook({ sessionId: strippedInput.lease.sessionId }),
             ],
             productResponseHooks,
+            productHistoryHooks,
+            productPreparedHooks,
+            ...(closeProductHooks ? { closeProductHooks } : {}),
             caller,
             ...agentKindField(preparedExecution.agentKind),
             ...wakeField(preparedExecution.wake),
@@ -617,7 +630,13 @@ export class LocalRuntimeTurnExecutor {
                 : []),
             ...(tail.lastHook ? [tail.lastHook] : []),
         ];
-        return { beforeLlmCallHooks, productResponseHooks: product.afterLlmCall };
+        return {
+            beforeLlmCallHooks,
+            productResponseHooks: product.afterLlmCall,
+            productHistoryHooks: product.onHistoryChanged,
+            productPreparedHooks: product.onLlmCallPrepared,
+            closeProductHooks: product.close,
+        };
     }
     async beginFileChanges(input) {
         try {
@@ -681,22 +700,38 @@ function consumePreparedHistory(prepared) {
  * Assembly plus host LLM-call hooks, kept in their own function so `mergeHooks`
  * stays under the complexity limit. Both arrays keep the order they had inline.
  */
-function mergeLlmCallHooks(assemblyHooks, hostBeforeLlmCallHooks, hostAfterLlmCallHooks, productAfterLlmCallHooks) {
+function mergeLlmCallHooks(options) {
+    const assemblyHooks = options.input.assembly.hooks;
+    const mainRequestObserver = options.input.mainRequestObserver;
+    const productPrepared = options.productOnLlmCallPreparedHooks;
+    const hasPreparedOverride = Boolean(mainRequestObserver) || (productPrepared?.length ?? 0) > 0;
     return {
-        beforeLlmCallHook: [...(assemblyHooks.beforeLlmCallHook ?? []), ...hostBeforeLlmCallHooks],
+        beforeLlmCallHook: [
+            ...(assemblyHooks.beforeLlmCallHook ?? []),
+            ...options.hostBeforeLlmCallHooks,
+        ],
         // Host observers first: a later hook that rejects the response cannot hide that it arrived.
         // Product response hooks last: they may consult a model before the Turn goes on (the
         // proactive advisor's review before delivery), so they run only on a response every other
         // hook kept. A retry ends the chain before them.
         afterLlmCallHook: [
-            ...hostAfterLlmCallHooks,
+            ...options.hostAfterLlmCallHooks,
             ...(assemblyHooks.afterLlmCallHook ?? []),
-            ...productAfterLlmCallHooks,
+            ...options.productAfterLlmCallHooks,
         ],
+        ...(hasPreparedOverride
+            ? {
+                onLlmCallPreparedHook: [
+                    ...(assemblyHooks.onLlmCallPreparedHook ?? []),
+                    ...(productPrepared ?? []),
+                    ...(mainRequestObserver ? [mainRequestObserver] : []),
+                ],
+            }
+            : {}),
     };
 }
 function mergeHooks(options) {
-    const { input, toolResolution, pendingToolResultTailClaims, hostBeforeLlmCallHooks, hostAfterLlmCallHooks, productAfterLlmCallHooks, readTaskOutputTaskIds, savedPtcScripts, ptcObserver, terminalTaskOutputReadIds, toolsDisabled, toolSafetyGuard, toolPolicyGuard, finalizeToolResultForHistory, ptcFactCollector, reportCommittedHistory, } = options;
+    const { input, toolResolution, pendingToolResultTailClaims, readTaskOutputTaskIds, savedPtcScripts, ptcObserver, terminalTaskOutputReadIds, toolsDisabled, toolSafetyGuard, toolPolicyGuard, finalizeToolResultForHistory, ptcFactCollector, reportCommittedHistory, } = options;
     // The same trusted declaration the tool context carries, so a coordinator's
     // legacy mavis call reads one refusal everywhere.
     const coordination = readTrustedAgentCoordination(input.preparation.agentConfig);
@@ -717,29 +752,28 @@ function mergeHooks(options) {
         deferredExecutionReason: options.deferredExecutionReason,
         ...(ptcFactCollector ? { ptcFactCollector } : {}),
         toolContentReview: options.toolContentReview,
+        ...(options.logger ? { logger: options.logger } : {}),
     });
     return {
         ...input.assembly.hooks,
         ...toolHooks,
-        ...mergeLlmCallHooks(input.assembly.hooks, hostBeforeLlmCallHooks, hostAfterLlmCallHooks, productAfterLlmCallHooks),
+        ...mergeLlmCallHooks(options),
         onHistoryChangedHook: [
             async (change) => {
                 await input.onHistoryChanged(change);
                 reportCommittedHistory(change.messages);
-                await input.pluginHookTranscriptWriter?.apply(change);
+                try {
+                    await input.pluginHookTranscriptWriter?.apply(change);
+                }
+                catch (error) {
+                    options.logger?.warn?.({ session_id: change.sessionId, turn_id: change.turnId, error }, '[agent-host] plugin hook transcript projection failed; continuing committed turn');
+                }
                 await ackCommittedToolResultTailClaims(change.messages, pendingToolResultTailClaims, input);
             },
             ...(input.assembly.hooks.onHistoryChangedHook ?? []),
+            ...(options.productOnHistoryChangedHooks ?? []),
         ],
         onStepEndHook: input.assembly.hooks.onStepEndHook ?? [],
-        ...(input.mainRequestObserver
-            ? {
-                onLlmCallPreparedHook: [
-                    ...(input.assembly.hooks.onLlmCallPreparedHook ?? []),
-                    input.mainRequestObserver,
-                ],
-            }
-            : {}),
         ...(input.turnFailureHook
             ? {
                 turnFailureHook: [...(input.assembly.hooks.turnFailureHook ?? []), input.turnFailureHook],

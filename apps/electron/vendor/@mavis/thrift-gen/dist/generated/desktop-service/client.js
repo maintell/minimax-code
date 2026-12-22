@@ -254,6 +254,15 @@ export function createDesktopServiceClient(options) {
         runExtensionCommand(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.runExtensionCommand, req, callOptions);
         },
+        getExtensionIslandBundle(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getExtensionIslandBundle, req, callOptions);
+        },
+        sendExtensionIslandMessage(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.sendExtensionIslandMessage, req, callOptions);
+        },
+        reportExtensionIslandFault(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.reportExtensionIslandFault, req, callOptions);
+        },
         packShareWork(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.packShareWork, req, callOptions);
         },
@@ -509,6 +518,24 @@ export function createDesktopServiceClient(options) {
         saveBunnyReadState(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.saveBunnyReadState, req, callOptions);
         },
+        executeAssignment(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.executeAssignment, req, callOptions);
+        },
+        continueAssignment(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.continueAssignment, req, callOptions);
+        },
+        closeAssignment(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.closeAssignment, req, callOptions);
+        },
+        pullAssignmentEvents(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.pullAssignmentEvents, req, callOptions);
+        },
+        ackAssignmentEvents(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.ackAssignmentEvents, req, callOptions);
+        },
+        getAssignmentExecution(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getAssignmentExecution, req, callOptions);
+        },
         listAgents(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listAgents, req, callOptions);
         },
@@ -670,6 +697,9 @@ export function createDesktopServiceClient(options) {
         },
         beginQQBotPairing(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.beginQQBotPairing, req, callOptions);
+        },
+        beginFeishuBotPairing(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.beginFeishuBotPairing, req, callOptions);
         },
         startWechatBind(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.startWechatBind, req, callOptions);
@@ -919,6 +949,12 @@ export function createDesktopServiceClient(options) {
         },
         listSessionInputSummaries(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listSessionInputSummaries, req, callOptions);
+        },
+        listGenUiWidgetStates(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.listGenUiWidgetStates, req, callOptions);
+        },
+        setGenUiWidgetState(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.setGenUiWidgetState, req, callOptions);
         },
         inspectTurnContinuation(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.inspectTurnContinuation, req, callOptions);
@@ -1318,6 +1354,9 @@ export function createDesktopServiceClient(options) {
         },
         getMergeRequestChanges(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestChanges, req, callOptions);
+        },
+        getMergeRequestFileContent(req, callOptions) {
+            return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestFileContent, req, callOptions);
         },
         getMergeRequestMergeOptions(req, callOptions) {
             return invokeHttpJson(options, DESKTOP_SERVICE_ROUTES.getMergeRequestMergeOptions, req, callOptions);

@@ -13,6 +13,7 @@ import { CloudAskUserToolDef } from './cloud-ask-user.js';
 import { CommunicateToolDef } from './cloud-communicate.js';
 import { MemoryAppendToolDef, MemoryEditToolDef, MemoryReadToolDef, MemorySearchToolDef, MemorySummaryWriteToolDef, MemoryTopicAppendToolDef, MemoryTopicCreateToolDef, MemoryTopicDeleteToolDef, MemoryTopicEditToolDef, MemoryTopicReadToolDef, MemoryTopicSearchToolDef, } from './cloud-memory.js';
 import { SecretToolDef } from './cloud-secret.js';
+import { CLOUD_ENV_TOOL_NAMES } from './cloud-env-tools.js';
 import { CLOUD_SESSION_TOOL_NAMES } from './cloud-session-tools.js';
 import { SkillReadToolDef } from './cloud-skill.js';
 import { GatedSyncTaskToolDef, TaskOutputToolDef, TaskQueryToolDef, TaskStopToolDef, } from './cloud-task-control.js';
@@ -20,6 +21,7 @@ import { TeamToolDef } from './cloud-team.js';
 import { CloudAgentNameSyncTaskToolDef, CloudAgentNameTaskToolDef, } from './task-agent-name-defs.js';
 import { WebFetchToolDef } from './cloud-webfetch.js';
 import { WebsiteDeployToolDef } from './cloud-website-deploy.js';
+import { WebsiteDomainToolDef, WebsiteLifecycleToolDef, WebsiteReadToolDef, WebsiteTrafficToolDef, } from './cloud-website-manage-tools.js';
 import { MATRIX_TOOL_NAMES, getSuppressedToolNamesForModelCapabilities, } from './matrix-tools/index.js';
 import { MatrixWebSearchToolDef } from './matrix-tools/tool-defs.js';
 import { MavisBaseToolDef } from './mavis/mavis-tool-def.js';
@@ -97,6 +99,7 @@ export const CAPABILITY_TO_TOOL_NAMES = {
         'cron_delete',
         ...CLOUD_SESSION_TOOL_NAMES,
         ...SPACE_TOOL_NAMES,
+        ...CLOUD_ENV_TOOL_NAMES,
         MavisBaseToolDef.name,
         TeamToolDef.name,
         CommunicateToolDef.name,
@@ -135,6 +138,10 @@ export const CAPABILITY_TO_TOOL_NAMES = {
         TaskStopToolDef.name,
         SecretToolDef.name,
         WebsiteDeployToolDef.name,
+        WebsiteReadToolDef.name,
+        WebsiteDomainToolDef.name,
+        WebsiteTrafficToolDef.name,
+        WebsiteLifecycleToolDef.name,
     ],
     [HostToolCapability.CONNECTOR]: [],
 };

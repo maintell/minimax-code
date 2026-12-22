@@ -2,13 +2,13 @@ import { createHash } from 'node:crypto';
 import { record } from './projection.js';
 const MATRIX_ORIGINS = {
     cn: {
-        prod: 'https://agent.minimax.cn',
+        prod: 'https://code.minimax.cn',
         staging: 'https://matrix-pre.xaminim.com',
         test: 'https://matrix-test.xaminim.com',
         dev: 'https://matrix-test.xaminim.com',
     },
     en: {
-        prod: 'https://agent.minimax.io',
+        prod: 'https://code.minimax.io',
         staging: 'https://matrix-overseas-pre.xaminim.com',
         test: 'https://matrix-overseas-test.xaminim.com',
         dev: 'https://matrix-overseas-test.xaminim.com',

@@ -1,10 +1,10 @@
-import { ABOVE_PROMPT_LIST_SITE, ABOVE_PROMPT_SITE, checkRenderTreeLimits, createRenderTreeValidator, isAbovePromptSlot, isHandle, TREE_PROFILE_SPECS, validateAbovePromptRows, } from '@mavis/shared/plugin-extension';
+import { checkRenderTreeLimits, createRenderTreeValidator, isHandle, isRowSite, rowListSlotOf, TREE_PROFILE_SPECS, validateAbovePromptRows, } from '@mavis/shared/plugin-extension';
 import { isPlainObject } from '../../contracts.js';
 import { createExtensionDiagnostic } from '../../sdk/diagnostics.js';
 import { dispatchRender, LayerError } from '../dispatcher.js';
 import { createRowAnchorMatcher } from './handle-sites.js';
 import { isSettledOutcome, liveActivationsOf, pausedLayersOf, recordSettledLayers, resolveLayersOf, } from './site-hooks.js';
-import { collectHandles, deepFreeze, handleKey, treeRoots } from './tree-guard.js';
+import { collectHandles, deepFreeze, handleKey, hasIsland, treeRoots } from './tree-guard.js';
 const NO_ROWS = Object.freeze([]);
 const BOUND_ROWS = new WeakMap();
 /** Resolves a site (or two-step `above-prompt` band) into its layers, sites and cache key. */
@@ -13,13 +13,14 @@ export function prepareRenderTarget(input) {
     const live = liveActivationsOf(activations, ledger);
     const resolveLayers = (candidate) => resolveLayersOf(live, candidate, claim, ledger);
     const pausedLayers = (candidate) => pausedLayersOf(activations, candidate, claim, ledger);
-    if (!isAbovePromptSlot(site.slot)) {
+    const listSlot = rowListSlotOf(site.slot);
+    if (!listSlot) {
         const layers = resolveLayers(site);
         return { layers, sites: [site], composite: realmKeysOf(layers) };
     }
-    const listSite = input.sites.get(ABOVE_PROMPT_LIST_SITE);
+    const listSite = input.sites.get(listSlot);
     const listLayers = listSite ? resolveLayers(listSite) : [];
-    const band = site.slot === ABOVE_PROMPT_SITE
+    const band = isRowSite(site.slot)
         ? buildRowBand(site, listSite, listLayers, { resolveLayers, pausedLayers })
         : {
             rowSite: site,
@@ -36,7 +37,7 @@ export function prepareRenderTarget(input) {
         band,
     };
 }
-/** Paused row plugins to surface when a band drew nothing of its own and no live row hook ran. */
+/** Paused row layers to surface when a band drew nothing of its own and no live row hook ran. */
 export function pausedBandRows(band, coreOnly) {
     if (!coreOnly || !band || band.rowLayers.length > 0 || band.pausedRowPlugins.length === 0) {
         return undefined;
@@ -90,7 +91,7 @@ export async function dispatchBand(band) {
         tree = listed.tree;
     }
     const rowAnchors = rowAnchorsOf(reached);
-    const rowPlugins = band.event.slot === ABOVE_PROMPT_SITE ? rowPluginsOf(tree, rowAnchors) : [];
+    const rowPlugins = isRowSite(band.event.slot) ? rowPluginsOf(tree, rowAnchors) : [];
     return {
         result: { tree, layers: traces, core: withRowProps(band, rowPlugins) },
         handles: { breakerKeys, rowAnchors },
@@ -121,7 +122,10 @@ function withRowProps(band, rowPlugins) {
         },
     };
 }
-/** The rows of a direct `above-prompt-list` render: each a plugin and a handle-free tree the list accepts. */
+/**
+ * The rows of a direct `above-prompt-list` render: each a plugin and a tree the list accepts with no
+ * handle and no Island (neither can be vouched for when the caller made it).
+ */
 function requestedRows(props, listSite) {
     const validator = siteValidator(listSite);
     const rows = Array.isArray(props.rows) ? props.rows : [];
@@ -131,7 +135,7 @@ function requestedRows(props, listSite) {
         const { plugin, tree } = row;
         if (typeof plugin !== 'string' || plugin === '' || !validator.tree(tree).ok)
             return [];
-        if (collectHandles(tree).size > 0)
+        if (collectHandles(tree).size > 0 || hasIsland(tree))
             return [];
         return [deepFreeze({ plugin, tree: tree })];
     });

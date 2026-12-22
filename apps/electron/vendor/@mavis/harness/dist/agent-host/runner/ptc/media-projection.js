@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_IMAGES_PER_REQUEST } from '@mavis/agent-core/pi-turn-runner';
 import { multimodalDemotionTextNotes, selectMultimodalAttachments, } from '@mavis/agent-tools/multimodal-attachments';
 const SUPERSEDABLE_CUA_MEDIA_TOOLS = new Set([
     'computer_app_state',
@@ -67,7 +68,49 @@ function deduplicateIntermediateCuaScreenshots(media, cuaTargetKeys) {
         return !targetKey || latestIndexByTarget.get(targetKey) === index;
     });
 }
-/** Applies the same provider capability limits used for native user attachments. */
+/** Extracts PTC media capabilities from the Turn tool context and active resolved model facts. */
+export function resolvePtcContextMediaCapabilities(context) {
+    const model = context.parentAgentConfig.model;
+    if (!model || typeof model !== 'object' || Array.isArray(model))
+        return undefined;
+    const capabilities = Reflect.get(model, 'capabilities');
+    if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) {
+        return undefined;
+    }
+    const typed = capabilities;
+    return {
+        ...typed,
+        ...(typed.max_images_per_request === undefined && context.maxImagesPerRequest !== undefined
+            ? { max_images_per_request: context.maxImagesPerRequest }
+            : {}),
+        ...(context.externalizesRequestMedia === true ? { externalizesRequestMedia: true } : {}),
+    };
+}
+function toPtcSelectionCapabilities(capabilities) {
+    if (!capabilities)
+        return undefined;
+    const rawLimit = capabilities.max_images_per_request;
+    let parsed = Number.NaN;
+    if (typeof rawLimit === 'number') {
+        parsed = rawLimit;
+    }
+    else if (typeof rawLimit === 'string' && rawLimit.trim()) {
+        parsed = Number(rawLimit);
+    }
+    const requestCeiling = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_IMAGES_PER_REQUEST;
+    return {
+        ...capabilities,
+        max_attachments_count: requestCeiling,
+        ...(capabilities.externalizesRequestMedia === true
+            ? { max_request_body_bytes: undefined }
+            : {}),
+    };
+}
+/**
+ * Applies provider modality and byte limits to PTC child media while using the
+ * request-level image ceiling (`max_images_per_request`) rather than the
+ * single-message user attachment limit (`max_attachments_count`).
+ */
 export function projectPtcOuterMedia(media, capabilities, cuaTargetKeys) {
     const effectiveMedia = deduplicateIntermediateCuaScreenshots(media, cuaTargetKeys);
     const candidates = effectiveMedia.flatMap((delivery, index) => {
@@ -86,7 +129,7 @@ export function projectPtcOuterMedia(media, capabilities, cuaTargetKeys) {
             },
         ];
     });
-    const selected = selectMultimodalAttachments(candidates, capabilities);
+    const selected = selectMultimodalAttachments(candidates, toPtcSelectionCapabilities(capabilities));
     const statusByChild = new Map();
     for (const item of selected.kept) {
         recordStatus(statusByChild, item.candidate.delivery, 'delivered');

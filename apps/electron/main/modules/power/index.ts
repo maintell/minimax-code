@@ -39,13 +39,17 @@ import logger from "../../utils/logger";
 const state = {
     keepAwakeEnabled: false,
     remoteAccessEnabled: false,
+    computeConnectorEnabled: false,
+    computeConnectorWorkActive: false,
     localWorkActive: false,
     onExternalPower: false,
     computerUseActive: false,
 };
 /** Back-to-back Turns must not churn the OS assertion between them. */
 const LOCAL_WORK_RELEASE_DELAY_MS = 30000;
+const CONNECTOR_WORK_RELEASE_DELAY_MS = 30000;
 let localWorkReleaseTimer = null;
+let connectorWorkReleaseTimer = null;
 let currentMode = 'off';
 let currentBlockerId = null;
 let monitoringPowerSource = false;
@@ -68,7 +72,11 @@ const handleBatteryPower = () => {
 function computeMode(input) {
     if (input.computerUseActive)
         return 'display-sleep';
-    const hasWork = input.remoteAccessEnabled || input.localWorkActive;
+    // Prevent OS App Nap / mid-command sleep whenever a cloud chat is actively
+    // running a command or background job on this computer, even with the window hidden.
+    if (input.computeConnectorWorkActive)
+        return 'app-suspension';
+    const hasWork = input.remoteAccessEnabled || input.computeConnectorEnabled || input.localWorkActive;
     if (input.keepAwakeEnabled && hasWork && input.onExternalPower) {
         return 'app-suspension';
     }
@@ -156,6 +164,37 @@ export function setRemoteAccessEnabled(enabled) {
     state.remoteAccessEnabled = enabled;
     reconcile();
 }
+/** Having Cloud chat access enabled participates in keep-awake while on AC power. */
+export function setComputeConnectorEnabled(enabled) {
+    state.computeConnectorEnabled = enabled;
+    reconcile();
+}
+function clearConnectorWorkReleaseTimer() {
+    if (connectorWorkReleaseTimer === null)
+        return;
+    clearTimeout(connectorWorkReleaseTimer);
+    connectorWorkReleaseTimer = null;
+}
+/**
+ * Hold app-suspension while a cloud conversation is actively executing commands
+ * or background shell jobs on this computer, with a 30s release grace window.
+ */
+export function setComputeConnectorWorkActive(active) {
+    if (active) {
+        clearConnectorWorkReleaseTimer();
+        state.computeConnectorWorkActive = true;
+        reconcile();
+        return;
+    }
+    if (!state.computeConnectorWorkActive || connectorWorkReleaseTimer !== null)
+        return;
+    connectorWorkReleaseTimer = setTimeout(() => {
+        connectorWorkReleaseTimer = null;
+        state.computeConnectorWorkActive = false;
+        reconcile();
+    }, CONNECTOR_WORK_RELEASE_DELAY_MS);
+    connectorWorkReleaseTimer.unref?.();
+}
 function clearLocalWorkReleaseTimer() {
     if (localWorkReleaseTimer === null)
         return;
@@ -207,8 +246,11 @@ export function stopPowerSaveBlocker() {
         monitoringPowerSource = false;
     }
     clearLocalWorkReleaseTimer();
+    clearConnectorWorkReleaseTimer();
     state.keepAwakeEnabled = false;
     state.remoteAccessEnabled = false;
+    state.computeConnectorEnabled = false;
+    state.computeConnectorWorkActive = false;
     state.localWorkActive = false;
     state.onExternalPower = false;
     state.computerUseActive = false;

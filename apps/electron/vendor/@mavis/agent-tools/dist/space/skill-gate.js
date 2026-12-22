@@ -1,4 +1,5 @@
 import { markToolRejection, } from '@mavis/agent-core/tools';
+import { isTrustedManagedSkillResultDetails } from '@mavis/shared/local-runtime-managed-skills';
 /** Matches the `name` in the space SKILL.md frontmatter. */
 export const SPACE_SKILL_NAME = 'space';
 /**
@@ -59,7 +60,8 @@ export function trackSpaceSkillLoads(tool, loads = sharedSpaceSkillLoads, skillN
                 details?.kind === 'skill' &&
                 details.found === true &&
                 details.readable === true &&
-                details.skill === skillName) {
+                details.skill === skillName &&
+                isTrustedManagedSkillResultDetails(details)) {
                 loads.mark(ctx.sessionId, skillName);
             }
             return result;

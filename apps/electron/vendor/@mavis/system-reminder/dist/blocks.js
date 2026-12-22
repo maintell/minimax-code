@@ -673,11 +673,6 @@ export function buildActivePlanReminderBlock(plans) {
         '</active-plan-reminder>',
     ].join('\n');
 }
-export function buildAsyncAuditBlock() {
-    const followUp = `- For external state with no completion signal that needs a future Agent turn, use \`self_reminder\` with \`action=set\`, a positive integer \`delay_seconds\` and \`prompt\` for one check.\n` +
-        `  Each session allows one unfinished reminder. A duplicate set leaves it unchanged; use \`action=cancel\` alone when it is no longer needed.\n`;
-    return `<async-audit>\nReview pending async work before scheduling a follow-up:\n- If the current tool says it will resume this conversation when it finishes, rely on that result; no reminder is needed.\n- Waiting for a user reply alone needs no reminder.\n${followUp}</async-audit>`;
-}
 /** Periodic reminder of the current surface's system-prompt delivery protocol. */
 export function buildMediaOutputReminderBlock(_opts) {
     return [

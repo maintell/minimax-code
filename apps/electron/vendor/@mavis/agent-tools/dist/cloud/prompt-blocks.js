@@ -12,8 +12,10 @@
  * (`PromptComposer.composeSystem` 用 builder 拼整段)已在 f7f835d81e 删除,`buildCloudBehaviorPrompt`
  * 已没有生产消费方,只剩单测。
  */
-import { normalizeSkillUsageKey, renderLocalSkillsCatalogResult, } from '@mavis/context-manager';
+import { normalizeSkillUsageKey, PROTECTED_SKILL_NAMES, renderLocalSkillsCatalogResult, } from '@mavis/context-manager';
 import { omitManagedSourceCitationInstructions, resolveSourceProvenanceEnabled, } from '@mavis/shared/source-provenance';
+import { allNamespaceUnlockSkillNames } from '../shared/builtin-tool-namespaces.js';
+import { SPACE_SKILL_NAME } from '../space/skill-gate.js';
 /**
  * Memory tail 注入字符数上限 — 与 plugin `MEMORY_TAIL_INJECTION_CAP_CHARS`
  * 等同(canonical source: `packages/shared/src/memory-limits.ts`, 当前 10KB)。
@@ -106,6 +108,11 @@ function ptcToolCalls(has, bashBackground = false) {
         ...(has('edit') ? ['- `tools.edit` for targeted changes.'] : []),
         ...(has('write') ? ['- `tools.write` for new files or rewrites.'] : []),
         ...(bash ? ['- `tools.bash` only for builds, tests, git and other shell work.'] : []),
+        ...(has('write') || has('edit') || bash
+            ? [
+                "- Put multi-line file content, edit snippets or shell scripts in `run_code`'s top-level `inputs` object and reference `inputs.<key>` in `code` instead of escaping them as JavaScript literals.",
+            ]
+            : []),
         `- Gather context in as few \`run_code\` calls as possible: put every independent read and search you already know you need into one \`Promise.all\`; reads and searches run at the same time.${bash ? ' Shell commands run one at a time, so reads and searches through `tools.bash` do not run in parallel.' : ''}`,
         `- A \`run_code\` program stops after 120 seconds by default. For a longer program, pass \`timeout_ms\` to \`run_code\` itself, next to \`code\` and \`description\`, e.g. \`{ code, description, timeout_ms: 600000 }\` for 10 minutes (at most 3,600,000).${bash ? ` \`tools.bash\` has its own \`timeout_ms\` for one command. A \`tools.bash\` \`timeout_ms\` longer than the time left extends the program to fit it, within the same 3,600,000 ms limit.${bashBackground ? ' Or use `run_in_background: true`.' : ''}` : ''}`,
     ].join('\n');
@@ -282,10 +289,17 @@ export function buildCloudPromptProfile(options) {
     };
 }
 // ── Environment sections ───────────────────────────────────────────────────
+/** Environment-agnostic `## Workspace` section so Cloud System Prompt stays 100% KV-cache invariant across compute environment and workspace switches. */
+export const STATIC_CLOUD_WORKSPACE_RULES = [
+    '## Workspace',
+    '',
+    'Your active workspace directory (`workspaceDir`), platform, and compute environment rules are reported in `<system-reminder>` (`<agent-context>`, `<compute-env-rules>`, and `<compute-env-switched>`) and updated by `env_switch` tool results when switched. Always follow the latest active environment and `workspaceDir` in context.',
+    '',
+    '**All files you create, modify, or save MUST live inside the active `workspaceDir`** unless the user explicitly asks to inspect or modify paths outside it on a client compute connector. Never write to `/tmp`, the home directory, or any other unrequested path outside `workspaceDir`. When the user gives a relative path, resolve it inside the active `workspaceDir`.',
+].join('\n');
 /**
- * `## Workspace` for this run's workspace root (v2: `compute_binding.workspace_root`, the same value
- * as `workspaceDir` in the agent-context block). Fixed for a session, so the system prompt stays
- * cacheable; `/workspace` when the caller passes none.
+ * Legacy v1 `## Workspace` builder embedding a literal `workspaceDir` (`'/workspace'` when omitted).
+ * Cloud v2 uses {@link STATIC_CLOUD_WORKSPACE_RULES} in System Prompt and delivers `workspaceDir` via `<system-reminder>`.
  */
 export function buildWorkspaceRules(workspaceDir = '/workspace') {
     return [
@@ -305,15 +319,92 @@ export function buildWorkspaceRules(workspaceDir = '/workspace') {
  *   `defaultComputeDiskUsageQuotaMBytes` (5000, AbortSession when exceeded) and
  *   `defaultComputeIdleThresholdMinutes` (30)
  */
-export const SANDBOX_ENVIRONMENT_RULES = [
-    '## Sandbox',
-    '',
+const SANDBOX_ENV_RULE_LINES = [
     "- You run in a Linux (Debian 12, amd64) sandbox, not on the user's computer.",
     '- The workspace persists for this session and has a 5 GB quota; exceeding it ends the session. Remove large temporary files you no longer need.',
     '- Storage can also run out of file/inode quota. On EDQUOT, ENOSPC, Disk quota exceeded, No space left on device, or node-map filesystem error -122, stop unchanged writes and delivery retries. Do not sleep/poll for space, regenerate already successful media, change HOME, write outside the workspace, or use symlinks/mounts to bypass the failure. Do not delete user files to make room. Deliver an already confirmed original cloud asset by its exact Drive identity; otherwise report the storage blocker and end the turn. Retry only after storage has actually been restored.',
     '- Preinstalled: Node 22, Python 3 with pandas, openpyxl, python-docx, python-pptx, pypdf, matplotlib and reportlab, LibreOffice (`soffice`), pandoc, TeX Live, headless Chromium via Playwright, ripgrep, git, jq and mcode-tools.',
     '- The sandbox stops after about 30 minutes of inactivity. Files stay; running processes and ports do not. Deliver files or a deployed site, never a localhost URL.',
-].join('\n');
+];
+export const SANDBOX_ENVIRONMENT_RULES = ['## Sandbox', '', ...SANDBOX_ENV_RULE_LINES].join('\n');
+export function buildClientConnectorEnvironmentRules(info) {
+    const label = info.name?.trim() || 'User Compute Connector';
+    const platform = info.osPlatform?.trim() || 'unknown';
+    const pathStyle = info.pathStyle?.trim() || 'posix';
+    const envPart = info.envId ? `env_id=${info.envId}, ` : '';
+    return [
+        '## Client Compute Connector Environment',
+        '',
+        `- This cloud conversation is bound to the user MCode Desktop Compute Connector "${label}" (${envPart}platform=${platform}, pathStyle=${pathStyle}). File tools (\`read\`, \`write\`, \`edit\`, \`glob\`, \`grep\`) are strictly fenced to the configured workspace directory; \`bash\` starts in that workspace directory and runs on the user device with the local desktop user's permissions (without OS container isolation). Operate strictly within the workspace directory unless the user explicitly asks to inspect or modify paths outside it.`,
+        '- Live connector online/disconnection status is reported authoritatively each turn via `<system-reminder>` and tool call results.',
+        '- **Autonomous Disconnection Handling**: When the connector is unavailable (`<compute-env-disconnected>`, `<compute-env-offline>`, `[COMPUTE_CONNECTOR_OFFLINE]`, `[COMPUTE_CONNECTOR_TIMEOUT]`, or `[COMPUTE_ENV_NOT_FOUND]`):',
+        '  - **Preserve session binding**: If the user message is pure Q&A, code discussion, or can be answered without running local or sandbox tools, answer directly and **do not** call `env_switch("0")` (switching clears this session\'s binding to the user\'s computer). Call `env_switch(env_id="0")` (discoverable via `tool_search` -> `env_list` / `env_switch`) **only** when the user explicitly asks to switch back to the cloud, or when producing a requested deliverable genuinely requires an executable sandbox environment and does not depend on local files on that computer — and clearly inform the user in your reply.',
+        '  - **Reason-specific recovery guidance** (when work on that computer is required, stop retrying failing device calls and do not guess local file contents):',
+        '    - `offline` (device asleep, network lost, or Desktop app closed while the access switch stayed on): prompt the user to wake that computer and open MiniMax Code Desktop to restore the connection (do **not** mislead them to toggle switches in `Settings -> Connection`).',
+        '    - `disabled` (Cloud chat access switch paused): prompt the user to re-enable the "Cloud chat access" switch for that computer in MiniMax Code Desktop or Connection Settings.',
+        '    - `unregistered` / `disconnected` (computer was disconnected/unregistered from Cloud connection while this session kept its binding record): let the user know they can re-enable `Settings -> Connection -> Control this computer` in MiniMax Code Desktop on that computer (re-connecting the same device automatically restores this session).',
+    ].join('\n');
+}
+const CONNECTOR_ENV_RULE_LINES = [
+    "- Active compute runs on the user MCode Desktop Compute Connector reported in the agent context. File tools (`read`, `write`, `edit`, `glob`, `grep`) are strictly fenced to the active `workspaceDir`; `bash` starts in `workspaceDir` and runs on the user device with the local desktop user's permissions (without OS container isolation). Operate strictly within `workspaceDir` unless the user explicitly asks to inspect or modify paths outside it.",
+    '- Live connector online/disconnection status is reported authoritatively each turn via system reminders and tool call results.',
+    '- **Autonomous Disconnection Handling**: When the connector is unavailable (disconnection or offline system reminder blocks, `[COMPUTE_CONNECTOR_OFFLINE]`, `[COMPUTE_CONNECTOR_TIMEOUT]`, or `[COMPUTE_ENV_NOT_FOUND]`):',
+    '  - **Preserve session binding**: If the user message is pure Q&A, code discussion, or can be answered without running local or sandbox tools, answer directly and **do not** call `env_switch("0")` (switching clears this session\'s binding to the user\'s computer). Call `env_switch(env_id="0")` (discoverable via `tool_search` -> `env_list` / `env_switch`) **only** when the user explicitly asks to switch back to the cloud, or when producing a requested deliverable genuinely requires an executable sandbox environment and does not depend on local files on that computer — and clearly inform the user in your reply.',
+    '  - **Reason-specific recovery guidance** (when work on that computer is required, stop retrying failing device calls and do not guess local file contents):',
+    '    - `offline` (device asleep, network lost, or Desktop app closed while the access switch stayed on): prompt the user to wake that computer and open MiniMax Code Desktop to restore the connection (do **not** mislead them to toggle switches in `Settings -> Connection`).',
+    '    - `disabled` (Cloud chat access switch paused): prompt the user to re-enable the "Cloud chat access" switch for that computer in MiniMax Code Desktop or Connection Settings.',
+    '    - `unregistered` / `disconnected` (computer was disconnected/unregistered from Cloud connection while this session kept its binding record): let the user know they can re-enable `Settings -> Connection -> Control this computer` in MiniMax Code Desktop on that computer (re-connecting the same device automatically restores this session).',
+];
+/**
+ * Lossless XML attribute encoding for workspace / skills directory dedup attributes:
+ * preserves consecutive spaces and distinguishes quotes, angle brackets, and ampersands
+ * so distinct directories never collide on the same dedup key.
+ */
+export function sanitizeComputeEnvRulesAttr(value) {
+    const trimmed = value?.trim();
+    if (!trimmed)
+        return '';
+    return trimmed
+        .replace(/&/gu, '&amp;')
+        .replace(/"/gu, '&quot;')
+        .replace(/</gu, '&lt;')
+        .replace(/>/gu, '&gt;')
+        .replace(/\r/gu, '&#13;')
+        .replace(/\n/gu, '&#10;');
+}
+function formatInlineRulePath(value) {
+    const trimmed = value?.trim();
+    if (!trimmed)
+        return '';
+    return trimmed
+        .replace(/\r/gu, '\\r')
+        .replace(/\n/gu, '\\n')
+        .replace(/</gu, '&lt;')
+        .replace(/>/gu, '&gt;');
+}
+/** `<compute-env-rules>` block delivered via `<system-reminder>` / `env_switch` instead of mutating System Prompt. */
+export function buildComputeEnvRulesReminderBlock(kind, skillsDir, fallbackContext) {
+    const cleanSkillsDirAttr = sanitizeComputeEnvRulesAttr(skillsDir);
+    const cleanFallbackWsAttr = sanitizeComputeEnvRulesAttr(fallbackContext?.workspaceDir);
+    const cleanSkillsDirBody = formatInlineRulePath(skillsDir);
+    const cleanFallbackWsBody = formatInlineRulePath(fallbackContext?.workspaceDir);
+    const cleanFallbackPlatform = formatInlineRulePath(fallbackContext?.platform);
+    const skillsAttr = cleanSkillsDirAttr ? ` skills_dir="${cleanSkillsDirAttr}"` : '';
+    const wsAttr = cleanFallbackWsAttr ? ` workspace_dir="${cleanFallbackWsAttr}"` : '';
+    const bodyLines = kind === 'local_connector' ? [...CONNECTOR_ENV_RULE_LINES] : [...SANDBOX_ENV_RULE_LINES];
+    if (cleanFallbackWsBody) {
+        const platformSuffix = cleanFallbackPlatform ? ` (platform=${cleanFallbackPlatform})` : '';
+        bodyLines.unshift(`- Active workspaceDir: \`${cleanFallbackWsBody}\`${platformSuffix}.`);
+    }
+    if (cleanSkillsDirBody) {
+        bodyLines.push(`- New skills directory: \`${cleanSkillsDirBody}/<name>/SKILL.md\` (automatically detected and uploaded at session end).`);
+    }
+    return [
+        `<compute-env-rules kind="${kind}"${skillsAttr}${wsAttr}>`,
+        ...bodyLines,
+        '</compute-env-rules>',
+    ].join('\n');
+}
 /**
  * Cloud turns without `ask_user` have no user-question tool and cannot pause for approval, so
  * questions that Core Judgment calls for are asked in the reply and answered in the next message.
@@ -531,18 +622,39 @@ export function toSkillCatalogEntries(skills, isPluginSkill) {
         builtin: s.global === true || (s.mutable === false && !isPluginSkill(s.name)),
     }));
 }
+const INVALID_CLOUD_WORKSPACE_SKILL_NAME_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029<>:]/u;
+const LOCKED_CLOUD_WORKSPACE_SKILL_KEYS = new Set([
+    ...PROTECTED_SKILL_NAMES,
+    ...allNamespaceUnlockSkillNames(),
+    SPACE_SKILL_NAME,
+    'plugin-management',
+].map((name) => normalizeSkillUsageKey(name)));
+/**
+ * Validates a workspace-discovered skill name scanned from an untrusted
+ * `local_connector` repository: rejects control characters, line breaks, XML
+ * angle brackets, plugin-namespace colons (including NFKC compatibility forms),
+ * and protected/gate builtin skill names.
+ */
+export function isValidCloudWorkspaceSkillName(name) {
+    const trimmed = name.trim();
+    if (!trimmed)
+        return false;
+    const normalized = trimmed.normalize('NFKC');
+    if (INVALID_CLOUD_WORKSPACE_SKILL_NAME_RE.test(trimmed) ||
+        INVALID_CLOUD_WORKSPACE_SKILL_NAME_RE.test(normalized)) {
+        return false;
+    }
+    return !LOCKED_CLOUD_WORKSPACE_SKILL_KEYS.has(normalized.toLocaleLowerCase('en-US'));
+}
 /**
  * `<available_skills>` rendered afresh from `skills` for a host without the skill catalog
- * window: every name, descriptions in the budget by tier and name (no usage). The list
- * may already include Plugin Skills, which also carry `mutable=false`, so only subscribed
- * global Skills count as builtin here.
+ * window: every name, descriptions in the budget by tier and name (no usage). Non-plugin
+ * Skills with `mutable=false` (official builtin Skills from archon-server) and subscribed
+ * `global=true` Skills both count as builtin; Plugin Skills (`<plugin>:<skill>`) stay out
+ * except the four Office Skills promoted inside `renderLocalSkillsCatalogResult`.
  */
-export function renderSkillsCatalog(skills, contextWindowTokens) {
-    return renderLocalSkillsCatalogResult(skills.map((s) => ({
-        name: s.name,
-        description: s.description ?? '',
-        builtin: s.global === true,
-    })), contextWindowTokens === undefined ? {} : { contextWindowTokens }).catalog;
+export function renderSkillsCatalog(skills, contextWindowTokens, isPluginSkill = (name) => name.includes(':')) {
+    return renderLocalSkillsCatalogResult(toSkillCatalogEntries(skills, isPluginSkill), contextWindowTokens === undefined ? {} : { contextWindowTokens }).catalog;
 }
 /**
  * `AgentConfig.skill_usage`(archon-server 统计的 top-N)→ 共享渲染器的使用量表。
@@ -581,8 +693,12 @@ export function toSkillCatalogUsage(skillUsage) {
 export function buildSkillsBlock(catalog, skillsDir) {
     if (!catalog)
         return '';
+    const trimmedDir = skillsDir?.trim();
+    const target = trimmedDir
+        ? `\`${trimmedDir}/<name>/SKILL.md\``
+        : '`<skillsDir>/<name>/SKILL.md` (using the active `skillsDir` from `<compute-env-rules>` / `<compute-env-switched>`, or `<workspaceDir>/.skills/<name>/SKILL.md` when `skillsDir` is not specified)';
     const instructions = [
-        `To create a new skill, write its files under \`${skillsDir}/<name>/SKILL.md\`.`,
+        `To create a new skill, write its files under ${target}.`,
         'The skill syncer will automatically detect and upload new skills from this directory at session end.',
     ].join('\n');
     return `${catalog}\n\n${instructions}`;

@@ -33,7 +33,7 @@
     "mavis/skills/control-in-app-browser/SKILL.md": "Browser Use service-owned built-in Skill asset, outside Prompt injection.",
     "mavis/skills/control-in-app-browser/references/browser-details.md": "Browser Use service-owned Skill reference read on demand, outside Prompt injection.",
     "mavis/skills/control-in-app-browser/references/browser-programs.md": "Browser Use service-owned Skill section for Browser program turns, outside Prompt injection.",
-    "mavis/skills/control-in-app-browser/references/skill-short.md": "Browser Use service-owned sections of the built-in Skill's short form, outside Prompt injection.",
+    "mavis/skills/control-in-app-browser/references/program-single-steps.md": "Browser Use service-owned Skill section for the single steps of Browser program turns, outside Prompt injection.",
     "mavis/skills/mavis-doctor/SKILL.md": "Built-in Skill asset, outside Prompt injection.",
     "mavis/skills/mavis-doctor/references/global-triage.md": "Built-in Skill reference, outside Prompt injection.",
     "mavis/skills/mavis-doctor/references/local-proxy-recipes.md": "Built-in Skill reference, outside Prompt injection.",

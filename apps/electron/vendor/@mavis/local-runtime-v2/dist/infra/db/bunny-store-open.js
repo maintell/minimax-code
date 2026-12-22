@@ -1,4 +1,5 @@
-import { existsSync, renameSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BUNNY_DATABASE_RELATIVE_PATH } from '@mavis/shared/local-runtime-paths';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -8,7 +9,15 @@ import { logger } from '../logging/logger.js';
 import { incrementMetric } from '../logging/metrics.js';
 import { BUNNY_INITIALIZED_AT_KEY, BUNNY_STORE_CREATED_AT_KEY, readBunnySetting, writeBunnySetting, } from './bunny-store.js';
 import { BUNNY_STORE_MIGRATION_HISTORY_TABLE, BUNNY_STORE_MIGRATIONS, } from './bunny-store-migrations.js';
-import { BUNNY_STORE_TABLE_METADATA } from './schema/bunny-store.js';
+import { BUNNY_ASSIGNMENT_TASK_TABLE_NAME, BUNNY_STORE_TABLE_METADATA } from './schema/bunny-store.js';
+class BunnyStoreSchemaMismatchError extends Error {
+    mismatch;
+    constructor(mismatch) {
+        super(`BunnyStoreSchemaMismatchError: Bunny store schema mismatch (${mismatch})`);
+        this.name = 'BunnyStoreSchemaMismatchError';
+        this.mismatch = mismatch;
+    }
+}
 function bunnyStoreOpenMetricLabels(store) {
     if (store.unavailable !== undefined)
         return { outcome: 'unavailable', reason: 'open_error' };
@@ -160,9 +169,9 @@ function openUnavailableBunnyStore(options, reason) {
 /**
  * 打开 `<dataDir>/bunny/data/bunny.sqlite` 并跑完 Bunny 库迁移。
  *
- * 不套用大库的备份、隔离和严格通道：文件损坏或表结构对不上时，把它改名为
- * `bunny.sqlite.corrupt-<ms>` 再建一个空库，并打 error 日志。迁移可以重复执行。
- * 其余打开失败照常抛出。
+ * 仅在确认物理损坏或非 SQLite 文件时改名为 `bunny.sqlite.corrupt-<ms>` 并新建空库；
+ * 迁移完成后仍缺表/缺列（`schema_mismatch`）或遇到权限、锁忙等非损坏错误时，严禁改名或覆写原库，
+ * 直接抛出错误并由 `openBunnyStoreOrUnavailable` 无损降级为内存空库。
  *
  * @internal 运行时经 openBunnyStoreLazily 打开；导出只给需要真实 Bunny 库的测试用。
  */
@@ -173,26 +182,23 @@ export function openBunnyStore(options) {
         relativePath: BUNNY_DATABASE_RELATIVE_PATH,
         ...(options.sqlite3ModulePath ? { sqlite3ModulePath: options.sqlite3ModulePath } : {}),
     };
-    let client = new DatabaseClient(clientOptions);
-    const path = client.databasePath;
+    const path = join(options.dataDir, BUNNY_DATABASE_RELATIVE_PATH);
     let rebuild;
-    if (existsSync(path) && !hasIntegrity(client, path)) {
-        // The check uses its own read-only connection; drop any handle before moving the files.
-        client.close();
-        rebuild = quarantine(path, nowMs(), 'integrity_check_failed');
-        client = new DatabaseClient(clientOptions);
+    if (existsSync(path)) {
+        const inspected = inspectExistingStore(options.sqlite3ModulePath, path);
+        if (inspected.status === 'corrupt') {
+            rebuild = quarantine(path, nowMs(), 'integrity_check_failed');
+        }
+        else if (inspected.status === 'schema_mismatch') {
+            throw new BunnyStoreSchemaMismatchError(inspected.mismatch);
+        }
     }
+    const client = new DatabaseClient(clientOptions);
     try {
-        migrate(client);
-        const mismatch = schemaMismatch(client);
+        migrate(client.rawDb);
+        const mismatch = schemaMismatchRaw(client.rawDb);
         if (mismatch) {
-            client.close();
-            rebuild = quarantine(path, nowMs(), 'schema_mismatch', mismatch);
-            client = new DatabaseClient(clientOptions);
-            migrate(client);
-            const again = schemaMismatch(client);
-            if (again)
-                throw new Error(`Bunny store schema mismatch after rebuild: ${again}`);
+            throw new BunnyStoreSchemaMismatchError(mismatch);
         }
         seedSettings(client.db, nowMs());
     }
@@ -218,24 +224,111 @@ export function openBunnyStore(options) {
         close: () => opened.close(),
     };
 }
-function migrate(client) {
-    runMigrations(client.rawDb, BUNNY_STORE_MIGRATIONS, {
+/**
+ * 回移到不支持 SSH 的构建时传 supportsSsh=false；历史 SSH v19/22/23 与本机库版本重叠。
+ * 在迁移和启动清扫前拒开，避免把没有本机会话的远端任务误删。
+ * @internal
+ */
+export function assertBunnyStoreCompatibility(db, supported, supportsSsh) {
+    const history = BUNNY_STORE_MIGRATION_HISTORY_TABLE;
+    const hasHistory = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(history);
+    if (hasHistory &&
+        db.prepare(`SELECT 1 FROM ${history} WHERE version > ? LIMIT 1`).get(supported)) {
+        throw new Error(`newer Bunny store, supported through v${supported}`);
+    }
+    if (!supportsSsh &&
+        (db
+            .prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?')
+            .get(BUNNY_ASSIGNMENT_TASK_TABLE_NAME, 'executor_runtime_id') ||
+            db
+                .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN (
+            'assignment_peer_cursors', 'assignment_peer_seen', 'assignment_peer_meta',
+            'assignment_executor_tasks', 'assignment_executor_outbox'
+          ) LIMIT 1`)
+                .get())) {
+        throw new Error('SSH Bunny store is not supported by this build');
+    }
+}
+function migrate(db) {
+    assertBunnyStoreCompatibility(db, Math.max(...BUNNY_STORE_MIGRATIONS.map((step) => step.version)), BUNNY_STORE_TABLE_METADATA.some((table) => table.name === BUNNY_ASSIGNMENT_TASK_TABLE_NAME &&
+        table.columns.some((column) => column === 'executor_runtime_id')));
+    runMigrations(db, BUNNY_STORE_MIGRATIONS, {
         historyTable: BUNNY_STORE_MIGRATION_HISTORY_TABLE,
     });
 }
-function hasIntegrity(client, path) {
-    try {
-        return client.hasValidIntegrity(path);
-    }
-    catch {
-        // "file is not a database" and similar open failures count as corruption.
+function isPhysicalCorruptionError(error) {
+    const code = typeof error === 'object' && error !== null && 'code' in error
+        ? String(error.code ?? '')
+        : '';
+    if (code.startsWith('SQLITE_CORRUPT') || code.startsWith('SQLITE_NOTADB'))
+        return true;
+    const message = error instanceof Error ? error.message : String(error);
+    return /file is not a database|database disk image is malformed/iu.test(message);
+}
+function isIntegrityCheckOk(rows) {
+    if (rows.length !== 1 || typeof rows[0] !== 'object' || rows[0] === null)
         return false;
+    return Object.values(rows[0])[0] === 'ok';
+}
+function inspectCopiedProbeDb(probeDb) {
+    probeDb.exec('PRAGMA cache_size = -32768');
+    if (!isIntegrityCheckOk(probeDb.prepare('PRAGMA integrity_check').all())) {
+        return { status: 'corrupt' };
+    }
+    migrate(probeDb);
+    const mismatch = schemaMismatchRaw(probeDb);
+    return mismatch ? { status: 'schema_mismatch', mismatch } : { status: 'ok' };
+}
+/**
+ * Dry-runs physical integrity, pending idempotent migrations, and post-migration schema verification
+ * on an isolated temporary copy of `bunny.sqlite` (and `-wal` when present) before opening any
+ * SQLite handle on the live path. When a store has a schema mismatch (even on an older migration
+ * version or with live `-wal`/`-shm` sidecars), the live `bunny.sqlite`, `-wal`, and `-shm` files
+ * are never opened or touched by SQLite and keep their exact bytes.
+ */
+function inspectExistingStore(sqlite3ModulePath, databasePath) {
+    const probeDir = mkdtempSync(join(tmpdir(), 'bunny-store-probe-'));
+    const probePath = join(probeDir, 'bunny.sqlite');
+    let probeDb;
+    try {
+        copyFileSync(databasePath, probePath);
+        if (existsSync(`${databasePath}-wal`)) {
+            copyFileSync(`${databasePath}-wal`, `${probePath}-wal`);
+        }
+        const Database = loadSqlite3Constructor(sqlite3ModulePath);
+        try {
+            probeDb = new Database(probePath, { fileMustExist: true });
+        }
+        catch (error) {
+            if (isPhysicalCorruptionError(error))
+                return { status: 'corrupt' };
+            throw error;
+        }
+        try {
+            return inspectCopiedProbeDb(probeDb);
+        }
+        catch (error) {
+            if (isPhysicalCorruptionError(error))
+                return { status: 'corrupt' };
+            throw error;
+        }
+    }
+    finally {
+        try {
+            probeDb?.close();
+        }
+        catch {
+            // Ignore probe cleanup close error.
+        }
+        rmSync(probeDir, { recursive: true, force: true });
     }
 }
 /** 返回第一处结构不符的描述；结构正确时返回 undefined。 */
-function schemaMismatch(client) {
+function schemaMismatchRaw(rawDb) {
     for (const table of BUNNY_STORE_TABLE_METADATA) {
-        const columns = new Set(client.rawDb
+        const columns = new Set(rawDb
             .prepare(`PRAGMA table_info(${table.name})`)
             .all()
             .map((row) => row.name));

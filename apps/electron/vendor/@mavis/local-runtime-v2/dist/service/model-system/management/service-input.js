@@ -1,4 +1,5 @@
 import { LocalModelProviderError } from '../contracts.js';
+import { MIN_MODEL_CONTEXT_WINDOW, formatModelContextWindowTooSmallMessage, } from '../connectivity/context-window-floor.js';
 import { isModelProviderApi } from '../identity.js';
 import { isMiniMaxM3ModelId, normalizeModelThinkingEffortOptions, } from '../resolution/model-ref.js';
 const MASKED_KEY_MARKER = '****';
@@ -91,7 +92,7 @@ function modelFromInput(model, existing, implicitCustomProviderThinking) {
     const defaultThinkingConfig = defaultThinkingConfigForInput(model, existing, effortOptions, implicitCustomProviderThinking);
     const nextModel = {
         ...existing,
-        ...modelMetadataFields(model),
+        ...modelMetadataFields(model, existing?.limit?.context),
         ...(model.capabilities
             ? { capabilities: { ...existing?.capabilities, ...model.capabilities } }
             : {}),
@@ -102,7 +103,33 @@ function modelFromInput(model, existing, implicitCustomProviderThinking) {
     if (model.reasoning === false && !model.thinkingConfig?.mode) {
         delete nextModel.thinking_config;
     }
+    clearAnsweredThinkingTiers(nextModel, model, effortOptions);
     return nextModel;
+}
+/**
+ * Whether the input answers for the thinking tiers at all. A partial patch
+ * (`limit`, `displayName`) never mentions them and keeps the stored tiers.
+ */
+function answersThinkingTiers(model) {
+    return model.effortOptions !== undefined || model.reasoning === false;
+}
+/**
+ * An answering input owns the stored tiers: tiers that normalize to nothing, or
+ * an explicit `reasoning: false` without tiers, must not survive the
+ * `...existing` spread as stale thinking metadata. Otherwise a refresh that
+ * reports "this model cannot think" would keep reporting the saved tiers.
+ */
+function clearAnsweredThinkingTiers(target, model, effortOptions) {
+    if (effortOptions || !answersThinkingTiers(model))
+        return;
+    const thinking = { ...(target.thinking ?? {}) };
+    delete thinking.effort;
+    delete thinking.defaultEffort;
+    delete thinking.effortOptions;
+    if (Object.keys(thinking).length > 0)
+        target.thinking = thinking;
+    else
+        delete target.thinking;
 }
 function defaultThinkingConfigForInput(model, existing, effortOptions, implicitCustomProviderThinking) {
     if (!implicitCustomProviderThinking)
@@ -113,10 +140,10 @@ function defaultThinkingConfigForInput(model, existing, effortOptions, implicitC
         return undefined;
     return { mode: 'switchable', default_value: 'true' };
 }
-function modelMetadataFields(model) {
+function modelMetadataFields(model, existingContextLimit) {
     const fields = {};
     const configurationSource = normalizeModelConfigurationSource(model.configurationSource);
-    const limit = normalizeModelLimit(model.limit);
+    const limit = normalizeModelLimit(model.limit, existingContextLimit);
     if (model.displayName)
         fields.name = model.displayName;
     if (configurationSource)
@@ -190,15 +217,18 @@ function mergeModelConfig(current, patch) {
     };
 }
 function applyEffortOptions(merged, current, patch, input) {
-    if (input.effortOptions === undefined)
+    if (!answersThinkingTiers(input))
         return;
+    // Read the answer from the input itself: `patch` spreads `existing`, so a
+    // stale `patch.thinking.effortOptions` must never decide the outcome.
+    const effortOptions = normalizeModelThinkingEffortOptions(input.effortOptions);
     const thinking = { ...(current.thinking ?? {}), ...(patch.thinking ?? {}) };
     delete thinking.effort;
-    if (patch.thinking?.effortOptions)
-        thinking.effortOptions = patch.thinking.effortOptions;
+    delete thinking.defaultEffort;
+    if (effortOptions)
+        thinking.effortOptions = effortOptions;
     else
         delete thinking.effortOptions;
-    delete thinking.defaultEffort;
     if (Object.keys(thinking).length > 0)
         merged.thinking = thinking;
     else
@@ -212,7 +242,7 @@ function applyThinkingCleanup(merged, modelId, input) {
     delete merged.thinking_config;
     delete merged.variants;
 }
-function normalizeModelLimit(limit) {
+function normalizeModelLimit(limit, existingContextLimit) {
     if (!limit)
         return undefined;
     for (const [name, value] of Object.entries(limit)) {
@@ -220,9 +250,17 @@ function normalizeModelLimit(limit) {
             throw new LocalModelProviderError(400, `Model ${name} limit must be a positive integer`, 'VALIDATION_ERROR');
         }
     }
+    assertModelContextWindowFloor(limit.context, existingContextLimit);
     return {
         ...(limit.context !== undefined ? { context: limit.context } : {}),
         ...(limit.output !== undefined ? { output: limit.output } : {}),
     };
+}
+function assertModelContextWindowFloor(contextLimit, existingContextLimit) {
+    if (contextLimit !== undefined &&
+        contextLimit < MIN_MODEL_CONTEXT_WINDOW &&
+        contextLimit !== existingContextLimit) {
+        throw new LocalModelProviderError(400, formatModelContextWindowTooSmallMessage(contextLimit), 'VALIDATION_ERROR');
+    }
 }
 //# sourceMappingURL=service-input.js.map

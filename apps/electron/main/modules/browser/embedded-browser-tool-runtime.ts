@@ -13,7 +13,6 @@ const VERIFIED_FILL_SAMPLE_COUNT = 4;
 const VERIFIED_FILL_SAMPLE_DELAY_MS = 50;
 const TEXT_INPUT_COMPLETION_BUFFER_MS = 30000;
 const TEXT_INPUT_CDP_EVENT_ESTIMATE_MS = 20;
-const ELECTRON_CLICK_NAVIGATION_DETECTION_MS = 100;
 const LEGACY_ACTIONS_REQUIRING_ADDRESSABLE_TARGET = new Set([
     'check',
     'uncheck',
@@ -99,11 +98,19 @@ function normalizeAgentQueryArgs(args) {
                 ? ['text', 'limit']
                 : kind === 'dom' || kind === 'text'
                     ? // Same contract as the shared query schema: offset counts characters,
-                        // or matches with all: true, which alone takes limit.
-                        ['selector', 'maxChars', 'offset', 'all', ...(args.all === true ? ['limit'] : [])]
+                        // or matches with all: true, which alone takes limit. __compactPage is
+                        // the compact tool's own flag for the model's single-step reads.
+                        [
+                            'selector',
+                            'maxChars',
+                            'offset',
+                            'all',
+                            '__compactPage',
+                            ...(args.all === true ? ['limit'] : []),
+                        ]
                     : kind === 'rows'
                         ? // Row selector plus field map; offset/limit count rows.
-                            ['selector', 'fields', 'offset', 'limit', 'maxChars']
+                            ['selector', 'fields', 'offset', 'limit', 'maxChars', '__compactPage']
                         : kind === 'console'
                             ? ['levels', 'filter', 'limit']
                             : kind === 'network'
@@ -272,6 +279,10 @@ export class EmbeddedBrowserToolRuntime {
      * had a Core page lost it.
      */
     async ensureSharedPageContext(tab, signal) {
+        const initialWebContents = this.host.getWebContents(tab);
+        if ((!initialWebContents || initialWebContents.isDestroyed()) && this.host.ensureTabPage) {
+            await this.host.ensureTabPage(tab);
+        }
         const webContents = this.host.getWebContents(tab);
         // Unit hosts and early tab initialization deliberately expose no
         // WebContents. Keep the mature controller path as a compatibility seam;
@@ -317,8 +328,7 @@ export class EmbeddedBrowserToolRuntime {
                 commandTimeoutMs: BROWSER_TIMEOUTS.cdpCommand,
                 inputCoordinateScaleProvider: () => tab.controller.getInputCoordinateScale(),
                 beforePointerAction: (event) => tab.controller.prepareAgentCursorMove(event.point),
-                clickNavigationDetectionMs: ELECTRON_CLICK_NAVIGATION_DETECTION_MS,
-                captureScreenshot: (captureInput) => this.captureElectronCoreScreenshot(tab, captureInput),
+                captureScreenshot: (captureInput, context) => this.captureElectronCoreScreenshot(tab, captureInput, context.signal),
                 readLiveFormState: () => this.host.isBrowserReadV2Enabled(),
             });
             const created = new ElectronBrowserPageContext({
@@ -530,8 +540,8 @@ export class EmbeddedBrowserToolRuntime {
             ? { cssWidth: css.width, cssHeight: css.height }
             : undefined;
     }
-    async captureElectronCoreScreenshot(tab, input) {
-        const capture = await this.host.captureTabScreenshot(tab, input);
+    async captureElectronCoreScreenshot(tab, input, signal) {
+        const capture = await this.host.captureTabScreenshot(tab, input, signal);
         const cssSize = this.resolveCaptureCssSize(tab, input, capture);
         const result = {
             success: true,
@@ -540,6 +550,14 @@ export class EmbeddedBrowserToolRuntime {
             height: capture.height,
             ...(cssSize ?? {}),
             data: capture.data,
+            ...(capture.truncated === true ? { truncated: true } : {}),
+            ...(typeof capture.capturedHeight === 'number'
+                ? { capturedHeight: capture.capturedHeight }
+                : {}),
+            ...(typeof capture.pageHeight === 'number' ? { pageHeight: capture.pageHeight } : {}),
+            ...(typeof capture.note === 'string' && capture.note.length > 0
+                ? { note: capture.note }
+                : {}),
             ...(capture.timing ? { captureTiming: capture.timing } : {}),
         };
         const filePath = asString(input.file_path);
@@ -2258,6 +2276,7 @@ export function projectSharedCoreResult(tool, result) {
         'consecutiveMisses',
         'candidates',
         'region',
+        'note',
     ];
     const actionKeys = {
         click: ['target', 'effect', 'navigation', 'download', 'interactability'],
@@ -2303,7 +2322,16 @@ export function projectSharedCoreResult(tool, result) {
             'fullOutputRows',
             'fullOutputComplete',
         ],
-        screenshot: ['format', 'width', 'height', 'cssWidth', 'cssHeight', 'data', 'file_path'],
+        screenshot: [
+            'format',
+            'width',
+            'height',
+            'cssWidth',
+            'cssHeight',
+            'capturedHeight',
+            'data',
+            'file_path',
+        ],
         run_script: [
             'filename',
             'value',
@@ -2580,6 +2608,7 @@ function projectSharedCoreEffect(value) {
         'focused',
         'matchesExpected',
         'containsExpected',
+        'partialReadBack',
         'hovered',
         'tooltipObserved',
         'checked',

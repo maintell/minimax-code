@@ -313,6 +313,10 @@ function isUtilityPromptSuggestionPolicy(value) {
     return isRecord(value) && !Array.isArray(value);
 }
 /** Same lenient envelope check as the prompt-suggestion policy; Main parses fields. */
+function isUtilityGenUiPolicy(value) {
+    return isRecord(value) && !Array.isArray(value);
+}
+/** Same lenient envelope check as the prompt-suggestion policy; Main parses fields. */
 function isUtilityAdvisorPolicy(value) {
     return isRecord(value) && !Array.isArray(value);
 }
@@ -327,15 +331,12 @@ function isUtilityAccountHoldPolicy(value) {
 function isUtilityToolResultCompactionConfig(value) {
     if (value === undefined)
         return true;
-    if (!isRecord(value) ||
-        !hasOnlyKeys(value, ['maxInlineBytes', 'mcpDetailsMaxInlineBytes', 'checkpointSharedPrefix'])) {
+    if (!isRecord(value) || !hasOnlyKeys(value, ['maxInlineBytes', 'mcpDetailsMaxInlineBytes'])) {
         return false;
     }
     return ((value.maxInlineBytes === undefined || isPositiveSafeInteger(value.maxInlineBytes)) &&
         (value.mcpDetailsMaxInlineBytes === undefined ||
-            isPositiveSafeInteger(value.mcpDetailsMaxInlineBytes)) &&
-        (value.checkpointSharedPrefix === undefined ||
-            typeof value.checkpointSharedPrefix === 'boolean'));
+            isPositiveSafeInteger(value.mcpDetailsMaxInlineBytes)));
 }
 /**
  * Envelope check only, like the Bunny policy: main normalizes the switches and the runtime
@@ -368,6 +369,7 @@ export function isUtilityControlMessage(value) {
                 'runawayGuardConfig',
                 'accountHoldPolicy',
                 'promptSuggestionPolicy',
+                'genUiPolicy',
                 'advisorPolicy',
                 'bunnyPolicy',
                 'startupExecutionPolicy',
@@ -402,6 +404,7 @@ export function isUtilityControlMessage(value) {
                     isUtilityAccountHoldPolicy(value.accountHoldPolicy)) &&
                 (value.promptSuggestionPolicy === undefined ||
                     isUtilityPromptSuggestionPolicy(value.promptSuggestionPolicy)) &&
+                (value.genUiPolicy === undefined || isUtilityGenUiPolicy(value.genUiPolicy)) &&
                 (value.advisorPolicy === undefined || isUtilityAdvisorPolicy(value.advisorPolicy)) &&
                 (value.bunnyPolicy === undefined || isUtilityBunnyPolicy(value.bunnyPolicy)) &&
                 (value.collectionPolicy === undefined || isCollectionPolicy(value.collectionPolicy)) &&
@@ -429,12 +432,21 @@ export function isUtilityControlMessage(value) {
                 (value.locale === 'en' || value.locale === 'zh'));
         case 'runtime-computer-use-connect':
             return (hasMessageKeys(value, ['type', 'generation']) && isPositiveSafeInteger(value.generation));
+        case 'runtime-ssh-peer-connect':
+            return (hasMessageKeys(value, ['type', 'requestId', 'runtimeId', 'connectionId']) &&
+                isSafeBrokerRequestId(value.requestId) &&
+                typeof value.runtimeId === 'string' &&
+                value.runtimeId.length > 0 &&
+                value.runtimeId.length <= 256 &&
+                isSafeBrokerRequestId(value.connectionId));
         case 'runtime-runaway-guard-config':
             return hasMessageKeys(value, ['type', 'config']) && isUtilityRunawayGuardConfig(value.config);
         case 'runtime-account-hold-policy':
             return hasMessageKeys(value, ['type', 'policy']) && isUtilityAccountHoldPolicy(value.policy);
         case 'runtime-prompt-suggestion-policy':
             return (hasMessageKeys(value, ['type', 'policy']) && isUtilityPromptSuggestionPolicy(value.policy));
+        case 'runtime-gen-ui-policy':
+            return hasMessageKeys(value, ['type', 'policy']) && isUtilityGenUiPolicy(value.policy);
         case 'runtime-advisor-policy':
             return hasMessageKeys(value, ['type', 'policy']) && isUtilityAdvisorPolicy(value.policy);
         case 'runtime-bunny-policy':
@@ -614,7 +626,8 @@ export function isBrowserBrokerRequestMessage(value) {
     }
     if (value.context.ephemeral !== undefined && value.context.ephemeral !== true)
         return false;
-    if (value.context.bunnyBrowserHandoff !== undefined && value.context.bunnyBrowserHandoff !== true) {
+    if (value.context.bunnyBrowserHandoff !== undefined &&
+        value.context.bunnyBrowserHandoff !== true) {
         return false;
     }
     if (typeof value.context.sessionId !== 'string' || value.context.sessionId.length === 0) {

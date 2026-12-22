@@ -244,21 +244,64 @@ function isSeparateWorktree(workspace, resultCode, gitDir, gitCommonDir) {
         return false;
     return resolve(workspace, gitDir) !== resolve(workspace, gitCommonDir);
 }
-export async function getGitBranches(workspace, includeRemote) {
-    if (!(await isGitRepo(workspace))) {
-        return {
-            success: false,
-            current: '',
-            branches: [],
-            error: 'Not a git repository',
-        };
+export const REMOTE_GIT_ENV = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+// Prefer the longest match when remote names themselves contain slashes.
+export async function configuredRemotes(workspace) {
+    const result = await git(['remote'], workspace);
+    if (result.code === 0)
+        return lines(result.stdout).sort((a, b) => b.length - a.length);
+}
+async function listRemoteBranches(workspace) {
+    const remotes = await configuredRemotes(workspace);
+    const failed = new Set();
+    const branches = new Set();
+    await mapWithConcurrency(remotes ?? [], 4, async (name) => {
+        const result = await git(['ls-remote', '--heads', '--', name], workspace, {
+            timeoutMs: 12_000,
+            env: REMOTE_GIT_ENV,
+        });
+        if (result.code !== 0) {
+            failed.add(name);
+            return;
+        }
+        for (const line of lines(result.stdout)) {
+            const branch = line.split('\trefs/heads/')[1];
+            if (branch && branch !== 'HEAD')
+                branches.add(`${name}/${branch}`);
+        }
+    });
+    // A successful remote's list is authoritative, even when it has no heads.
+    if (remotes && !failed.size)
+        return { remote: [...branches].sort() };
+    const cached = await git(['for-each-ref', '--format=%(refname:strip=2)%09%(symref)', 'refs/remotes'], workspace);
+    for (const line of lines(cached.stdout)) {
+        const [branch, symbolic] = line.split('\t');
+        if (!branch || symbolic)
+            continue;
+        const owner = remotes?.find((name) => branch.startsWith(`${name}/`));
+        if (!remotes || (owner && failed.has(owner)))
+            branches.add(branch);
     }
-    const current = (await git(['branch', '--show-current'], workspace)).stdout.trim();
-    const local = lines((await git(['branch', '--format=%(refname:short)'], workspace)).stdout);
-    const remote = includeRemote
-        ? lines((await git(['branch', '-r', '--format=%(refname:short)'], workspace)).stdout).filter((line) => !line.endsWith('/HEAD'))
-        : [];
-    return { success: true, current, branches: local, local, ...(includeRemote ? { remote } : {}) };
+    return { remote: [...branches].sort(), error: 'REMOTE_BRANCH_LIST_INCOMPLETE' };
+}
+export async function getGitBranches(workspace, includeRemote) {
+    if (!(await isGitRepo(workspace)))
+        return notGitRepositoryBranches();
+    const [currentResult, localResult] = await Promise.all([
+        git(['branch', '--show-current'], workspace),
+        git(['for-each-ref', '--sort=-committerdate', '--format=%(refname:strip=2)', 'refs/heads'], workspace),
+    ]);
+    if (currentResult.code !== 0 || localResult.code !== 0) {
+        return branchCommandFailure(currentResult, localResult);
+    }
+    const local = lines(localResult.stdout);
+    return {
+        success: true,
+        current: currentResult.stdout.trim(),
+        branches: local,
+        local,
+        ...(includeRemote ? await listRemoteBranches(workspace) : {}),
+    };
 }
 export async function listRecentGitBranches(workspace, limit = MAX_RECENT_BRANCHES, signal) {
     const boundedLimit = clampBranchLimit(limit, MAX_RECENT_BRANCHES);

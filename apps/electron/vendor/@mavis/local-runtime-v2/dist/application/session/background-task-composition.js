@@ -1,3 +1,4 @@
+import { settleInBackground } from '../../service/plugin-system/index.js';
 import { initializeBackgroundTaskService, buildLocalBashAdapter, stopBackgroundLocalBashTask, createChildBashLifecycle, admitBackgroundTask, abortAdmittedBackgroundTask, getActiveBackgroundTaskCount, closeBackgroundTaskAdmission, beginBackgroundTaskShutdown, drainBackgroundTasks, openUserStopWindow, isTaskDeliverySuppressed, attributeTaskRowRound, } from '../../service/background-task/index.js';
 import { bindClosedTaskBackgroundRoute, closeLocalBackgroundTaskDelivery, recoverClosedTaskBackgroundDelivery, scheduleLocalBackgroundTaskDelivery, } from './background-task-delivery.js';
 import { createUserStopCascade, stopArchivedSessionBackgroundWork, } from './background-task-user-stop-cascade.js';
@@ -15,7 +16,13 @@ export function prepareBackgroundTasks(input) {
     const owner = initializeBackgroundTaskService({
         ...input,
         onChanged: (task) => publish?.(task),
-        onTerminal: (task) => requireHost().wakeSessionQueueAfterDependencyRelease(task.ownerSessionId),
+        onTerminal: (task) => {
+            const bound = requireHost();
+            bound.wakeSessionQueueAfterDependencyRelease(task.ownerSessionId);
+            if (task.status === 'lost') {
+                settleInBackground(scheduleLostTaskDeliveryIfRequested(owner.service, bound, task.taskId));
+            }
+        },
         // Subagent task rows are created before their child round is submitted or
         // delivered, so the Goal owner learns the pairing before its first request.
         // The owner binds late, so it is read on every creation.
@@ -124,5 +131,11 @@ async function stopChildTurn(task, setupAborted, abortChild) {
     });
     if (result.status === 'abort-timeout' || result.status === 'turn-mismatch')
         throw new Error(`Child task stop incomplete: ${result.status}`);
+}
+async function scheduleLostTaskDeliveryIfRequested(service, bound, taskId) {
+    const full = await service.get(taskId);
+    if (full?.metadata?.deliveryRequested === true) {
+        scheduleLocalBackgroundTaskDelivery(bound, taskId);
+    }
 }
 //# sourceMappingURL=background-task-composition.js.map

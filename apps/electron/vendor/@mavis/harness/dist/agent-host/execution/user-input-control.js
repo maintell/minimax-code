@@ -22,7 +22,7 @@ export function createContinuationControl(input, prepare, onConsumed, options) {
     // Only Bunny's main conversation answers steering through send_to_user and
     // needs the reminder; elsewhere a steered message stays a plain user message.
     const replyReminder = options.replyToSteeringThroughSendToUser
-        ? 'First use send_to_user to respond naturally to what the user just said, then continue any work that still applies.'
+        ? "First use send_to_user to respond naturally to the user's pending messages (including any earlier unanswered one in this turn unless superseded), then continue any work that still applies."
         : undefined;
     const hookFollowUps = [];
     const pluginStopState = { coordinator, active: false, continuationCount: 0 };

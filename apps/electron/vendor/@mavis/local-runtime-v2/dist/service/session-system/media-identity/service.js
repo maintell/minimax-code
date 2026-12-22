@@ -2,6 +2,7 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { getCloudDriveNodeId, isCommitIdTransportId } from '@mavis/shared/asset-markup';
 import { deriveMediaKind } from '@mavis/shared/media-asset-meta';
+import { ptcImageReceiptWindows, readPtcImageReceipts } from './ptc-image-receipts.js';
 import { createFingerprinter, sameAigcOrigin, sameDimensions, } from './fingerprint.js';
 const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 const IMAGE_VERIFY_TIMEOUT_MS = 15_000;
@@ -9,6 +10,7 @@ const IMAGE_VERIFY_TIMEOUT_MS = 15_000;
 const VIDEO_LIMITS = { maxBytes: 256 * 1024 * 1024, timeoutMs: 60_000 };
 const MAX_CANDIDATES = 32;
 const MAX_CACHED_DIGESTS = 256;
+const MAX_CACHED_RECEIPT_REVISIONS = 64;
 /** PTC tool whose result text ends with the program's JSON return value. */
 const RUN_CODE_TOOL_NAME = 'run_code';
 /** Nesting searched inside a PTC return value; deeper values are not read. */
@@ -16,12 +18,32 @@ const MAX_PROGRAM_VALUE_DEPTH = 8;
 const NODE_ID_KEY = 'node_id';
 /** Asset metadata keys a delivery can use to name its Drive node. */
 const CLAIMED_NODE_KEYS = ['driveNodeId', 'drive_node_id', 'nodeId', 'node_id'];
+function readCachedGeneratedImageNodes(cache, sessionId, history, limit = MAX_CANDIDATES) {
+    if (!history.revision)
+        return generatedImageNodes(history.messages, limit);
+    const key = `${sessionId}\0${history.revision}\0${String(history.messages.length)}\0${String(limit)}`;
+    const hit = cache.get(key);
+    if (hit) {
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit;
+    }
+    const computed = Object.freeze(generatedImageNodes(history.messages, limit));
+    cache.set(key, computed);
+    if (cache.size > MAX_CACHED_RECEIPT_REVISIONS) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined)
+            cache.delete(oldest);
+    }
+    return computed;
+}
 /** Adds download identity after verifying the delivered file against the session's receipts. */
 export class SessionMediaIdentityService {
     options;
     scope;
     digests = new Map();
     pending = new Map();
+    receiptNodesByRevision = new Map();
     constructor(options) {
         this.options = options;
     }
@@ -34,7 +56,11 @@ export class SessionMediaIdentityService {
             history ??= this.options.history.inspectActive(sessionId);
             return history;
         };
-        const files = await verifiedClaims(delivered, readHistory);
+        const files = await verifiedClaims(delivered, readHistory, {
+            sessionId,
+            messages: this.options.messages,
+            receiptCache: this.receiptNodesByRevision,
+        });
         const missing = files.filter((file) => localMediaKind(file) && !getCloudDriveNodeId(metadata(file)));
         if (!missing.length)
             return files;
@@ -58,7 +84,7 @@ export class SessionMediaIdentityService {
         if (!session || !cloud.isCurrent())
             return files;
         const history = await readHistory();
-        const candidates = generatedImageNodes(history.messages);
+        const candidates = readCachedGeneratedImageNodes(this.receiptNodesByRevision, sessionId, history);
         // Only hash local media of a kind the session actually generated.
         const targets = missing.filter((file) => candidates.some((candidate) => candidate.kind === localMediaKind(file)));
         if (!targets.length)
@@ -139,24 +165,75 @@ export class SessionMediaIdentityService {
  * outside the workspace, or saved under an older watermark setting. Otherwise the
  * claim is dropped and the file goes through the ordinary verification.
  */
-async function verifiedClaims(files, readHistory) {
-    const claims = files.filter((file) => localMediaKind(file) && getCloudDriveNodeId(metadata(file)));
+async function verifiedClaims(files, readHistory, { sessionId, messages, receiptCache, }) {
+    const claims = files.flatMap((file) => {
+        const kind = localMediaKind(file);
+        const id = kind && cloudDriveNodeIdOf(file);
+        return kind && id ? [{ file, kind, id }] : [];
+    });
     if (!claims.length)
         return files;
-    let receipts = new Map();
+    const receipts = new Map();
+    let verifiedChildren = new Set();
     try {
-        receipts = new Map(generatedImageNodes((await readHistory()).messages, Infinity).map((node) => [
-            node.nodeId,
-            node.kind,
-        ]));
+        const history = await readHistory();
+        for (const node of readCachedGeneratedImageNodes(receiptCache, sessionId, history, Infinity))
+            receipts.set(node.nodeId, node.kind);
+        const missingImages = claims.filter(({ kind, id }) => kind === 'image' && !receipts.has(id));
+        if (missingImages.length)
+            verifiedChildren = await verifiedChildImageFiles(missingImages, history, sessionId, messages);
     }
     catch {
-        /* Without readable receipts no claim is proven. */
+        /* Keep only the receipts already verified. */
     }
-    const rejected = new Set(claims.filter((file) => receipts.get(getCloudDriveNodeId(metadata(file))) !== localMediaKind(file)));
+    const rejected = new Set(claims
+        .filter(({ file, kind, id }) => receipts.get(id) !== kind && !verifiedChildren.has(file))
+        .map(({ file }) => file));
     return rejected.size
         ? files.map((file) => (rejected.has(file) ? withoutClaimedIdentity(file) : file))
         : files;
+}
+async function verifiedChildImageFiles(claims, history, sessionId, messages) {
+    const verified = new Set();
+    const windows = ptcImageReceiptWindows(history);
+    if (!windows.size)
+        return verified;
+    const nodesByTurn = new Map();
+    for (const [messageId, images] of groupBy(claims, ({ file }) => file.messageId)) {
+        const deliveryTurn = await readDeliveryTurn(messages, sessionId, messageId);
+        if (!deliveryTurn)
+            continue;
+        for (const turn of windows.get(deliveryTurn) ?? []) {
+            const nodes = nodesByTurn.get(turn.turnId) ??
+                childImageNodes(await readPtcImageReceipts(messages, sessionId, turn));
+            nodesByTurn.set(turn.turnId, nodes);
+            for (const { file } of images.filter(({ id }) => nodes.has(id)))
+                verified.add(file);
+            if (images.every(({ file }) => verified.has(file)))
+                break;
+        }
+    }
+    return verified;
+}
+async function readDeliveryTurn(messages, sessionId, messageId) {
+    try {
+        const delivery = await messages.get(sessionId, messageId);
+        return delivery?.turnId ?? delivery?.meta?.turnId;
+    }
+    catch {
+        return undefined;
+    }
+}
+function childImageNodes(outputs) {
+    const ids = new Set();
+    for (const output of outputs) {
+        for (const item of successfulBatchItems(parseRecord(output)) ?? []) {
+            const node = imageNode(item);
+            if (node?.kind === 'image')
+                ids.add(node.nodeId);
+        }
+    }
+    return ids;
 }
 function withoutClaimedIdentity(file) {
     try {
@@ -487,12 +564,18 @@ function parseJson(text) {
 function parseRecord(text) {
     return record(parseJson(text));
 }
-function receiptAssets(result) {
-    const succeeded = result.code === 0 || result.code === '0';
-    if (succeeded && Array.isArray(result.success_items))
+function successfulBatchItems(result) {
+    if ((result?.code === 0 || result?.code === '0') && Array.isArray(result.success_items))
         return result.success_items;
+    return undefined;
+}
+function receiptAssets(result) {
+    const batch = successfulBatchItems(result);
+    if (batch)
+        return batch;
     // A completed video generation query reports its single asset at the top level.
-    if ((succeeded || result.code === undefined) && result.status === 'succeeded')
+    if ((result.code === 0 || result.code === '0' || result.code === undefined) &&
+        result.status === 'succeeded')
         return [result];
     return [];
 }

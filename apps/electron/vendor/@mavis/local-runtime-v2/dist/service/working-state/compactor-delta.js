@@ -1,8 +1,8 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, ne } from 'drizzle-orm';
 import { messageRows } from '../../infra/db/schema/messages.js';
 import { bunnyWorkingStateEntries as workingStateEntries, bunnyWorkingStateEvents as workingStateEvents, } from '../../infra/db/schema/bunny-store.js';
 import { WORKING_STATE_REVIEW_DROP, WorkingStateError, } from './contracts.js';
-import { closeNoteText, requireKnownSpace, toWorkingStateEntry, workingStateCloseReason, workingStateKind, workingStateScope, workingStateText, } from './entries.js';
+import { closeNoteText, resolveKnownSpaceOrGlobal, toWorkingStateEntry, workingStateCloseReason, workingStateKind, workingStateScope, workingStateText, } from './entries.js';
 class Drop extends Error {
     reason;
     constructor(reason) {
@@ -149,17 +149,20 @@ class DeltaApplier {
         });
     }
     add(operation, operationId) {
-        const fields = this.fields(operation);
-        validated(() => requireKnownSpace(this.tx, fields.scope));
+        const rawFields = this.fields(operation);
+        const fields = {
+            ...rawFields,
+            scope: resolveKnownSpaceOrGlobal(this.tx, rawFields.scope),
+        };
         const origin = this.source(operation.sourceMessageId);
+        const replaced = operation.supersedes ? this.active(operation.supersedes) : undefined;
         const duplicate = this.tx
             .select({ id: workingStateEntries.id })
             .from(workingStateEntries)
-            .where(and(eq(workingStateEntries.kind, fields.kind), eq(workingStateEntries.sourceMessageId, origin.messageId)))
+            .where(and(eq(workingStateEntries.kind, fields.kind), eq(workingStateEntries.sourceMessageId, origin.messageId), ...(replaced ? [ne(workingStateEntries.id, replaced.id)] : [])))
             .get();
         if (duplicate)
             throw new Drop('duplicate');
-        const replaced = operation.supersedes ? this.active(operation.supersedes) : undefined;
         const entry = this.writers.insert({
             ...fields,
             supersedes: replaced?.id ?? null,

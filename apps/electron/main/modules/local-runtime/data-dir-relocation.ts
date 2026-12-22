@@ -82,6 +82,49 @@ async function directoryExists(dir) {
         return false;
     }
 }
+const PACKAGED_WINDOWS_INSTALL_EXE_PATTERN = /^(?:Uninstall )?MiniMax(?:En)?(?: (?:Inside|Internal|Staging|Test))? Code\.exe$/i;
+async function isPackagedWindowsInstallRoot(dir) {
+    const normalized = normalizeDir(dir);
+    if (path.dirname(normalized) === normalized)
+        return false;
+    if (!(await directoryExists(path.join(normalized, 'resources', 'app.asar'))))
+        return false;
+    try {
+        const entries = await dataDirFs.readdir(normalized);
+        return entries.some((entry) => PACKAGED_WINDOWS_INSTALL_EXE_PATTERN.test(entry));
+    }
+    catch {
+        return false;
+    }
+}
+async function hasPackagedWindowsInstallAncestor(dir) {
+    let current = normalizeDir(dir);
+    for (;;) {
+        const parent = path.dirname(current);
+        if (parent === current)
+            return false;
+        if (await isPackagedWindowsInstallRoot(current))
+            return true;
+        current = parent;
+    }
+}
+async function resolveRealInstallDirs(dirs, platform) {
+    const candidates = uniqueDirs(dirs.filter((dir) => typeof dir === 'string' && dir.trim().length > 0), platform);
+    const resolved = [];
+    for (const dir of candidates) {
+        const real = await dataDirFs.realpath(dir).catch((error) => {
+            if (error.code === 'ENOENT')
+                return normalizeDir(dir);
+            throw error;
+        });
+        resolved.push(real);
+    }
+    return uniqueDirs(resolved, platform);
+}
+function overlapsAnyInstallDir(dataDir, installDirs, platform) {
+    return installDirs.some((installDir) => isSameOrInsideDir(dataDir, installDir, platform) ||
+        isSameOrInsideDir(installDir, dataDir, platform));
+}
 async function assertCurrentDataDir(dataDir) {
     try {
         const stat = await dataDirFs.stat(dataDir);
@@ -401,10 +444,12 @@ export async function relocateLocalRuntimeDataDir(options) {
     if (isSubPath(targetDataDir, realCurrentDataDir, platform)) {
         throw new LocalRuntimeDataDirRelocationError('TARGET_INSIDE_CURRENT', 'Target data directory cannot be inside the current data directory');
     }
-    if (typeof options.appInstallDir === 'string' &&
-        options.appInstallDir.trim() &&
-        isSameOrInsideDir(targetDataDir, await dataDirFs.realpath(options.appInstallDir), platform)) {
-        throw new LocalRuntimeDataDirRelocationError('TARGET_INSIDE_INSTALL_DIR', 'Target data directory cannot be inside the app install directory');
+    const realAppInstallDirs = await resolveRealInstallDirs([options.appInstallDir, ...(options.appInstallDirs ?? [])], platform);
+    if (overlapsAnyInstallDir(targetDataDir, realAppInstallDirs, platform) ||
+        (await hasPackagedWindowsInstallAncestor(targetParentDir)) ||
+        (!sameDir(requestedTargetParentDir, targetParentDir, platform) &&
+            (await hasPackagedWindowsInstallAncestor(requestedTargetParentDir)))) {
+        throw new LocalRuntimeDataDirRelocationError('TARGET_INSIDE_INSTALL_DIR', 'Target data directory cannot overlap with an app install directory');
     }
     const targetState = await inspectTargetDataDir(targetDataDir);
     if (targetState !== 'missing' && (await dataDirFs.lstat(targetDataDir)).isSymbolicLink()) {
@@ -433,7 +478,16 @@ export async function relocateLocalRuntimeDataDir(options) {
             looksLikeCloudSyncedPath(requestedTargetParentDir))) {
         throw new LocalRuntimeDataDirRelocationError('TARGET_CLOUD_SYNC_SUSPECTED', 'Target folder name looks like a cloud sync folder; user confirmation is required');
     }
-    const nextPreviousParentDirs = uniqueDirs([currentParentDir, ...previousParentDirs], platform);
+    const candidatePreviousParentDirs = uniqueDirs([currentParentDir, ...previousParentDirs], platform);
+    const nextPreviousParentDirs = [];
+    for (const dir of candidatePreviousParentDirs) {
+        const candidateDataDir = resolveLocalRuntimeDataDirFromParent(dir, currentDataDirName);
+        if (overlapsAnyInstallDir(candidateDataDir, realAppInstallDirs, platform))
+            continue;
+        if (await hasPackagedWindowsInstallAncestor(dir))
+            continue;
+        nextPreviousParentDirs.push(dir);
+    }
     const tmpDataDir = path.join(targetParentDir, `${currentDataDirName}.tmp-${process.pid}-${Date.now().toString(36)}`);
     let createdTargetByCopy = false;
     // Hold the start lock through the relaunch request so reconnecting

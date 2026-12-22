@@ -1,11 +1,12 @@
 import { readSessionAgentExecutionSnapshot } from '../preparation/session-agent-execution-snapshot.js';
+import { prepareSessionModelPreflight } from '../preparation/turn-preflight.js';
 import { createSecretFreeModelContextAssemblyContext } from '../assembly-context.js';
 import { AgentHostDependencyUnavailableError } from '../empty-dependencies.js';
 import { hasAcceptedLeaseIdentity, isAbortSignalLike } from '../accepted-lease.js';
 import { copyCanonicalHistoryForPiCompatibility, validateCanonicalHistoryChange, } from '../history/canonical-history-validation.js';
 import { AgentHostCommittedHistoryWriter } from '../history/committed-history-writer.js';
 import { captureSemanticSnapshot } from '../history/semantic-identity.js';
-import { captureContextCompactionResult, compactionFailureDisplay, ContextCompactionAttemptFactory, ContextCompactionResultValidationError, createCompactionTokenUsageAccumulator, describeUnknownError, logCheckpointGeneratedBestEffort, logCompactionFailureBestEffort, observeCompactionBestEffort, recordCheckpointAttemptBestEffort, recordHistoryRepairBestEffort, } from './context-compaction.js';
+import { captureContextCompactionResult, compactionFailureCode, compactionFailureDisplay, ContextCompactionAttemptFactory, ContextCompactionResultValidationError, createCompactionTokenUsageAccumulator, describeUnknownError, logCheckpointGeneratedBestEffort, logCompactionFailureBestEffort, observeCompactionBestEffort, recordCheckpointAttemptBestEffort, recordHistoryRepairBestEffort, } from './context-compaction.js';
 import { recordSharedPrefixFallbackBestEffort, resolveCheckpointRequestShape, } from './checkpoint-request-shape.js';
 import { modelKey } from './model/compaction-model-plan.js';
 import { persistedCompactionTokenUsage, rememberCompactionModelRole } from './token-usage.js';
@@ -13,7 +14,7 @@ import { createManualCompactionRequest, manualBaseRequestPlan, manualRequestPlan
 import { manualCompactionStreamFn, resolveManualCompactionBinding, } from './model/manual-compaction-model.js';
 import { segmentCompactionRoute, withSegmentSessionIdentity } from './segment-turn.js';
 import { createCompactionLifecycleMetadata, createManualCompactionChange, } from './compaction-history.js';
-import { readPreparedSystemPrompt, resolveProviderContextMode, sentSystemPrompt, } from '../execution/prompt.js';
+import { prepareRequestProviderContext } from '../execution/prompt.js';
 import {} from '../assembly/local-turn-plugin-hooks.js';
 import {} from '../tools/index.js';
 export class AgentHostCompactionLeaseError extends Error {
@@ -309,6 +310,7 @@ export class AgentHostCompactionExecutor {
                     checkpoint: state.checkpoint,
                     ...attemptModelField(state.requestModel),
                     error: prepared.error,
+                    aborted,
                 });
                 return this.failPrepared({
                     context,
@@ -317,6 +319,7 @@ export class AgentHostCompactionExecutor {
                     ...(aborted ? { abortedReason: abortReason(input) } : {}),
                     tokenUsage: state.tokenUsage,
                     model: state.requestModel,
+                    checkpoint: state.checkpoint,
                 });
             }
             if (prepared.value.status === 'unchanged') {
@@ -353,22 +356,35 @@ export class AgentHostCompactionExecutor {
             await pluginTranscript?.cleanup();
         }
     }
+    async resolveManualCompactionSnapshot(plan) {
+        const { input, session, history, desktopCapabilities, compactionDependencies } = plan;
+        const snapshot = await readSessionAgentExecutionSnapshot(this.dependencies.agents, session);
+        if (!snapshot)
+            throw new AgentCompactionSnapshotError('agent');
+        if (snapshot.agentName !== session.agentName) {
+            throw new AgentCompactionAssociationError('agentName');
+        }
+        const { agent, desktopCapabilities: effectiveCapabilities } = await prepareSessionModelPreflight({
+            session,
+            snapshot,
+            ...(desktopCapabilities ? { installedCapabilities: desktopCapabilities } : {}),
+            ...(this.dependencies.turnRuntimeFacts
+                ? { turnRuntimeFacts: this.dependencies.turnRuntimeFacts }
+                : {}),
+        });
+        const preparation = withSegmentSessionIdentity(await compactionDependencies.preparation.prepareCompaction({
+            turnId: input.lease.turnId,
+            session,
+            agent,
+            history,
+            ...(effectiveCapabilities ? { desktopCapabilities: effectiveCapabilities } : {}),
+        }), await compactionDependencies.segments?.providerSessionId?.(input.lease.sessionId));
+        return { agent, effectiveCapabilities, preparation };
+    }
     async prepareManualCompaction(plan) {
-        const { input, session, history, piHistory, desktopCapabilities, context, attemptId, state, compactionDependencies, } = plan;
+        const { input, session, history, piHistory, context, attemptId, state, compactionDependencies, } = plan;
         return capture(async () => {
-            const agent = await readSessionAgentExecutionSnapshot(this.dependencies.agents, session);
-            if (!agent)
-                throw new AgentCompactionSnapshotError('agent');
-            if (agent.agentName !== session.agentName) {
-                throw new AgentCompactionAssociationError('agentName');
-            }
-            const preparation = withSegmentSessionIdentity(await compactionDependencies.preparation.prepareCompaction({
-                turnId: input.lease.turnId,
-                session,
-                agent,
-                history,
-                ...(desktopCapabilities ? { desktopCapabilities } : {}),
-            }), await compactionDependencies.segments?.providerSessionId?.(input.lease.sessionId));
+            const { agent, effectiveCapabilities, preparation } = await this.resolveManualCompactionSnapshot(plan);
             const { thinkingLevel = 'off' } = preparation.llm;
             state.thinkingLevel = thinkingLevel;
             const assemblyContext = createSecretFreeModelContextAssemblyContext({
@@ -379,7 +395,7 @@ export class AgentHostCompactionExecutor {
                 preparation,
                 history: piHistory,
             });
-            const assembly = await this.dependencies.assembleModelContext(assemblyContext, desktopCapabilities);
+            const assembly = await this.dependencies.assembleModelContext(assemblyContext, effectiveCapabilities);
             const streamFn = manualCompactionStreamFn({
                 llm: preparation.llm,
                 sessionId: input.lease.sessionId,
@@ -393,15 +409,20 @@ export class AgentHostCompactionExecutor {
                 sessionId: input.lease.sessionId,
                 signal: input.lease.signal,
             });
-            const baseSystemPrompt = readPreparedSystemPrompt(preparation.agentConfig);
-            const providerContext = resolveProviderContextMode(session, {
-                ...sentSystemPrompt(preparation.agentConfig, assembly.systemPromptPrefix, baseSystemPrompt),
-                tools: assembly.tools.map(({ def }) => ({
+            const { providerContext: resolvedProviderContext } = prepareRequestProviderContext({
+                session,
+                preparation,
+                assembly,
+                policy: compactionDependencies.toolPreparation,
+            });
+            const providerContext = {
+                ...resolvedProviderContext,
+                tools: resolvedProviderContext.tools.map(({ def }) => ({
                     name: def.name,
                     description: def.description,
                     parameters: def.schema,
                 })),
-            }, 'compaction');
+            };
             const observeStarted = manualStartedObserver(compactionDependencies, context, attemptId);
             const segmentCommit = await compactionDependencies.segments?.compactManual({
                 sessionId: input.lease.sessionId,
@@ -628,6 +649,7 @@ function preparedFailureObservation(plan, tokenUsage) {
         status: abortedReason ? 'aborted' : 'failed',
         ...(metadata ? { compactionId: metadata.compactionId } : {}),
         reason: abortedReason ?? describeUnknownError(error),
+        errorCode: compactionFailureCode(error, plan.checkpoint, abortedReason !== undefined),
         ...(tokenUsage === undefined ? {} : { tokenUsage: persistedCompactionTokenUsage(tokenUsage) }),
         ...(modelRole === undefined ? {} : { modelRole }),
     };

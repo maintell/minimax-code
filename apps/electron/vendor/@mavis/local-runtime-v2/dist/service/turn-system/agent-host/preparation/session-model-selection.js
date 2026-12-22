@@ -25,7 +25,7 @@
 // A real Turn also pins a model onto a Session that has none (see "Session
 // model pin" below), through the same conditional write.
 import { CUSTOM_PROVIDER_ID_PREFIX, MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID, getRuntimePresetKey, resolveModelAvailability, resolveModelReplacement, } from '@mavis/config';
-import { resolveEffectiveAgentModelSelection, resolveLegacyMinimaxModel, sanitizeStoredModelParameters, modelRefForModel, modelConfigForRef, withNativeAudioPdfCapabilities, } from '../../../model-system/index.js';
+import { MIN_MODEL_CONTEXT_WINDOW, resolveEffectiveAgentModelSelection, resolveLegacyMinimaxModel, sanitizeStoredModelParameters, modelRefForModel, modelConfigForRef, withNativeAudioPdfCapabilities, } from '../../../model-system/index.js';
 /** Stable local failure; never produced after an upstream request was started. */
 export class ModelRouteAvailabilityError extends Error {
     code;
@@ -373,7 +373,8 @@ function modelOverrideFromSession(session) {
         ...(typeof session.effectiveModelVariant === 'string'
             ? { variant: session.effectiveModelVariant }
             : {}),
-        ...(session.effectiveModelContextWindow != null
+        ...(typeof session.effectiveModelContextWindow === 'number' &&
+            session.effectiveModelContextWindow >= MIN_MODEL_CONTEXT_WINDOW
             ? { contextLimit: session.effectiveModelContextWindow }
             : {}),
         ...(session.effectiveModelThinking ? { thinking: session.effectiveModelThinking } : {}),
@@ -398,7 +399,7 @@ export function withFrozenSessionModelLimits(model, session, selection, isTask) 
     if (!isTask || session.effectiveModel !== `${selection.providerId}/${selection.modelId}`) {
         return model;
     }
-    const contextWindow = positiveSessionLimit(session.effectiveModelContextWindow);
+    const contextWindow = validSessionContextWindow(session.effectiveModelContextWindow);
     const maxTokens = positiveSessionLimit(session.effectiveModelMaxOutputTokens);
     if (contextWindow === undefined && maxTokens === undefined)
         return model;
@@ -432,6 +433,13 @@ export function sessionWithFrozenModel(session, model) {
             ? { effectiveModelMaxOutputTokens: null }
             : { effectiveModelMaxOutputTokens: model.maxOutputTokens }),
     };
+}
+function validSessionContextWindow(value) {
+    return typeof value === 'number' &&
+        Number.isSafeInteger(value) &&
+        value >= MIN_MODEL_CONTEXT_WINDOW
+        ? value
+        : undefined;
 }
 function positiveSessionLimit(value) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;

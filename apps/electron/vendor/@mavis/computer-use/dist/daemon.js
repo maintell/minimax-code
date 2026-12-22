@@ -8,7 +8,7 @@ import { digest, resolveProfileDataDir } from './component.js';
 import { privateDirectory, processAlive as alive } from './desktop-lock.js';
 import { daemonControl, validateDaemonMetadata } from './daemon-control.js';
 import { ComputerUseError, record, structured } from './contracts.js';
-import { assertComputerUseOsSupported } from './os-support.js';
+import { assertComputerUseOsSupported, isMacosDirectCaptureProbeSupported } from './os-support.js';
 /**
  * How long an owned driver gets to confirm drain: the standalone daemon's exit after its stop
  * request, and the in-process driver's own shutdown.
@@ -298,7 +298,9 @@ export async function requestComponentPermissions(component) {
                 '__permissions-host-request',
                 '--result-file',
                 file,
-                '--probe-direct-capture',
+                ...(isMacosDirectCaptureProbeSupported(component.manifest.version)
+                    ? ['--probe-direct-capture']
+                    : []),
             ], { stdio: 'ignore', env: cleanEnvironment() });
             const timer = setTimeout(() => {
                 child.kill(); // Only the `open` child, never another app/daemon PID.

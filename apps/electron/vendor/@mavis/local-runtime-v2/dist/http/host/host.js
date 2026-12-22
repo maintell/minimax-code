@@ -1,13 +1,12 @@
+import { isGenUiEnabledInConfig } from '@mavis/config';
 import { buildImNotifyAdapter } from './host-im-notify-adapter.js';
 import { buildHostMavisSessionAdapter } from './session/host-session-adapter.js';
 import { HostResourceLifecycle } from './host-lifecycle.js';
 import { ProcessLocalPermissionModeWriter } from './host-permission-mode.js';
 import { join } from 'node:path';
-import { buildOwnerDesktopToolAdapters, buildOwnerSidebarToolsAdapter, ownerNamespacedToolAvailability, } from './desktop-tool-adapters.js';
+import * as desktopTools from './desktop-tool-adapters.js';
 import { initializeHostEnvironment, resolveHostIdentityOptions, resolveHostConfigOptions, readTuiWindowsHardSafetyOptOut, resolveHostCapabilityOptions, resolveHostModelResolver, createLazyHostShellFamily, hostAccountHoldModelResolverPorts, } from './host-environment.js';
 import { HostChannelRuntime } from './host-channel-runtime.js';
-import { createChannelQuestionnaireStatePort } from './questionnaire-state-port.js';
-import { forgetDeliveredTaskChannelQuestionnaire, hasDeliveredTaskChannelQuestionnaire, } from './interaction/host-questionnaire-delivery.js';
 import { createHostSessionPersistence, createHostSessionHistory, initializeHostSessionProjections, } from './session/host-session-persistence.js';
 import { LocalPermissionRuleStore, LocalPermissionApprovalService, resolveLocalPermissionService, abortLocalPermissionRequests, } from '../../service/permission/index.js';
 import { createLocalFileApiGitChangesCoordinator } from '../../service/workspace/index.js';
@@ -32,7 +31,7 @@ import {} from '../../infra/conversation/session-record.js';
 import { createLocalGreetingSystemReminderSender, createHostHookService, } from './turn/host-turn-service-factories.js';
 import { LegacyOpencodeRuntime } from '../../infra/legacy-db/legacy-opencode-runtime.js';
 import { buildLocalRuntimeSurfaceCapabilities, buildLocalRuntimeCapabilities, legacyRuntimeEnabledForMode, } from '../../infra/runtime-owner/mode.js';
-import { buildPermissionRouteContext, buildQuestionnaireServiceDeps, createHostRouteContext, createQuestionnaireOwnedActionBinder, createQuestionnaireRequestAdmissionBinder, subscribeHostQuestionnaireStates, } from './host-route-contexts.js';
+import { buildPermissionRouteContext, buildQuestionnaireServiceDeps, createHostQuestionnaireStatePort, createHostRouteContext, createQuestionnaireOwnedActionBinder, createQuestionnaireRequestAdmissionBinder, } from './host-route-contexts.js';
 import { hostSerializeSession, hostSerializeSessions, } from './session/host-session-state.js';
 import { resolveHostStores } from './host-stores.js';
 import { makeId } from '../../infra/transport/host-http.js';
@@ -51,6 +50,7 @@ import { createGlobalEventSource, } from '../../infra/events/global-events.js';
 import { createWorkspaceIndexingHostSubsystem, hostCaptureWorkspaceFeedbackSnapshot, hostCaptureWorkspaceRevisionAfterTurn, hostLogWorkspaceSemanticSearchUnavailable, hostPrewarmWorkspaceIndexingForWorkspace, hostPrepareWorkspaceIndexingForSessionStart, } from '../../service/workspace/index.js';
 export class LocalRuntimeApiHost {
     assignmentTools;
+    bunnySshToolPorts;
     /** Who takes peer messages queued for a coordinator's main conversation (unset: submitted here). */
     queuedPeerDelivery;
     /** Where a coordinator takes the user's own input first (unset: every entry runs as before, 5). */
@@ -119,6 +119,7 @@ export class LocalRuntimeApiHost {
     /** V2-owned desktop composer send preference; absent means the `queue` default. */
     composerSendBehavior;
     remoteSessionHost;
+    peerRuntimeHost;
     llmRequestFailureHook;
     recordSessionBashCompletion;
     observeLLMRequest;
@@ -370,6 +371,7 @@ export class LocalRuntimeApiHost {
         this.channelRuntime = new HostChannelRuntime(options);
         this.hostDiagnosticsProvider = options.hostDiagnosticsProvider;
         this.remoteSessionHost = options.remoteSessionHost;
+        this.peerRuntimeHost = options.peerRuntimeHost;
         this.permissionRules = new LocalPermissionRuleStore(() => this.configGetter().dataDir, this.metricsClient, () => this.configGetter().permission?.storageWriteVersion ?? 2);
         this.permissionApprovalService = this.createPermissionApprovalService();
         this.runtimeStartupToken = options.runtimeStartupToken;
@@ -461,27 +463,37 @@ export class LocalRuntimeApiHost {
     getInternalTurnPromptReads() {
         return this.internalTurnPromptReads;
     }
-    buildOwnerTurnToolSources(input) {
+    async buildOwnerTurnToolSources(input) {
+        const bunnySshAssignmentEnabled = this.bunnySshToolPorts
+            ? (await this.bunnySshToolPorts.isSshAssignmentEnabled(input.session.sessionId)) === true
+            : false;
         const imNotifyAdapter = buildImNotifyAdapter({
             channelCapabilityEnabled: this.channelCapabilityEnabled,
             requireChannelPort: (capability) => this.requireChannelPort(capability),
             getLocalAgent: (agentName) => this.agentRoutes.getLocalAgent(agentName),
         });
+        const ports = this.ownerDesktopToolAdapterPorts();
         return buildLocalTurnToolSourcesForHost({
             ...input,
             host: this,
             mavisAgentAdapter: createLocalMavisAgentAdapter(this.agentRuntimePort),
             mavisCronAdapter: this.buildOwnerMavisCronAdapter(),
             mavisSessionAdapter: this.buildOwnerMavisSessionAdapter(),
-            sidebarToolsAdapter: buildOwnerSidebarToolsAdapter(this.ownerDesktopToolAdapterPorts()),
-            ...buildOwnerDesktopToolAdapters(this.ownerDesktopToolAdapterPorts()),
+            ...(bunnySshAssignmentEnabled && this.bunnySshToolPorts
+                ? {
+                    taskFileAdapter: this.bunnySshToolPorts.taskFileAdapter,
+                    bunnySshAssignmentEnabled: true,
+                }
+                : {}),
+            sidebarToolsAdapter: desktopTools.buildOwnerSidebarToolsAdapter(ports),
+            ...desktopTools.buildOwnerDesktopToolAdapters(ports),
             ...(imNotifyAdapter ? { imNotifyAdapter } : {}),
         });
     }
     /** Desktop / Cron capability facts the namespace Skills are gated by, answered from the
-     * same owner state `buildOwnerTurnToolSources` reads; see `ownerNamespacedToolAvailability`. */
+     * same owner state `buildOwnerTurnToolSources` reads; see `desktopTools.ownerNamespacedToolAvailability`. */
     resolveNamespacedToolAvailability() {
-        return ownerNamespacedToolAvailability(this.ownerDesktopToolAdapterPorts(), this.buildOwnerMavisCronAdapter());
+        return desktopTools.ownerNamespacedToolAvailability(this.ownerDesktopToolAdapterPorts(), this.buildOwnerMavisCronAdapter(), isGenUiEnabledInConfig(this.configGetter()));
     }
     ownerDesktopToolAdapterPorts() {
         return {
@@ -737,24 +749,7 @@ export class LocalRuntimeApiHost {
     questionnaireServiceDeps() {
         return buildQuestionnaireServiceDeps(this.routeContextHost);
     }
-    /**
-     * AskUser v2 IM answer entry: the questionnaire facts seam the channel wire input
-     * carries. Built from this host's own service deps + the owner's event bus when
-     * injected (its own source has no publisher then); both are read per call.
-     */
-    questionnaireStatePort = createChannelQuestionnaireStatePort({
-        questionnaireServiceDeps: () => this.questionnaireServiceDeps(),
-        // The runtime-internal committed-state channel, NOT the public
-        // questionnaire.state event: the skip reason is not a product-event field
-        // and has to arrive together with the state it explains.
-        subscribeQuestionnaireStates: (handler) => subscribeHostQuestionnaireStates(this.routeContextHost, handler),
-        // A Bunny task ask — and a system-woken Bunny main conversation ask — keeps no
-        // chat on its row, yet a card was rendered for it, so its committed state still
-        // has to reach that surface. Read late: Bunny binds this after the host exists.
-        resolveTaskChannel: async (sessionId, runId) => this.questionnaireTaskChannel?.(sessionId, runId),
-        wasDeliveredToTaskChannel: hasDeliveredTaskChannelQuestionnaire,
-        forgetDeliveredTaskChannel: forgetDeliveredTaskChannelQuestionnaire,
-    });
+    questionnaireStatePort = createHostQuestionnaireStatePort(this.routeContextHost, async (sessionId, runId) => this.questionnaireTaskChannel?.(sessionId, runId));
     bindQuestionnaireOwnedActionHandler = createQuestionnaireOwnedActionBinder(this.routeContextHost);
     bindQuestionnaireRequestAdmission = createQuestionnaireRequestAdmissionBinder(this.routeContextHost);
     deliverQuestionnaireAskToChannel = (record, deliveryReason) => deliverHostQuestionnaireAskToChannel(this, record, deliveryReason);

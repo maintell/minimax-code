@@ -10,10 +10,14 @@
  * 由调用方传入,不存在的路径须以 `code: 'ENOENT'` 报错。
  */
 import { realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { posix, win32 } from 'node:path';
+function pathImplForWorkspace(workspaceRoot) {
+    return !posix.isAbsolute(workspaceRoot) && win32.isAbsolute(workspaceRoot) ? win32 : posix;
+}
 export async function assertWithinWorkspace(absolutePath, workspaceRoot, realpathOf = realpath) {
+    const p = pathImplForWorkspace(workspaceRoot);
     const rootReal = await realpathOf(workspaceRoot);
-    let candidate = resolve(absolutePath);
+    let candidate = p.resolve(absolutePath);
     const suffixParts = [];
     while (true) {
         let ancestorReal;
@@ -25,17 +29,17 @@ export async function assertWithinWorkspace(absolutePath, workspaceRoot, realpat
             if (code !== 'ENOENT' && code !== 'ENOTDIR') {
                 throw err;
             }
-            const parent = dirname(candidate);
+            const parent = p.dirname(candidate);
             if (parent === candidate) {
                 throw new Error(`Workspace path escapes Cloud Host root: ${absolutePath}`);
             }
-            suffixParts.unshift(basename(candidate));
+            suffixParts.unshift(p.basename(candidate));
             candidate = parent;
             continue;
         }
-        const finalPath = suffixParts.length === 0 ? ancestorReal : resolve(ancestorReal, ...suffixParts);
-        const rel = relative(rootReal, finalPath);
-        if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        const finalPath = suffixParts.length === 0 ? ancestorReal : p.resolve(ancestorReal, ...suffixParts);
+        const rel = p.relative(rootReal, finalPath);
+        if (rel === '..' || rel.startsWith(`..${p.sep}`) || p.isAbsolute(rel)) {
             throw new Error(`Workspace path escapes Cloud Host root: ${absolutePath}`);
         }
         return;
@@ -46,7 +50,8 @@ export async function assertWithinWorkspace(absolutePath, workspaceRoot, realpat
  * 返回经过 `path.resolve` 的绝对路径,供 fs 操作直接使用。
  */
 export async function resolveWithinWorkspace(inputPath, workspaceRoot, realpathOf = realpath) {
-    const abs = isAbsolute(inputPath) ? inputPath : resolve(workspaceRoot, inputPath);
+    const p = pathImplForWorkspace(workspaceRoot);
+    const abs = p.isAbsolute(inputPath) ? inputPath : p.resolve(workspaceRoot, inputPath);
     await assertWithinWorkspace(abs, workspaceRoot, realpathOf);
     return abs;
 }

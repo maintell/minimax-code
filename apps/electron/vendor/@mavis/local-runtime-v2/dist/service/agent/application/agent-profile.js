@@ -152,7 +152,12 @@ export async function renderFrozenAgentProfile(dependencies, input, definition) 
     const snapshot = definition.promptSnapshot;
     // Frozen definitions belong to Task Sessions; they follow the Session mode
     // like every other profile path.
-    const renderInput = await withPtcRender(dependencies.catalog, input, frozenProfileRenderInput(snapshot ? { ...input, promptMode: snapshot.mode } : input, canonicalViewName, surface, capabilities));
+    const renderInput = await withPtcRender(dependencies.catalog, input, frozenProfileRenderInput(snapshot ? { ...input, promptMode: snapshot.mode } : input, {
+        canonicalViewName,
+        surface,
+        capabilities,
+        hasAgentMemoryScope: frozenMemoryReadAgentNames(builtin).length > 0,
+    }));
     const [surfacePrompt, sharedBase, renderedDefinition] = await Promise.all([
         // Agent-private surface overrides were never part of the saved definition.
         snapshot && canonicalViewName === PRIMARY_AGENT_NAME && surface !== 'task-child'
@@ -190,7 +195,8 @@ async function frozenBuiltinDefinition(catalog, exactOwnerName, definition) {
         return undefined;
     return catalog.readDefinition(exactOwnerName);
 }
-function frozenProfileRenderInput(input, canonicalViewName, surface, capabilities) {
+function frozenProfileRenderInput(input, resolved) {
+    const { canonicalViewName, surface, capabilities, hasAgentMemoryScope } = resolved;
     return withPromptReadContext({
         agentName: canonicalViewName,
         surface,
@@ -201,7 +207,7 @@ function frozenProfileRenderInput(input, canonicalViewName, surface, capabilitie
         locale: input.locale ?? resolveLocale(),
         promptChannel: input.promptChannel ?? 'online',
         capabilities,
-        memoryEnabled: input.memoryEnabled,
+        memoryEnabled: hasAgentMemoryScope && surface !== 'task-child' && input.memoryEnabled === true,
         cronEnabled: input.cronEnabled,
         ...(input.dataDirToken === undefined ? {} : { dataDirToken: input.dataDirToken }),
     }, input);
@@ -403,7 +409,7 @@ async function renderCustomProfile(dependencies, context) {
             locale: context.input.locale ?? resolveLocale(),
             promptChannel: context.input.promptChannel ?? 'online',
             capabilities: context.capabilities,
-            memoryEnabled: context.input.memoryEnabled,
+            memoryEnabled: renderInput.memoryEnabled,
             cronEnabled: context.input.cronEnabled,
             dataDirToken: context.input.dataDirToken,
             agentConfigDir: dependencies.repository.getAgentDir(context.exactOwnerName),
@@ -490,6 +496,7 @@ function toConfigSelection(config) {
     return {
         ...(config.model ? { model: config.model } : {}),
         ...(config.effort ? { effort: config.effort } : {}),
+        ...(config.modelMode ? { modelMode: config.modelMode } : {}),
         ...(config.xMavis?.contextWindow === undefined
             ? {}
             : { contextWindow: config.xMavis.contextWindow }),

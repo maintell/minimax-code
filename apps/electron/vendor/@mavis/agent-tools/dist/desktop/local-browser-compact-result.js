@@ -329,6 +329,9 @@ function boundedWriteEffect(value) {
     }
     if (typeof value.focused === 'boolean')
         effect.focused = value.focused;
+    if (typeof value.partialReadBack === 'boolean') {
+        effect.partialReadBack = value.partialReadBack;
+    }
     if (typeof value.textChanged === 'boolean')
         effect.textChanged = value.textChanged;
     if (typeof value.textLength === 'number' && Number.isFinite(value.textLength)) {

@@ -1,6 +1,6 @@
 import { setImmediate as nextTick } from 'node:timers/promises';
 import { settleInBackground } from '../../../../infra/async/settle.js';
-import { isAbovePromptSlot, isHostOnlySite, isUiRenderSite, parseOwnedSiteKey, } from '@mavis/shared/plugin-extension';
+import { isHostOnlySite, isUiRenderSite, parseOwnedSiteKey, sameRowListPair, siteMatchFieldsOf, UI_RENDER_EVENT, } from '@mavis/shared/plugin-extension';
 import { ExtensionServiceError } from '../../errors.js';
 import { activationIdOf, HostInvocationTable } from '../../host/invocation-table.js';
 import { ExtensionCommandService } from '../../services/command.service.js';
@@ -15,6 +15,7 @@ import { normalizeMatcher } from '../../host/realm/realm.js';
 import { planThemeSet } from '../../sdk/theme-set.js';
 import { fixFor } from '../fixes.js';
 import { inThreadWorkerFactory } from './in-thread-worker.js';
+import { IslandRunner } from './island-runner.js';
 const SESSION = 'extension-test';
 const MOD_SPECIFIER = 'mcode-test:mod/';
 /** A mod has no validate record, so it may make every `ctx` call. */
@@ -52,6 +53,11 @@ const MOD_CALLS = [
     return { domain, method };
 });
 const QUIET_TICKS = 3;
+const DEFAULT_SYNC_TIMEOUT_MS = 2_000;
+const SYSTEM_ISLAND_TIMERS = {
+    setInterval: (callback, ms) => setInterval(callback, ms),
+    clear: (handle) => clearInterval(handle),
+};
 const TURN_STATUS_OF = {
     answer: 'completed',
     aborted: 'aborted',
@@ -68,7 +74,7 @@ const DEFAULT_USAGE = { startedAt: 0, context: { window: 200_000 }, rateLimits: 
  */
 export function createTestingDriver(input) {
     return {
-        mount: (spec) => mountSite(input.module, input.sites, spec),
+        mount: (spec) => mountSite(input, spec),
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     };
 }
@@ -81,16 +87,23 @@ function resolveMount(module, sites, spec) {
     }
     if (!isUiRenderSite(site))
         return { site, spec };
-    // `above-prompt`: the session's one chained instance, keyed by the site name.
-    if (!site.matcherFields.some((field) => field.name === 'id')) {
-        return { site, spec: { ...spec, key: site.slot } };
+    return { site, spec: resolveUiRenderMount(module, site, sites, spec) };
+}
+function resolveUiRenderMount(module, site, sites, spec) {
+    const ownerKind = site.ownerKind ?? (site.drawnBy === UI_RENDER_EVENT ? 'plugin' : 'singleton');
+    if (ownerKind === 'host') {
+        const key = spec.key || `${site.slot}-1`;
+        const match = { ...siteMatchFieldsOf(site.slot, spec.props, sites), ...spec.match };
+        return { ...spec, key, match };
     }
+    if (ownerKind === 'singleton')
+        return { ...spec, key: site.slot };
     const owned = parseOwnedSiteKey(spec.key);
     const id = spec.id ?? (owned?.pluginId === module.pluginId ? owned.id : undefined);
     if (!id) {
         throw new Error(`mount({ site: '${site.slot}' }) requires id, or key '<pluginId>/<id>'`);
     }
-    return { site, spec: { ...spec, key: `${module.pluginId}/${id}` } };
+    return { ...spec, key: `${module.pluginId}/${id}` };
 }
 /** The sites a plugin can mount: every site but the host-only ones the host answers itself. */
 function drawnSlots(sites) {
@@ -101,7 +114,21 @@ function drawnSlots(sites) {
     })
         .join(', ');
 }
-async function mountSite(module, sites, mountSpec) {
+function activateLayers(host, commands, layers) {
+    for (const { pluginId, artifact } of layers) {
+        const identity = { pluginId, source: 'LOCAL_TEST', tier: 'installed' };
+        const ready = commands.startActivation({
+            activationId: activationIdOf(SESSION, { ...identity, artifactDigest: artifact.digest }),
+            pluginId,
+            sessionId: SESSION,
+            // A mod has no scan; the validator's literal rule applies when it becomes a plugin.
+            declares: () => true,
+        });
+        host.activate({ ...identity, sessionId: SESSION, artifact }, ready);
+    }
+}
+async function mountSite(input, mountSpec) {
+    const { module, sites, syncTimeoutMs = DEFAULT_SYNC_TIMEOUT_MS, isTestIsland } = input;
     const { site, spec } = resolveMount(module, sites, mountSpec);
     if (spec.register !== module.token) {
         throw new Error("mount({ register }) takes the package module: import { register } from './register'");
@@ -123,34 +150,36 @@ async function mountSite(module, sites, mountSpec) {
     const clock = spec.clock === 'fake' ? new TestClock() : undefined;
     const fakes = new FakeServices(module.pluginId, spec, () => host);
     const activity = { inFlight: 0 };
+    const testModIslands = new Map(layers.flatMap(({ pluginId }) => isTestIsland && pluginId !== module.pluginId ? [[pluginId, isTestIsland]] : []));
     const host = new ExtensionHost({
         services: fakes.port,
-        workerFactory: inThreadWorkerFactory({ modules, ...(clock ? { timers: clock } : {}) }, activity),
+        workerFactory: inThreadWorkerFactory({ modules, testModIslands, ...(clock ? { timers: clock } : {}) }, activity),
         sites: sites.slots.flatMap((slot) => sites.get(slot) ?? []),
         limits: { heartbeatIntervalMs: 2 ** 30 },
         ...(clock ? { clock } : {}),
     });
-    layers.forEach(({ pluginId, artifact }) => {
-        const identity = { pluginId, source: 'LOCAL_TEST', tier: 'installed' };
-        const ready = fakes.commands.startActivation({
-            activationId: activationIdOf(SESSION, { ...identity, artifactDigest: artifact.digest }),
-            pluginId,
-            sessionId: SESSION,
-            // A mod has no scan; the validator's literal rule applies when it becomes a plugin.
-            declares: () => true,
-        });
-        host.activate({ ...identity, sessionId: SESSION, artifact }, ready);
-    });
+    activateLayers(host, fakes.commands, layers);
     const viewLease = host.issueViewLease(SESSION);
+    const siteRef = { sessionId: SESSION, slot: spec.slot, key: spec.key };
     const localDiagnostics = [];
     let current;
     let dirty = false;
     let rendering;
+    const islands = new IslandRunner(host, siteRef, clock ?? SYSTEM_ISLAND_TIMERS, {
+        syncTimeoutMs,
+        pump: async () => {
+            if (rendering)
+                await rendering;
+            const worked = await islands.flush();
+            if (rendering)
+                await rendering;
+            if (!worked)
+                await nextTick();
+        },
+    });
     const renderOnce = async () => {
         const response = await host.render({
-            sessionId: SESSION,
-            slot: spec.slot,
-            key: spec.key,
+            ...siteRef,
             props: spec.props,
             propsVersion: 1,
             viewLease,
@@ -159,16 +188,16 @@ async function mountSite(module, sites, mountSpec) {
         if (response.kind === 'error') {
             if (response.code !== 'EXTENSION_RENDER_SUPERSEDED') {
                 localDiagnostics.push(diagnostic(response.code, response.message));
+                islands.reconcile(undefined);
             }
             return;
         }
         current = response;
         host.applied({
-            sessionId: SESSION,
-            slot: spec.slot,
-            key: spec.key,
+            ...siteRef,
             renderSeq: response.renderSeq,
         });
+        islands.reconcile(response);
     };
     const scheduleRender = () => {
         dirty = true;
@@ -181,10 +210,7 @@ async function mountSite(module, sites, mountSpec) {
         })();
     };
     fakes.onInvalidate = (slot, key) => {
-        const bandPair = slot !== undefined &&
-            slot !== spec.slot &&
-            isAbovePromptSlot(spec.slot) &&
-            isAbovePromptSlot(slot);
+        const bandPair = slot !== undefined && slot !== spec.slot && sameRowListPair(spec.slot, slot);
         if (bandPair ||
             ((slot === undefined || slot === spec.slot) && (key === undefined || key === spec.key))) {
             scheduleRender();
@@ -197,7 +223,7 @@ async function mountSite(module, sites, mountSpec) {
                 await rendering;
                 quiet = 0;
             }
-            else if (activity.inFlight > 0) {
+            else if ((await islands.flush()) || activity.inFlight > 0 || rendering) {
                 quiet = 0;
             }
             else {
@@ -217,12 +243,12 @@ async function mountSite(module, sites, mountSpec) {
     await settle();
     return {
         site,
+        key: spec.key,
+        islands,
         current: () => current,
         gesture: async ({ kind, renderSeq, plugin, handle, value }) => {
             const request = {
-                sessionId: SESSION,
-                slot: spec.slot,
-                key: spec.key,
+                ...siteRef,
                 renderSeq,
                 plugin,
                 handle,
@@ -280,6 +306,7 @@ async function mountSite(module, sites, mountSpec) {
         ],
         effects: () => [...fakes.effects],
         unmount: async () => {
+            islands.close();
             host.releaseViewLease(viewLease);
             await host.close();
             clock?.clearAll();

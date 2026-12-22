@@ -22,9 +22,20 @@ function spaceContextState(context) {
  */
 export function ownContextState(delivered, written) {
     const previous = parse(delivered);
-    if (!previous)
-        return undefined;
-    return spaceContextState({ ...written, goal: previous.g });
+    if (!previous) {
+        return written.goal !== undefined
+            ? spaceContextState({
+                summary: written.summary,
+                revision: written.revision,
+                goal: written.goal,
+            })
+            : undefined;
+    }
+    return spaceContextState({
+        summary: written.summary,
+        revision: written.revision,
+        goal: written.goal ?? previous.g,
+    });
 }
 /**
  * The baseline after Bunny changed a space goal itself: only the goal is

@@ -85,6 +85,24 @@ export function taskSessionOwner(target) {
         return { agentName: target.resolvedAgentName };
     return { agentName: PLUGIN_AGENT_STORAGE_OWNER, pluginAgentDefinition: target.pluginAgent };
 }
+/** Frozen target presentation carried into Task receipts and child-started updates. */
+export function taskTargetPresentation(target) {
+    const plugin = target.pluginAgent;
+    const carriesResolvedName = Boolean(plugin) || target.resolvedAgentName !== target.requestedName;
+    return {
+        ...(carriesResolvedName ? { resolvedAgentName: target.resolvedAgentName } : {}),
+        ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+        ...(plugin
+            ? {
+                pluginSubagent: {
+                    pluginName: plugin.pluginName,
+                    ...(plugin.pluginIconUrl ? { iconUrl: plugin.pluginIconUrl } : {}),
+                    ...(plugin.pluginDarkIconUrl ? { darkIconUrl: plugin.pluginDarkIconUrl } : {}),
+                },
+            }
+            : {}),
+    };
+}
 function resolvePluginTarget(host, requested, agent) {
     emitSubagentTelemetry(host, SUBAGENT_TELEMETRY_EVENT.resolve, {
         source: 'plugin',

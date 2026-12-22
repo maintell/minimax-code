@@ -193,8 +193,8 @@ export function buildThreadGoalRuntimeTools(store, disabled, signalCollector, ho
     if (disabled)
         return [];
     return [
-        toRuntimeTool(new UpdateGoalTool(store, signalCollector, host.budgetMutation, host.limitsOf)),
-        toRuntimeTool(new GetGoalTool(store, host.limitsOf)),
+        toRuntimeTool(new UpdateGoalTool(store, signalCollector, host.budgetMutation, host.limitsOf, host.contextWindowOf)),
+        toRuntimeTool(new GetGoalTool(store, host.limitsOf, host.contextWindowOf)),
     ];
 }
 //# sourceMappingURL=wiring.js.map

@@ -2,7 +2,6 @@ import { getConfig, resolveBetaFeature, resolveEffectivePtc } from '@mavis/confi
 import { json, readFirstString, readJsonBody, sanitizeConfig, sanitizeProviderConfig, splitModelId, } from '../../../infra/transport/host-http.js';
 import { ACCOUNT_ON_HOLD_PERMISSION_MODE_CODE, ACCOUNT_ON_HOLD_PERMISSION_MODE_MESSAGE, buildPermissionModeOptionsResponse, emitPermissionModeChangeMetric, isLocalPermissionModeString, normalizePermissionModeConfigBody, readLocalPermissionMode, } from '../../../service/permission/index.js';
 import { listLocalRuntimeModels } from '../host-support.js';
-import { isPeekEnabled } from '../../../service/turn-system/index.js';
 /**
  * Entry point — handles every URL under `/config/**` plus the
  * `/external/llm-provider-discovery` GET. Returns `undefined` when the
@@ -173,10 +172,6 @@ function resolvedLocalConfigBeta(config) {
         threadGoal: resolveBetaFeature('threadGoal', config.beta?.threadGoal, {
             internalBuild: process.env.__MAVIS_BUILD_INTERNAL === 'true',
         }),
-        // peek is prodReady:false: force-off in prod regardless of any inline
-        // `beta.peek: true` opt-in, while still honouring an explicit dev/test
-        // opt-out (`beta.peek: false`).
-        peek: isPeekEnabled(() => config),
     };
 }
 function buildLocalApiKeyStatus(input) {

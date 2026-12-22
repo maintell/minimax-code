@@ -18,6 +18,7 @@ export class PluginMiniAppPublicationController {
     participantValue;
     buildContexts = new WeakMap();
     startups = new Map();
+    startingSources = new Map();
     inFlightTransitions = new Map();
     runtimeExitSubscription;
     constructor(options) {
@@ -31,6 +32,7 @@ export class PluginMiniAppPublicationController {
             store: options.miniAppGrants,
             accountId: options.accountId,
             snapshots: () => [options.host.currentSnapshot, options.getDesiredSnapshot()],
+            startingSource: (pluginId) => this.startingSources.get(pluginId)?.source,
         });
     }
     grants;
@@ -486,8 +488,26 @@ export class PluginMiniAppPublicationController {
                     startup.candidate = candidate;
                 return participant.prepareStart(candidate, signal);
             },
+            beginColdStart: (pluginId, source) => this.beginColdStartSource(pluginId, source),
             prepare: (snapshot, publicationOptions) => this.prepareSnapshotPublication(snapshot, publicationOptions),
         });
+    }
+    beginColdStartSource(pluginId, source) {
+        const current = this.startingSources.get(pluginId);
+        this.startingSources.set(pluginId, { source, count: (current?.count ?? 0) + 1 });
+        let released = false;
+        return () => {
+            if (released)
+                return;
+            released = true;
+            const active = this.startingSources.get(pluginId);
+            if (!active)
+                return;
+            if (active.count <= 1)
+                this.startingSources.delete(pluginId);
+            else
+                this.startingSources.set(pluginId, { source: active.source, count: active.count - 1 });
+        };
     }
     async prepareSnapshotPublication(candidate, options = {}) {
         this.invalidateChangedStartups(candidate, options);

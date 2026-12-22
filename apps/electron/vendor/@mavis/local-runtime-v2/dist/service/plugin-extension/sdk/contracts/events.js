@@ -16,6 +16,8 @@ const OBSERVE_EVENT_TABLE = Object.freeze([
     { event: 'session.measure', matcherFields: [] },
     { event: 'ui.close', matcherFields: [{ name: 'id', required: false }] },
     { event: 'command.run', matcherFields: [{ name: 'command', required: true }] },
+    { event: 'ui.message', matcherFields: [{ name: 'element', required: false }] },
+    { event: 'ui.fault', matcherFields: [{ name: 'element', required: false }] },
 ]);
 export const OBSERVE_EVENT_NAMES = Object.freeze(OBSERVE_EVENT_TABLE.map((spec) => spec.event));
 export function isObserveEventName(name) {

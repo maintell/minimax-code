@@ -112,6 +112,11 @@ const SESSION_TURN_METHODS = new Set([
     'getPromptSuggestion',
 ]);
 const SESSION_ACTIVITY_METHODS = new Set(['getSessionActivity']);
+/** 新版 GenUI widget 状态；只有桌面 Runtime 组装，其余宿主返回未实现。 */
+const GEN_UI_METHODS = new Set([
+    'listGenUiWidgetStates',
+    'setGenUiWidgetState',
+]);
 /** Desktop Plugin Marketplace and standalone Skill management. */
 const PLUGIN_SERVICE_METHODS = new Set([
     'listMarketplacePlugins',
@@ -343,6 +348,7 @@ const CHANNEL_OWNER_METHODS = new Set([
     'updateChannelBindingTarget',
     'bindTelegram',
     'beginQQBotPairing',
+    'beginFeishuBotPairing',
     'startWechatBind',
     'getWechatBindStatus',
     'bindFeishu',
@@ -396,6 +402,7 @@ const OWNER_METHOD_GROUPS = {
         'unlinkSessionMergeRequest',
         'getCodeHostingStatus',
         'getMergeRequestChanges',
+        'getMergeRequestFileContent',
         'getMergeRequestMergeOptions',
         'mergeMergeRequest',
         'getMergeRequestCleanupPlan',
@@ -427,7 +434,16 @@ const OWNER_METHOD_GROUPS = {
     goal: GOAL_OWNER_METHODS,
     share: SHARE_OWNER_METHODS,
     bunny: BUNNY_METHODS,
+    assignmentExecutor: new Set([
+        'executeAssignment',
+        'continueAssignment',
+        'closeAssignment',
+        'pullAssignmentEvents',
+        'ackAssignmentEvents',
+        'getAssignmentExecution',
+    ]),
     sessionActivity: SESSION_ACTIVITY_METHODS,
+    genUi: GEN_UI_METHODS,
 };
 /** Worktree routes are always owned by the V2 front door and never fall through. */
 const WORKTREE_METHODS = new Set([
@@ -486,6 +502,9 @@ const PLUGIN_EXTENSION_METHODS = new Set([
     'closeExtensionPane',
     'runExtensionCommand',
     'subscribeExtensionStream',
+    'getExtensionIslandBundle',
+    'sendExtensionIslandMessage',
+    'reportExtensionIslandFault',
 ]);
 /**
  * 只有生产组装提供完整 Application 依赖图时，Session/Application 路由才会启用。

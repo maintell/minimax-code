@@ -1,7 +1,7 @@
 import { DEFAULT_COLLECTION_POLICY, parseCollectionPolicy } from "@mavis/shared/collection-policy";
 import { createCollectionPolicyMatcher } from "@mavis/shared/collection-policy/matcher";
 import { resolveSessionClioCaptureEnabled } from "@mavis/shared/session-clio";
-import { parseRunawayGuardOverride, parseAccountHoldOverride, parsePromptSuggestionRemotePolicy, parseAdvisorRemotePolicy, parseBunnyRemotePolicy } from "@mavis/config";
+import { parseRunawayGuardOverride, parseAccountHoldOverride, parsePromptSuggestionRemotePolicy, parseGenUiRemotePolicy, parseAdvisorRemotePolicy, parseBunnyRemotePolicy } from "@mavis/config";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -28,7 +28,7 @@ import { resolveLocalRuntimeLaunchPlan } from "./test-data-isolation";
 import { pcm16LeToWav, consumeAmadeusAsrSse } from "./amadeus-asr";
 import { resolveAmadeusProxyBaseURL, issueAmadeusProxySessionToken, postAmadeusProxyWav } from "./asr-proxy-http";
 import { routeProjectRuntimeMediaRequest } from "../protocol/project-runtime-media";
-import { setUtilityRuntimeLocale, setUtilityRuntimeRoutingContext, ensureUtilityRuntimeStarted, getUtilityRuntimeStartupToken, stopUtilityRuntime, isUtilityRuntimeReady, getUtilityRuntimeTerminalFailure, getUtilityRuntimeFailReason, fetchViaUtilityRuntime, setUtilityRuntimeAuthContext, setUtilityRuntimeContextWindowUsageEnabled, setUtilityRuntimeRunawayGuardConfig, setUtilityRuntimeAccountHoldPolicy, setUtilityRuntimePromptSuggestionPolicy, setUtilityRuntimeAdvisorPolicy, setUtilityRuntimeBunnyPolicy, setUtilityRuntimeToolResultCompactionConfig, setUtilityRuntimeBunnyContextConfig, setUtilityRuntimeCollectionPolicy, registerUtilityRuntimeMainHooks } from "./utility";
+import { setUtilityRuntimeLocale, setUtilityRuntimeRoutingContext, ensureUtilityRuntimeStarted, getUtilityRuntimeStartupToken, stopUtilityRuntime, isUtilityRuntimeReady, getUtilityRuntimeTerminalFailure, getUtilityRuntimeFailReason, fetchViaUtilityRuntime, setUtilityRuntimeAuthContext, setUtilityRuntimeContextWindowUsageEnabled, setUtilityRuntimeRunawayGuardConfig, setUtilityRuntimeAccountHoldPolicy, setUtilityRuntimePromptSuggestionPolicy, setUtilityRuntimeGenUiPolicy, setUtilityRuntimeAdvisorPolicy, setUtilityRuntimeBunnyPolicy, setUtilityRuntimeToolResultCompactionConfig, setUtilityRuntimeBunnyContextConfig, setUtilityRuntimeCollectionPolicy, registerUtilityRuntimeMainHooks } from "./utility";
 export { ensureComputerUseUtilityStarted } from "./utility";
 
 export { releaseComputerUseLease } from "./utility";
@@ -59,6 +59,7 @@ let runtimeLocale;
 let runawayGuardConfig = {};
 let accountHoldPolicy = {};
 let promptSuggestionPolicy = {};
+let genUiPolicy = {};
 /** Apollo advisor join-mode default; empty until the renderer pushes one, which keeps the built-in. */
 let advisorPolicy = {};
 /**
@@ -1031,6 +1032,11 @@ export function setLocalRuntimePromptSuggestionPolicy(value) {
     promptSuggestionPolicy = parsePromptSuggestionRemotePolicy(value);
     setUtilityRuntimePromptSuggestionPolicy(promptSuggestionPolicy);
 }
+/** Stores the validated Apollo GenUI default policy for live updates and Utility restarts. */
+export function setLocalRuntimeGenUiPolicy(value) {
+    genUiPolicy = parseGenUiRemotePolicy(value);
+    setUtilityRuntimeGenUiPolicy(genUiPolicy);
+}
 /** Stores the validated Apollo advisor join-mode default for live updates and Utility restarts. */
 export function setLocalRuntimeAdvisorPolicy(value) {
     advisorPolicy = parseAdvisorRemotePolicy(value, (message) => logger_1.default.warn(`[LocalRuntime] Advisor policy: ${message}`));
@@ -1125,13 +1131,9 @@ function normalizeToolResultCompactionConfig(value) {
     const record = value;
     const maxInlineBytes = kibToPositiveSafeBytes(record.max_inline_kib);
     const mcpDetailsMaxInlineBytes = kibToPositiveSafeBytes(record.mcp_details_max_inline_kib);
-    const checkpointSharedPrefix = typeof record.checkpoint_shared_prefix === 'boolean'
-        ? record.checkpoint_shared_prefix
-        : undefined;
     return {
         ...(maxInlineBytes !== undefined ? { maxInlineBytes } : {}),
         ...(mcpDetailsMaxInlineBytes !== undefined ? { mcpDetailsMaxInlineBytes } : {}),
-        ...(checkpointSharedPrefix !== undefined ? { checkpointSharedPrefix } : {}),
     };
 }
 /**
@@ -1342,6 +1344,7 @@ registerUtilityRuntimeMainHooks({
     getRunawayGuardConfig: () => runawayGuardConfig,
     getAccountHoldPolicy: () => accountHoldPolicy,
     getPromptSuggestionPolicy: () => promptSuggestionPolicy,
+    getGenUiPolicy: () => genUiPolicy,
     getAdvisorPolicy: () => advisorPolicy,
     getBunnyPolicy: () => bunnyPolicy,
     getToolResultCompactionConfig: () => toolResultCompactionConfig,

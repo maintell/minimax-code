@@ -160,6 +160,7 @@ export function initializePluginService(dependencies, turnCapabilities, onPlugin
         connectorCatalog: connectorClient,
         metrics: metricTags,
         onMiniAppUninstalled: dependencies.onMiniAppUninstalled,
+        onMiniAppDisabled: dependencies.onMiniAppDisabled,
         logger: dependencies.logger,
     });
     const miniAppCatalog = createMiniAppCatalogChanges(system, dependencies.authContextGetter);
@@ -183,7 +184,7 @@ export function initializePluginService(dependencies, turnCapabilities, onPlugin
         observeManagedMiniAppToolCalls: (listener) => {
             managedMiniAppToolCall = listener;
         },
-        ...miniAppPublicationMembers(system, miniAppCatalog),
+        ...miniAppPublicationMembers(system, miniAppCatalog, dependencies.onMiniAppStopped),
         authContextChanged: () => {
             officialAuthBarrier.authContextChanged();
             hostConnectorSystem.authContextChanged();
@@ -258,13 +259,13 @@ export function resolvePluginCloudBaseUrl() {
             return 'https://matrix-test.xaminim.com';
         if (build === 'staging')
             return 'https://matrix-pre.xaminim.com';
-        return 'https://agent.minimax.cn';
+        return 'https://code.minimax.cn';
     }
     if (build === 'test' || build === 'dev')
         return 'https://matrix-overseas-test.xaminim.com';
     if (build === 'staging')
         return 'https://matrix-overseas-pre.xaminim.com';
-    return 'https://agent.minimax.io';
+    return 'https://code.minimax.io';
 }
 /** Standalone Skill and ordinary MCP names reserve the namespace before Plugin snapshots are built. */
 export function createPluginNameReservations(skill, mcp) {
@@ -329,7 +330,7 @@ function createMiniAppCatalogChanges(system, authContextGetter) {
     };
 }
 /** Mini App members delegated to the Plugin system's publication owner and catalog notifier. */
-function miniAppPublicationMembers(system, catalog) {
+function miniAppPublicationMembers(system, catalog, onMiniAppStopped) {
     return {
         subscribeMiniAppCatalogChanges: catalog.subscribe,
         miniAppGrants: system.miniAppPublication.grants,
@@ -348,7 +349,17 @@ function miniAppPublicationMembers(system, catalog) {
         publishWorkspaceMiniApp: (input) => system.miniAppPublication.publishWorkspace(input),
         restartMiniApp: (input) => system.miniAppPublication.restart(input),
         applyUpdate: (input) => system.miniAppPublication.applyUpdate(input),
-        stopMiniApp: (input) => system.miniAppPublication.stop(input),
+        stopMiniApp: async (input) => {
+            await system.miniAppPublication.stop(input);
+            if (input.expectedProcessGeneration === undefined) {
+                try {
+                    await onMiniAppStopped?.(input.pluginId);
+                }
+                catch {
+                    // Composition root logs hook failures; the committed stop still succeeds.
+                }
+            }
+        },
         listMiniAppPermissions: (pluginId) => system.miniAppPublication.listPermissions(pluginId),
         setMiniAppPermission: (input) => system.miniAppPublication.setPermission(input),
         submitMiniAppPermissions: (input) => system.miniAppPublication.submitPermissions(input),

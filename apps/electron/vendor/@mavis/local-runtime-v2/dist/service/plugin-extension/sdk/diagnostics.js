@@ -3,7 +3,7 @@
  * coded error the runtime builds from it. Every code carries a `fix` the agent can apply directly;
  * the skill feeds `fix` back to the model verbatim. Texts mirror the design doc.
  */
-import { COMMAND_DEADLINE_MS, COMMAND_NAME_MAX, COMMAND_TEXT_MAX, } from '@mavis/shared/plugin-extension';
+import { COMMAND_DEADLINE_MS, COMMAND_NAME_MAX, COMMAND_TEXT_MAX, ISLAND_LIMITS, } from '@mavis/shared/plugin-extension';
 import { COMMAND_REGISTRATION, HTTP_FETCH_LIMITS } from '../services/quota.js';
 import { OBSERVE_EVENT_NAMES } from './contracts/events.js';
 const EXTENSION_ERROR_CODES = [
@@ -66,6 +66,17 @@ const EXTENSION_ERROR_CODES = [
     'COMMAND_UNHANDLED',
     'COMMAND_FAILED',
     'COMMAND_TEXT_TRUNCATED',
+    'EXTENSION_ISLAND_MODULE_NOT_LITERAL',
+    'EXTENSION_ISLAND_MODULE_NOT_RELATIVE',
+    'EXTENSION_ISLAND_MODULE_OUTSIDE_PACKAGE',
+    'EXTENSION_ISLAND_MODULE_NOT_FOUND',
+    'EXTENSION_ISLAND_FILE_TOO_LARGE',
+    'EXTENSION_ISLAND_BUNDLE_TOO_LARGE',
+    'EXTENSION_ISLAND_FORBIDDEN_IMPORT',
+    'EXTENSION_ISLAND_EXPORT_INVALID',
+    'EXTENSION_ISLAND_FORGED',
+    'EXTENSION_ISLAND_DUPLICATE_KEY',
+    'EXTENSION_ISLAND_PROPS_INVALID',
 ];
 const error = (message, fix) => ({
     level: 'error',
@@ -124,7 +135,7 @@ export const EXTENSION_DIAGNOSTICS = Object.freeze({
     ACTIVATION_RETIRED: error('A callback from a retired Activation fired', 'Run `preview` again or wait for the installed version to load'),
     VIEW_LEASE_HELD: error('The site is already mounted in another view', 'Close the other view, then reopen this one'),
     EXTENSION_NEXT_TWICE: error('`next` was called a second time in one hook invocation', 'Call `next` only once per hook; combine multiple pieces of content into one tree'),
-    EXTENSION_ROWS_INVALID: error('An `above-prompt-list` layer passed `next(e)` rows it did not receive unchanged', 'Pass `next(e)` only rows taken from `e.props.rows` as they are: filter or reorder them, but do not edit a row, make one up or repeat one; the layer is skipped and the next one gets the rows it received'),
+    EXTENSION_ROWS_INVALID: error('A list layer (`above-prompt-list` or `floating-list`) passed `next(e)` rows it did not receive unchanged', 'Pass `next(e)` only rows taken from `e.props.rows` as they are: filter or reorder them, but do not edit a row, make one up or repeat one; the layer is skipped and the next one gets the rows it received'),
     THEME_PALETTE_REJECTED: error('The theme colors cannot be read as written: a text anchor is below 3:1 on a surface of the same set before correction', 'Raise the contrast between `text-primary` and `surface-0` (or the other text and surface anchors); the message names the two colors and their ratio, and the mode when the colors are given per mode'),
     EXTENSION_SVG_REFUSED: error('Svg refused', 'Remove what the message names from the `source` of the `backdrop` `Svg`: reference only `#id` and `url(#id)` of the same drawing, embed no bitmap, HTML or font, and write plain, well-formed markup without escapes, character references beyond the five XML names, DOCTYPE or CDATA; `element`, `attribute` and `value` name what is not standard drawing SVG, `too-many-nodes` is more nodes than a drawing or a `marker` may hold, or a `marker` inside another, and `nested-use` a `use` that reaches another `use`'),
     COMMAND_NAME_RESERVED: error('`ctx.command.register` named a built-in command, or a name a skill answered to when the activation started: its runtime name or the label the `/` palette shows for it', 'Pick another command name and rename the `command.run` matcher with it; catch the error in `session.start` if the plugin can run without the command'),
@@ -137,6 +148,17 @@ export const EXTENSION_DIAGNOSTICS = Object.freeze({
     COMMAND_UNHANDLED: error('A plugin command the user ran had no `command.run` hook that answered it: no hook names it', 'Register the handler with `on("command.run", { command: "<name>" }, (ctx, e) => ({ text }))` using the same literal `name` the module passes to `ctx.command.register`, or stop registering the command if the plugin cannot answer it'),
     COMMAND_FAILED: error('The user ran a command whose `command.run` hook threw, ran past its budget or lost its worker; the user was told it failed', "Fix the error in the hook's own diagnostic before it (`thrown`, `timeout`, `EXTENSION_HOOK_EXPIRED` or `EXTENSION_WORKER_CRASHED`); catch what the hook can recover from and answer with `{ text }`"),
     COMMAND_TEXT_TRUNCATED: warning(`A \`command.run\` hook answered with more than ${COMMAND_TEXT_MAX} characters; the user saw the first ${COMMAND_TEXT_MAX} and the rest was cut`, `Answer with one short sentence: the answer is a toast of at most ${COMMAND_TEXT_MAX} characters, so leave long output in \`ctx.state\` or in the pane the command opens`),
+    EXTENSION_ISLAND_MODULE_NOT_LITERAL: error('An `<Island>` is not written so its `module` can be read before it runs: `module` is no string literal, the props are spread, or `Island` is used as a value', 'Write `<Island key="…" module="./board.tsx" />` or `Island({ key: \'…\', module: \'./board.tsx\' })` with `Island` imported from `@minimax/mcode-plugin-extension/ui` and `module` a plain string literal; do not spread props into it, alias it to a variable or pass it around'),
+    EXTENSION_ISLAND_MODULE_NOT_RELATIVE: error('An `<Island>` `module` does not start with `./` or `../`', 'Write the surface module path relative to the file that draws the Island, starting with `./` or `../`, e.g. `./board.tsx`'),
+    EXTENSION_ISLAND_MODULE_OUTSIDE_PACKAGE: error('An `<Island>` `module` resolves outside the plugin package', 'Keep the surface module inside the plugin package and point `module` at it relative to the drawing file'),
+    EXTENSION_ISLAND_MODULE_NOT_FOUND: error('An `<Island>` `module` names no surface source file of the package: it is missing, no `.ts .tsx .js .jsx .mts .cts .mjs .cjs` file, a test file or a digest-excluded path', 'Point `module` at an existing source file with its suffix (e.g. `./board.tsx`), not a `*.test.*` file or a file under `dist/`, `node_modules/` or `.minimax-plugin/types/`'),
+    EXTENSION_ISLAND_FILE_TOO_LARGE: error(`A surface source file is over ${ISLAND_LIMITS.maxSourceFileBytes / (1024 * 1024)} MiB`, 'Split the surface module or move data out of it: fetch large data in a hook and pass what the Island shows through `props`'),
+    EXTENSION_ISLAND_BUNDLE_TOO_LARGE: error(`The surface modules of the plugin are over ${ISLAND_LIMITS.maxBundleBytes / (1024 * 1024)} MiB together or once bundled`, 'Import less into surface modules: keep them to drawing and local state, and leave data and heavy work to the hooks'),
+    EXTENSION_ISLAND_FORBIDDEN_IMPORT: error('A surface module imports something it cannot use: the SDK root or `/testing`, `Island` or `SITE_ELEMENTS` from `/ui`, a dynamic `import()` or `require`', 'Import only package-relative files and the inner elements, `Icon` and `ICON_NAMES` from `@minimax/mcode-plugin-extension/ui` (types may still come from the root with `import type`); use `surface.post` to reach the hooks'),
+    EXTENSION_ISLAND_EXPORT_INVALID: error('A surface module does not export its render function as required, uses top-level `await` or CommonJS exports', 'Export the render function as `export default function Board(props, surface) { … }` (or exactly one exported PascalCase function), keep the module body synchronous and use ESM `export`'),
+    EXTENSION_ISLAND_FORGED: error('A layer returned an `<Island>` whose plugin, key or module it did not draw and did not get from `next(e)`', "Draw your own Islands, and pass another layer's Islands on as `next(e)` returned them: you may change their `props`, `width`, `height` and `grow`, not their `key` or `module`"),
+    EXTENSION_ISLAND_DUPLICATE_KEY: warning('One drawing has two Islands of the plugin with the same `key`; the second shows a placeholder', 'Give every Island the plugin draws on a site its own `key`'),
+    EXTENSION_ISLAND_PROPS_INVALID: error(`An \`<Island>\` \`props\`, or the \`props\` a \`ui.message\` hook answered, is no plain JSON object within ${ISLAND_LIMITS.maxPropsValues} values, depth ${ISLAND_LIMITS.maxPropsDepth} and ${ISLAND_LIMITS.maxPropsChars} characters`, 'Pass the Island plain JSON objects (no functions, class instances, `undefined` array items or non-finite numbers) and keep them small; answer `ui.message` with `{ props }` or nothing'),
 });
 export function isExtensionErrorCode(value) {
     return (typeof value === 'string' && Object.prototype.hasOwnProperty.call(EXTENSION_DIAGNOSTICS, value));

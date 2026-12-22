@@ -43,8 +43,18 @@ export function createLocalNetworkRecovery(options = {}) {
         const url = options.reviewEndpoint?.();
         return url ? networkEndpoint(url) : undefined;
     };
-    const endpointConnectivity = async (endpoint, signal) => {
+    const endpointConnectivity = async (endpoint, signal, checkOptions) => {
         const signals = deviceSignals();
+        // User-configured BYOK endpoints (custom_provider:*, minimax_api) may run on
+        // a stopped localhost service, a dead SSH/WSL tunnel, or an unreachable
+        // private gateway while the device itself is online. Keep those on the
+        // bounded retry budget instead of holding the Turn in a 6-hour offline wait;
+        // true device outages (hostOnline === false or no routable interface) still
+        // wait for the network to return.
+        if (checkOptions?.byokProvider && hasNetwork(signals)) {
+            report({ ...signals, offline: false });
+            return 'online';
+        }
         const { verdict, probeError } = await probeWithDetail(endpoint, signal);
         if (verdict === 'online') {
             report({ ...signals, probe: 'online', offline: false });
@@ -103,17 +113,17 @@ export function createLocalNetworkRecovery(options = {}) {
             reached.delete(key);
             reached.set(key, endpoint);
         },
-        async isOffline(baseUrl, signal) {
+        async isOffline(baseUrl, signal, checkOptions) {
             const endpoint = networkEndpoint(baseUrl);
             if (!endpoint)
                 return false;
-            return (await endpointConnectivity(endpoint, signal)) === 'offline';
+            return (await endpointConnectivity(endpoint, signal, checkOptions)) === 'offline';
         },
-        async classifyConnectivity(baseUrl, signal) {
+        async classifyConnectivity(baseUrl, signal, checkOptions) {
             const endpoint = networkEndpoint(baseUrl);
             if (!endpoint)
                 return 'online';
-            return endpointConnectivity(endpoint, signal);
+            return endpointConnectivity(endpoint, signal, checkOptions);
         },
         onResume: hints.onResume,
         onOnline: hints.onOnline,

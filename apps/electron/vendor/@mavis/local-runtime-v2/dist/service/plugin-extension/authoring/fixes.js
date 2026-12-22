@@ -24,7 +24,11 @@ export const HOST_FIXES = {
     'toast.dropped': 'More than 6 toasts a minute: show one summary toast instead of one per event.',
     THEME_PALETTE_ADJUSTED: 'The palette was applied with corrections: to keep your own colors, set a text color that reads at 4.5:1 on its surface in `colors` (or a surface it separates from) and run `extension preview` again; a line that falls back to the host default means that anchor was not set.',
     EXTENSION_QUERY_UNKNOWN: 'The window answered a question the host had already settled: nothing to fix in the plugin, and a late answer is ignored.',
+    EXTENSION_ISLAND_FAULT: 'An Island failed in the window at the phase `message` names (`load`: the module did not evaluate or exports no render function; `render`: a render threw, ran past its limits or returned no tree; `run`: a callback, timer or listener threw): fix the surface module, and draw something else from `ui.fault` while it is broken.',
+    EXTENSION_ISLAND_BUNDLE_NOT_FOUND: 'The window asked for a surface bundle the session no longer serves: the plugin was reloaded more than 30 s ago or left the session; nothing to fix in the plugin, the next drawing names the current bundle.',
+    EXTENSION_ISLAND_MESSAGE_DROPPED: 'More than 32 `surface.post` messages of the plugin waited at once: post less often (posts of one Island within 16 ms already merge), or answer `ui.message` faster.',
     TREE_INVALID: 'Return only catalog elements with token props; the renderer falls back on invalid subtrees.',
+    EXTENSION_HOST_REQUIRED: 'A `tool-group` with `isCallsOnly: false` contains non-tool items and must include `await next()` (`{ type: "host" }`) in its returned tree.',
 };
 /** Fix text for any code the host or validator reports; `undefined` for console lines. */
 export function fixFor(code) {

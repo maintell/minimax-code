@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { readInputNavigationLatestAssistantHead, readInputNavigationUserCandidateRows, readInputNavigationWindowAssets, readInputNavigationWindowDiffRowIds, } from '../repo/input-navigation/reader.js';
+import { readInputNavigationLatestAssistantHead, readInputNavigationUserCandidateRows, readInputNavigationWindowAssets, readInputNavigationWindowCandidateDiffMessageIds, readInputNavigationWindowDiffRowIds, } from '../repo/input-navigation/reader.js';
 import { SessionInputSummaryServiceError } from './errors.js';
 import { isNavigableUserInput, projectNavigationText, takeUnicodeCodePoints } from './text.js';
 const DEFAULT_LIMIT = 100;
@@ -20,25 +20,16 @@ export class SessionInputSummaryService {
         if (!(await this.options.sessions.get(input.sessionId))) {
             throw new SessionInputSummaryServiceError('session-not-found', `Session not found: ${input.sessionId}`);
         }
-        const [, diffs] = await Promise.all([
-            this.options.readiness.ensureAssetsReady(input.sessionId),
-            this.options.diffs.listSessionDiffs(input.sessionId),
-        ]);
+        await this.options.readiness.ensureAssetsReady(input.sessionId);
+        const selection = this.options.db.transaction((tx) => selectPageIntervals(tx, input.sessionId, pagination.limit, beforeRowId));
+        if (selection.selected.length === 0 || !selection.window) {
+            return { summaries: [], total: selection.total, hasMore: selection.hasMore };
+        }
+        const diffs = await this.options.diffs.listSessionDiffs(input.sessionId, selection.windowCandidateMessageIds);
         return this.options.db.transaction((tx) => {
-            const intervals = buildUserIntervals(readInputNavigationUserCandidateRows(tx, input.sessionId));
-            const anchors = intervals.flatMap((interval) => [interval.userInput, ...interval.steeredInputs].map((userInput) => ({ interval, userInput })));
-            const total = anchors.length;
-            const end = exclusiveEndIndex(anchors, beforeRowId);
-            const start = Math.max(0, end - pagination.limit);
-            const selected = anchors.slice(start, end);
-            const hasMore = start > 0;
-            if (selected.length === 0) {
-                return { summaries: [], total, hasMore };
-            }
-            const selectedIntervals = uniqueOrderedIntervals(selected);
-            const hydrated = hydrateIntervals(tx, input.sessionId, selectedIntervals, diffs);
+            const hydrated = hydrateIntervals(tx, input.sessionId, selection.selectedIntervals, diffs);
             return {
-                summaries: selected.map((anchor) => {
+                summaries: selection.selected.map((anchor) => {
                     const result = hydrated.get(anchor.interval);
                     return {
                         userInput: withoutRowId(anchor.userInput),
@@ -47,10 +38,12 @@ export class SessionInputSummaryService {
                         fileChangeCount: result?.fileChangeCount ?? 0,
                     };
                 }),
-                total,
-                hasMore,
-                ...(hasMore && selected[0]
-                    ? { nextCursor: encodeCursor(input.sessionId, selected[0].userInput.messageRowId) }
+                total: selection.total,
+                hasMore: selection.hasMore,
+                ...(selection.hasMore && selection.selected[0]
+                    ? {
+                        nextCursor: encodeCursor(input.sessionId, selection.selected[0].userInput.messageRowId),
+                    }
                     : {}),
             };
         });
@@ -92,6 +85,40 @@ function uniqueOrderedIntervals(selected) {
         }
     }
     return result;
+}
+function selectPageIntervals(db, sessionId, limit, beforeRowId) {
+    const intervals = buildUserIntervals(readInputNavigationUserCandidateRows(db, sessionId));
+    const anchors = intervals.flatMap((interval) => [interval.userInput, ...interval.steeredInputs].map((userInput) => ({ interval, userInput })));
+    const total = anchors.length;
+    const end = exclusiveEndIndex(anchors, beforeRowId);
+    const start = Math.max(0, end - limit);
+    const selected = anchors.slice(start, end);
+    const hasMore = start > 0;
+    const selectedIntervals = uniqueOrderedIntervals(selected);
+    const firstInterval = selectedIntervals[0];
+    const lastInterval = selectedIntervals.at(-1);
+    if (!firstInterval || !lastInterval) {
+        return {
+            total,
+            hasMore,
+            selected,
+            selectedIntervals,
+            window: undefined,
+            windowCandidateMessageIds: [],
+        };
+    }
+    const window = {
+        startRowId: firstInterval.startRowId,
+        ...(lastInterval.endRowId !== undefined ? { endRowId: lastInterval.endRowId } : {}),
+    };
+    return {
+        total,
+        hasMore,
+        selected,
+        selectedIntervals,
+        window,
+        windowCandidateMessageIds: readInputNavigationWindowCandidateDiffMessageIds(db, sessionId, window),
+    };
 }
 function hydrateIntervals(db, sessionId, intervals, diffs) {
     const firstInterval = intervals[0];

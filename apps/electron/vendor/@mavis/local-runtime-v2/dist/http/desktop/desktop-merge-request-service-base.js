@@ -11,6 +11,7 @@ export class DesktopMergeRequestServiceBase extends DesktopPendingContractsBase 
     unlinkSessionMergeRequest = () => this.unimplementedGeneratedMethod('unlinkSessionMergeRequest');
     getCodeHostingStatus = () => this.unimplementedGeneratedMethod('getCodeHostingStatus');
     getMergeRequestChanges = () => this.unimplementedGeneratedMethod('getMergeRequestChanges');
+    getMergeRequestFileContent = () => this.unimplementedGeneratedMethod('getMergeRequestFileContent');
     getMergeRequestMergeOptions = () => this.unimplementedGeneratedMethod('getMergeRequestMergeOptions');
     mergeMergeRequest = () => this.unimplementedGeneratedMethod('mergeMergeRequest');
     getMergeRequestCleanupPlan = () => this.unimplementedGeneratedMethod('getMergeRequestCleanupPlan');

@@ -47,7 +47,7 @@ export { WRITE_TOOLS } from './tools/fs-input.js';
 export { resolveWriteTargetLocation } from './tools/fs-input.js';
 export { createToolPermissionContext } from './context.js';
 export { resolvePermissionPath } from './path-resolver.js';
-export { extractBashPathIntents } from './tools/path-capability.js';
+export { extractApplyPatchIntents, extractBashPathIntents } from './tools/path-capability.js';
 export { readBashCommand, gitBashCommandName } from './tools/bash-command.js';
 export { findHeredocBodies } from './tools/bash-split.js';
 export { isShellCommentStart, findShellCommentLineEnd, readBashExpansion, } from './tools/bash-expansion.js';
@@ -71,4 +71,11 @@ export { renderConversationContext } from './conversation-renderer.js';
 export { HttpCloudGatewayClient } from './http-cloud-gateway-client.js';
 export { InMemoryCloudGatewayClient } from './in-memory-cloud-gateway-client.js';
 export { createDeferredPluginHookPermissionCapability } from './plugin-hook-permission-port.js';
+// ── Shared host policy helpers (consumed identically by desktop & cloud hosts) ──
+export { selectMatchingRule } from './host-policy/rule-match.js';
+export { localPermissionRuleToolName, buildLocalPermissionRuleContents, buildPermissionToolDescription, } from './host-policy/host-rules.js';
+export { sensitivePathScanSurface } from './host-policy/sensitive-command-surface.js';
+export { buildLocalBypassImmuneDenyReason, buildLocalPolicyDenyReason, readHostPermissionCommand, } from './host-policy/hard-safety.js';
+export { applyAskGate } from './host-policy/ask-gate.js';
+export { resolveBoundaryDenial, resolveLocalPolicyAsk, isOrdinaryFallbackAsk, classifyDenySource, mapClassifierRecommendation, serializeToolInput, formatTimeoutSuffixSeconds, } from './host-policy/verdict-mapping.js';
 //# sourceMappingURL=index.js.map

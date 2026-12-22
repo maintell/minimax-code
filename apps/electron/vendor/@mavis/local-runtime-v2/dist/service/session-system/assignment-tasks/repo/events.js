@@ -156,10 +156,18 @@ function closed(input) {
             ...optional('reason', completion.reason),
             rounds: stats.rounds,
             userTurns: stats.userTurns,
-            userMessages: stats.userMessages,
-            userTookOver: stats.userMessages > 0,
+            ...(stats.userMessages === undefined
+                ? {}
+                : {
+                    userMessages: stats.userMessages,
+                    userTookOver: stats.userMessages > 0,
+                }),
             durationMs: Math.max(0, nowMs - stats.openedAtMs),
             ...optional('totalTokens', stats.totalTokens),
+            ...optional('netTotalTokens', stats.netTotalTokens),
+            ...optional('tokenDelta', stats.tokenDelta),
+            ...optional('netTokenDelta', stats.netTokenDelta),
+            ...optional('tokenUsageCursor', stats.tokenUsageCursor),
         },
     };
 }

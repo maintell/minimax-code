@@ -6,6 +6,7 @@ import { BunnyContextResetError, DEFAULT_RETRY_CONTINUATION_PROMPT, } from '../.
 import { AttachmentRegistrationError, attachmentRegistrationResponse, materializeLocalAttachmentInputs, } from './attachment-registration.js';
 import { buildSessionAbortInput, prepareAbortSession, } from './turn-continuation-delivery.js';
 import { ApplicationError } from './errors.js';
+import { toGenUiInputFacts } from './gen-ui-input.js';
 import { compactionRejectionError, sessionNotFound, submissionApplicationError, } from './turn-rejection-errors.js';
 import { queuedDedupeKey, queuedSendDedupeKey, runUserMessage, userMessageDedupeKey, } from './user-input-relay.js';
 import { outputContractField } from './output-contract.js';
@@ -566,6 +567,7 @@ function toAgentHostUserInput(req, text, attachments) {
     return {
         text,
         ...(req.computerUse ? { computerUse: structuredClone(req.computerUse) } : {}),
+        ...toGenUiInputFacts(req.genUi, req),
         ...(attachments.length > 0 ? { attachments } : {}),
         ...(req.model ? { model: toUserModelSelection(req.model) } : {}),
         ...(req.computerUse ? { computerUse: { enable: req.computerUse.enable } } : {}),
@@ -602,6 +604,7 @@ async function toEnqueueMessageInput(req, registration) {
             ...(attachments.length > 0 ? { attachments } : {}),
             ...(req.model ? { model: toUserModelSelection(req.model) } : {}),
             ...toComputerUseInput(req.computerUse),
+            ...toGenUiInputFacts(req.genUi, req),
         },
         ...(materialized.displayAttachments.length > 0
             ? { displayAttachments: materialized.displayAttachments }

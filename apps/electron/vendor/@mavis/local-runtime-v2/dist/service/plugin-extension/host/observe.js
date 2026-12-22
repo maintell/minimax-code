@@ -141,6 +141,8 @@ export class ObserveDispatch {
                     });
                     return undefined;
                 }
+                if (job.signal?.aborted)
+                    return undefined;
                 return this.deps.run({
                     activation,
                     kind: 'event',

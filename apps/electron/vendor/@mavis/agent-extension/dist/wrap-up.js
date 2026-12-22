@@ -168,6 +168,72 @@ function hasAnswerText(message) {
             return type === 'text' && typeof text === 'string' && text.trim().length > 0;
         }));
 }
+function normalizedToolName(value) {
+    return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+/**
+ * True when the trailing steps of this turn (after any user input, compaction, or non-widget tool)
+ * already delivered visible answer text alongside a succeeded `show_widget` card.
+ *
+ * UI keeps prose anchored to `show_widget` in the main body (`assistantSegments.ts`) instead of
+ * folding it into the process area, so refusing `wrap_up` here would force the model to duplicate
+ * the entire answer below the card.
+ */
+function hasVisibleWidgetTailAnswer(messages, currentAssistantMessage) {
+    if (!Array.isArray(messages) || messages.length === 0)
+        return false;
+    const endExclusive = messages[messages.length - 1] === currentAssistantMessage
+        ? messages.length - 1
+        : messages.length;
+    const succeededToolCallIds = new Set();
+    let hasSucceededWidget = false;
+    let hasTextInWidgetTail = false;
+    for (let index = endExclusive - 1; index >= 0; index -= 1) {
+        const message = messages[index];
+        if (typeof message !== 'object' || message === null)
+            continue;
+        const { role } = message;
+        if (role === 'user' || role === 'compactionSummary')
+            break;
+        if (role === 'toolResult') {
+            const { toolCallId, isError } = message;
+            if (typeof toolCallId === 'string' && isError !== true) {
+                succeededToolCallIds.add(toolCallId);
+            }
+            continue;
+        }
+        if (role !== 'assistant')
+            continue;
+        const { content } = message;
+        const blocks = Array.isArray(content) ? content : [];
+        let hasOtherTool = false;
+        let hasWidgetSuccessInMessage = false;
+        for (const block of blocks) {
+            if (typeof block !== 'object' || block === null)
+                continue;
+            const { type, id, name } = block;
+            if (type !== 'toolCall')
+                continue;
+            const toolName = normalizedToolName(name);
+            if (toolName === 'show_widget') {
+                if (typeof id === 'string' && succeededToolCallIds.has(id)) {
+                    hasWidgetSuccessInMessage = true;
+                }
+            }
+            else if (toolName !== 'wrap_up') {
+                hasOtherTool = true;
+                break;
+            }
+        }
+        if (hasOtherTool)
+            break;
+        if (hasWidgetSuccessInMessage)
+            hasSucceededWidget = true;
+        if (hasAnswerText(message))
+            hasTextInWidgetTail = true;
+    }
+    return hasSucceededWidget && hasTextInWidgetTail;
+}
 /**
  * Every call ends the Turn, and nothing it returns asks the model for more: any model request
  * after wrap_up writes a text that history takes as the Turn's answer, folding the real one.
@@ -308,11 +374,12 @@ export function wrapUpExtension(options) {
                 if (event.toolCall.name !== 'wrap_up' || !registered.has(ctx))
                     return;
                 // The card closes an answer the user can already read; it never stands in for one.
-                // The answer is the text of the reply that calls wrap_up: text from an earlier step
-                // was written before tools ran, so it is a preamble or progress note, not the answer.
-                // The text the model writes after this refusal becomes the Turn's answer, and the
-                // earlier notes fold into the process area as they would anyway.
-                if (!hasAnswerText(event.assistantMessage))
+                // Ordinarily, text from an earlier step was written before working tools ran and folds
+                // into the process area. The one exception is a trailing `show_widget` answer tail: UI
+                // anchors prose written with `show_widget` in the main body, so refusing `wrap_up` after
+                // it would make the model repeat the entire answer below the card.
+                if (!hasAnswerText(event.assistantMessage) &&
+                    !hasVisibleWidgetTailAnswer(event.context?.messages, event.assistantMessage))
                     return {
                         block: true,
                         reason: 'Thinking, tool calls and text written before your tools ran are not your answer, so this reply has none yet. Write your complete answer as normal text in this reply, then call wrap_up alone. This refusal is routine: do not mention it to the user.',

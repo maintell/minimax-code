@@ -1,3 +1,4 @@
+import { samePluginId } from '@mavis/shared';
 import { PluginSystemError } from './errors.js';
 import { runAllFinally, settleInBackground } from './plugin-system-helpers.js';
 import { listAcceptedMiniApps } from './plugin/runtime/miniapp/candidate.js';
@@ -557,12 +558,34 @@ export function isPublicationSuperseded(error) {
         'code' in error &&
         error.code === 'PUBLICATION_SUPERSEDED');
 }
-export function sameLocalPluginProjection(left, right) {
-    if (left.localPlugins.length !== right.localPlugins.length)
+/** Each scope transition gets a fresh instance, even when switching back to the same account. */
+export class LocalPluginPublicationScope {
+    inputs = new WeakMap();
+    published;
+    queuedCheck;
+    recordInputs(publication, snapshot) {
+        this.inputs.set(publication, snapshot.localPlugins);
+    }
+    commit(publication) {
+        const plugins = this.inputs.get(publication);
+        if (plugins)
+            this.published = plugins;
+    }
+    matches(snapshot) {
+        return sameLocalPluginProjection(snapshot.localPlugins, this.published ?? []);
+    }
+    /** Keep cold Mini App definitions available during partial writes to their manifests. */
+    withPublishedInputs(snapshot) {
+        return this.published ? { ...snapshot, localPlugins: this.published } : snapshot;
+    }
+}
+function sameLocalPluginProjection(left, right) {
+    if (left.length !== right.length)
         return false;
-    return left.localPlugins.every((plugin, index) => {
-        const other = right.localPlugins[index];
+    return left.every((plugin, index) => {
+        const other = right[index];
         return (other !== undefined &&
+            samePluginId(plugin.id, other.id) &&
             plugin.rootPath === other.rootPath &&
             plugin.contentDigest === other.contentDigest &&
             plugin.enabled === other.enabled);

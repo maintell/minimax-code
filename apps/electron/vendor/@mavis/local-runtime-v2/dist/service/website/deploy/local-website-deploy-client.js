@@ -171,6 +171,7 @@ function buildPublishRequest(input, site, source) {
         ...(source ? { source_oss_key: source.ossKey } : {}),
         project_name: input.projectName,
         session_id: input.sessionId,
+        ...(input.subdomain !== undefined ? { subdomain: input.subdomain } : {}),
         ...(input.nodeId === undefined && input.watermark_enabled !== undefined
             ? { watermark_enabled: input.watermark_enabled }
             : {}),

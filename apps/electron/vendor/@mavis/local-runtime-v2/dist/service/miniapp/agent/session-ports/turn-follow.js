@@ -21,6 +21,26 @@ export function errorFields(error) {
         ? { errorName: error.name, error: error.message }
         : { errorName: typeof error, error: String(error) };
 }
+/** The caller went away without cancelling: the call ends, the turn it followed does not. */
+export function detachedOnly(input) {
+    return input.detachSignal?.aborted === true && input.signal?.aborted !== true;
+}
+/**
+ * The caller went away after its text reached a turn. Not `REQUEST_CANCELLED`: the text was
+ * delivered and keeps running, so a caller still listening must not send it again blindly.
+ */
+export function detachedError() {
+    return outcomeUnknown('Mini App session run was detached after its text was delivered; its turn keeps running in the session');
+}
+/** The rows a frame commits, from a live commit or a replayed durable message. */
+export function committedRows(frame) {
+    if (frame.kind === 'durable-message')
+        return [frame.data];
+    if (frame.kind !== 'message-committed')
+        return [];
+    const rows = readField(frame.data, 'messages');
+    return Array.isArray(rows) ? rows : [];
+}
 /** Reads the next frame unless `stop` settles first; an unread frame stays for the next read. */
 export async function read(source, stop) {
     source.pending ??= source.current.next();
@@ -58,16 +78,26 @@ export async function followOwnedTurn(options, input, run) {
     catch (error) {
         // A Mini App Agent error here is raised after the turn ended or after its abort was
         // requested; anything else means the dispatched turn is no longer observed, so do not
-        // leave it running without a caller.
+        // leave it running without a caller. A turn of a user's session is the user's: losing
+        // sight of it leaves its outcome unknown, never stops it.
         if (!(error instanceof MiniAppAgentError)) {
+            if (input.includePendingQuestion === false) {
+                options.logger.warn({
+                    stage: 'follow-host-turn',
+                    sessionId: input.sessionId,
+                    turnId: run.turnId,
+                    ...errorFields(error),
+                }, 'Mini App session run lost sight of its turn');
+                throw outcomeUnknown('Mini App session run lost sight of its turn');
+            }
             await abortQuietly(options, input.sessionId, run.turnId);
         }
         throw error;
     }
 }
-export async function abortQuietly(options, sessionId, turnId) {
+export async function abortQuietly(options, sessionId, turnId, reason = 'miniapp-stream-lost') {
     try {
-        await options.turns.abort({ sessionId, turnId, reason: 'miniapp-stream-lost' });
+        await options.turns.abort({ sessionId, turnId, reason });
     }
     catch (error) {
         // Best effort; the original failure is what the caller sees.
@@ -92,22 +122,38 @@ class DeliveryWithdrawnError extends Error {
 /**
  * The gateway's last check as the TurnService `preDelivery` hook, which runs right before the
  * text reaches a turn, after every await inside the steer / submit; a throw withdraws it.
+ * Stays synchronous when `recheckTarget` is absent so `agent.run` never yields before register.
  */
-export function preDeliveryCheck(beforeDelivery) {
-    if (!beforeDelivery)
+export function preDeliveryCheck(beforeDelivery, recheckTarget) {
+    if (!beforeDelivery && !recheckTarget)
         return {};
     return {
         preDelivery: {
             accept: () => {
-                try {
-                    beforeDelivery();
-                }
-                catch (error) {
-                    throw new DeliveryWithdrawnError(error);
-                }
+                runBeforeDelivery(beforeDelivery);
+                if (!recheckTarget)
+                    return;
+                return recheckBeforeDelivery(recheckTarget, beforeDelivery);
             },
         },
     };
+}
+function runBeforeDelivery(beforeDelivery) {
+    try {
+        beforeDelivery?.();
+    }
+    catch (error) {
+        throw new DeliveryWithdrawnError(error);
+    }
+}
+async function recheckBeforeDelivery(recheckTarget, beforeDelivery) {
+    try {
+        await recheckTarget();
+    }
+    catch (error) {
+        throw new DeliveryWithdrawnError(error);
+    }
+    runBeforeDelivery(beforeDelivery);
 }
 /** Runs one steer / submit; a withdrawn delivery rejects with the gateway's refusal itself. */
 export async function deliverChecked(deliver) {
@@ -127,7 +173,13 @@ async function followTurn(options, input, run) {
     for (;;) {
         const next = await read(source, run.aborted);
         if (next === ABORTED) {
-            const abort = await options.turns.abort({ sessionId, turnId, reason: 'miniapp-cancelled' });
+            if (detachedOnly(input))
+                throw detachedError();
+            const abort = await options.turns.abort({
+                sessionId,
+                turnId,
+                reason: 'miniapp-cancelled',
+            });
             const terminal = await settleAbortedTurn(options, sessionId, source, turnId);
             return finish(input, confirmCancelled(options, { sessionId, turnId, abort, terminal }));
         }
@@ -164,8 +216,9 @@ async function settleTerminal(options, input, run, data) {
     const { sessionId } = input;
     const { turnId } = run;
     const result = await terminalResult(options, sessionId, turnId, data);
-    if (result.status === 'aborted')
+    if (result.status === 'aborted' || input.includePendingQuestion === false) {
         return finish(input, result);
+    }
     let question;
     try {
         question = await findPendingQuestion(options, input, run);
@@ -304,7 +357,7 @@ function abortPromise(signal) {
 export function finish(input, result) {
     if (result.turnId === undefined)
         return result;
-    const reported = { ...result, model: input.model };
+    const reported = { ...result, ...(input.model ? { model: input.model } : {}) };
     emit(input.onEvent, [
         {
             type: 'turn.finished',

@@ -31,8 +31,15 @@ export function publishFailureLogFields(published, failure) {
 function readFailureMessage(published, baseStatusCode, statusCode) {
     if (baseStatusCode !== 0)
         return published.base_resp?.status_msg ?? published.message;
-    // Mirrors IDL WebsiteManagementCode_CONTENT_REJECTED; non-zero base_resp always wins.
-    return statusCode === 10 ? '网站正文未通过审核，未发布' : published.message;
+    // Mirrors IDL WebsiteManagementCode_CONTENT_REJECTED / DOMAIN_LIMIT_EXCEEDED; a
+    // non-zero base_resp always wins. The domain-limit text is only a fallback for
+    // a server that returned the code without a message.
+    if (statusCode === 10)
+        return '网站正文未通过审核，未发布';
+    if (statusCode === 20 && !normalizeNonEmptyString(published.message)) {
+        return '该站点关联域名数量已达上限，请先解绑一个域名';
+    }
+    return published.message;
 }
 function readEntitlementDenial(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value))

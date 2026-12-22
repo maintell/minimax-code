@@ -1,6 +1,7 @@
 import { isAssignmentOrigin } from '../../service/assignment/index.js';
 import { projectBunnyGreetingOrigin } from '../../service/bunny/index.js';
 import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
+import { isMiniAppSendOrigin } from '@mavis/shared/miniapp-send-origin';
 import { isSideChatSendOrigin } from '@mavis/shared/sidechat-send-origin';
 import { sanitizeDisplayAttachment, } from '../../service/session-system/index.js';
 import { isUndeliveredRetryCopy } from './undelivered-side-messages.js';
@@ -328,7 +329,7 @@ function toSseSideChatOrigin(message) {
     if (message.origin !== undefined || !isRecord(message.sourceContext))
         return message;
     const origin = message.sourceContext.origin;
-    return isSideChatSendOrigin(origin) || isAssignmentOrigin(origin)
+    return isSideChatSendOrigin(origin) || isMiniAppSendOrigin(origin) || isAssignmentOrigin(origin)
         ? { ...message, origin }
         : message;
 }

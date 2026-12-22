@@ -19,5 +19,7 @@ export const fileApiUploads = sqliteTable('local_runtime_file_api_uploads', {
     check('local_runtime_file_api_uploads_ttl_check', sql `${table.ttlSec} >= 0`),
     check('local_runtime_file_api_uploads_file_id_check', sql `length(${table.fileId}) > 0`),
     index('idx_local_runtime_file_api_uploads_session_expiry').on(table.sessionId, table.expiresAtMs),
+    index('idx_local_runtime_file_api_uploads_cache_key_expiry').on(table.cacheKey, table.expiresAtMs),
+    index('idx_local_runtime_file_api_uploads_expires_at').on(table.expiresAtMs),
 ]);
 //# sourceMappingURL=file-api.js.map

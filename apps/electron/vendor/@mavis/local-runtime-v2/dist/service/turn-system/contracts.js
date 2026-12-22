@@ -1,2 +1,2 @@
-import { QueueServiceError } from '../session-system/index.js';
+export {};
 //# sourceMappingURL=contracts.js.map

@@ -137,6 +137,9 @@ importers:
       '@earendil-works/pi-tui':
         specifier: file:./vendor/@earendil-works/pi-tui
         version: file:vendor/@earendil-works/pi-tui
+      '@esbuild/win32-x64':
+        specifier: 0.25.12
+        version: 0.25.12
       '@larksuiteoapi/node-sdk':
         specifier: 1.60.0
         version: 1.60.0
@@ -154,13 +157,16 @@ importers:
         version: file:vendor/@mavis/agent-runtime(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
       '@mavis/agent-tools':
         specifier: file:./vendor/@mavis/agent-tools
-        version: file:vendor/@mavis/agent-tools(ws@8.20.0)
+        version: file:vendor/@mavis/agent-tools(@napi-rs/canvas@0.1.100)(ws@8.20.0)
       '@mavis/background-task':
         specifier: file:./vendor/@mavis/background-task
         version: file:vendor/@mavis/background-task
       '@mavis/browser-core':
         specifier: file:./vendor/@mavis/browser-core
         version: file:vendor/@mavis/browser-core
+      '@mavis/compute-connector':
+        specifier: file:./vendor/@mavis/compute-connector
+        version: file:vendor/@mavis/compute-connector
       '@mavis/computer-use':
         specifier: file:./vendor/@mavis/computer-use
         version: file:vendor/@mavis/computer-use
@@ -181,7 +187,7 @@ importers:
         version: file:vendor/@mavis/goal(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@mavis/local-runtime-v2':
         specifier: file:./vendor/@mavis/local-runtime-v2
-        version: file:vendor/@mavis/local-runtime-v2(@opentelemetry/api@1.9.0)(ws@8.20.0)
+        version: file:vendor/@mavis/local-runtime-v2(@napi-rs/canvas@0.1.100)(@opentelemetry/api@1.9.0)(ws@8.20.0)
       '@mavis/mcode-tools-host':
         specifier: file:./vendor/@mavis/mcode-tools-host
         version: file:vendor/@mavis/mcode-tools-host
@@ -362,6 +368,9 @@ importers:
       ws:
         specifier: 8.20.0
         version: 8.20.0
+      yaml:
+        specifier: 2.9.0
+        version: 2.9.0
       yauzl:
         specifier: 2.10.0
         version: 2.10.0
@@ -872,6 +881,9 @@ packages:
   '@mavis/browser-core@file:vendor/@mavis/browser-core':
     resolution: {directory: vendor/@mavis/browser-core, type: directory}
 
+  '@mavis/compute-connector@file:vendor/@mavis/compute-connector':
+    resolution: {directory: vendor/@mavis/compute-connector, type: directory}
+
   '@mavis/computer-use@file:vendor/@mavis/computer-use':
     resolution: {directory: vendor/@mavis/computer-use, type: directory}
 
@@ -974,6 +986,81 @@ packages:
     peerDependenciesMeta:
       '@cfworker/json-schema':
         optional: true
+
+  '@napi-rs/canvas-android-arm64@0.1.100':
+    resolution: {integrity: sha512-hjhCKhntPv9+t4ckHymdx0phYNcVW+GKQR6Lzw2zE+pOVjOplSmtx9nNNknTjbEDLcuLZqA1y8ufKg1XfgftzQ==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [android]
+
+  '@napi-rs/canvas-darwin-arm64@0.1.100':
+    resolution: {integrity: sha512-2PcswRaC7Ly645DGt88///zuFDhJxJYdKAs1uU3mfk1atYkXufgcgLfBpk6Tm12nCQBaNt1wpybuPZ4qOhTo8A==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@napi-rs/canvas-darwin-x64@0.1.100':
+    resolution: {integrity: sha512-ePNZtj7pNIva/siZMg+HmbeozkIjqUIYdoymH8HaA3qK7LfzFN4WMBM8G6HQ9ZC+H3+Dnn5pqtiXpgLykaPOhw==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [darwin]
+
+  '@napi-rs/canvas-linux-arm-gnueabihf@0.1.100':
+    resolution: {integrity: sha512-d5cDB48oWFGU8/XPhUOFAlySgb/VAu7D+s8fi55K1Pcfg8aPplHWqMgibhVLU8ky7Pyg/fuiVLz4Nf3JrSTuUA==}
+    engines: {node: '>= 10'}
+    cpu: [arm]
+    os: [linux]
+
+  '@napi-rs/canvas-linux-arm64-gnu@0.1.100':
+    resolution: {integrity: sha512-rDxgxRu69RvDlX/bh9o22DxLsGr8EqsNgotL9+RwQE1S0b0cqeatqsw6aW45mukm0B42DIAaAacKaYQ8cqS1nw==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@napi-rs/canvas-linux-arm64-musl@0.1.100':
+    resolution: {integrity: sha512-K3mDW66N+xT2/V439u1alFANiBUjdEx2gLiNYnCmUsva5jZMxWTjafBYwTzYK+EMFMHrUoabuU+T1BIP5CgbYQ==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  '@napi-rs/canvas-linux-riscv64-gnu@0.1.100':
+    resolution: {integrity: sha512-mooqUBTIsccZpnoQC4NgrC1v6C1vof39etLNMnBwCY+p0gajWJvAHLGQ6g/gGyS5YrpDW+GefSN4+Cvcr08UWw==}
+    engines: {node: '>= 10'}
+    cpu: [riscv64]
+    os: [linux]
+    libc: [glibc]
+
+  '@napi-rs/canvas-linux-x64-gnu@0.1.100':
+    resolution: {integrity: sha512-1eCvkDCazm7FFhsT7DfGOdSaHgZVK3bt/dSBl5EWHOWmnz+I7j8tPseJqqD81NF+MH21jKUK4wQSDjN0mdhnTg==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@napi-rs/canvas-linux-x64-musl@0.1.100':
+    resolution: {integrity: sha512-20arT6lnI19S68qNlii73TSEDbECNgzMz2EpldC1V3mZFuRkeujXkcebRk0LRJe9SEUAooYiLokfMViY8IX7yA==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  '@napi-rs/canvas-win32-arm64-msvc@0.1.100':
+    resolution: {integrity: sha512-DZFFT1wIAg37LJw37yhMRFfjATd3vTQzjZ1Yki8u2vhO6Hi5VE6BVaGQ1aaDu7xb4iMErz+9EOwjpS7xcxFeBw==}
+    engines: {node: '>= 10'}
+    cpu: [arm64]
+    os: [win32]
+
+  '@napi-rs/canvas-win32-x64-msvc@0.1.100':
+    resolution: {integrity: sha512-MyT1j3mHC2+Lu4pBi9mKyMJhtP6U7k7EldY7sj/uS5gJA65gTXt8MefJQXLJo5d/vZbuWmfxzkEUNc/urV3pHA==}
+    engines: {node: '>= 10'}
+    cpu: [x64]
+    os: [win32]
+
+  '@napi-rs/canvas@0.1.100':
+    resolution: {integrity: sha512-xglYA6q3XO5P3BNJYxVZ1IV7DLVjp1Py6nwag88YntrS+3vKHyYcMqXVS4ZztJmwz2uGvz1FWhI/4LgbR5uQDA==}
+    engines: {node: '>= 10'}
 
   '@napi-rs/keyring-darwin-arm64@2.1.1':
     resolution: {integrity: sha512-H6uxAztj6GSDwnh/1JDHCtAqWvBTr+0+FGwOOw+rY568z7vFOqrJTTboePFuAnJSO7kNvq+yuyXJ9B5Ueco4yA==}
@@ -2136,6 +2223,10 @@ packages:
     resolution: {integrity: sha512-OclLMSug+k2A0JKuf494im25ANRBVW8qsjmwbgX7lQ8P82H21PQ1PWkoYwb9y5yMBS69BPlwtzdIFClo3+7kOQ==}
     engines: {node: '>= 0.11.14'}
 
+  entities@6.0.1:
+    resolution: {integrity: sha512-aN97NXWF6AWBTahfVOIrB/NShkzi5H7F9r1s9mD3cDj4Ko5f2qhhVoYMibXF7GlLveb/D2ioWay8lxI97Ven3g==}
+    engines: {node: '>=0.12'}
+
   env-paths@2.2.1:
     resolution: {integrity: sha512-+h1lkLKhZMTYjog1VEpJNG7NZJWcuc2DDk/qsqSTRRCOXiLjeQ1d1/udrUGhqMxUgAlwKNZ0cf2uqan5GLuS2A==}
     engines: {node: '>=6'}
@@ -3093,6 +3184,9 @@ packages:
   pako@1.0.11:
     resolution: {integrity: sha512-4hLB8Py4zZce5s4yd9XzopqwVv/yGNhV1Bl8NTmCq1763HeK2+EwVTv+leGeL13Dnh2wfbqowVPXCIO0z4taYw==}
 
+  parse5@7.3.0:
+    resolution: {integrity: sha512-IInvU7fabl34qmi9gY8XOVxhYyMyuH2xUNpb2q8/Y+7552KlejkRvqvD19nMoUW/uQGGbqNpA6Tufu5FL5BZgw==}
+
   parseurl@1.3.3:
     resolution: {integrity: sha512-CiyeOxFT/JZyN5m0z9PfXw4SCBJ6Sygz1Dpl0wqjlhDEGGBP1GnsUVEL0p63hoG1fcj3fHynXi9NYO4nWOL+qQ==}
     engines: {node: '>= 0.8'}
@@ -3136,6 +3230,10 @@ packages:
 
   pdf-lib@1.17.1:
     resolution: {integrity: sha512-V/mpyJAoTsN4cnP31vc0wfNA1+p20evqqnap0KLoRUN0Yk/p3wN52DOEsL4oBFcLdb76hlpKPtzJIgo67j/XLw==}
+
+  pdfjs-dist@4.10.38:
+    resolution: {integrity: sha512-/Y3fcFrXEAsMjJXeL9J8+ZG9U01LbuWaYypvDW2ycW1jL269L3js3DVBjDJ0Up9Np1uqDXsDrRihHANhZOlwdQ==}
+    engines: {node: '>=20'}
 
   pe-library@0.4.1:
     resolution: {integrity: sha512-eRWB5LBz7PpDu4PUlwT0PhnQfTQJlDDdPa35urV4Osrm0t0AqQFGn+UIkU3klZvwJ8KPO3VbBFsXquA6p6kqZw==}
@@ -3905,11 +4003,6 @@ packages:
     engines: {node: '>= 14.6'}
     hasBin: true
 
-  yaml@2.9.1:
-    resolution: {integrity: sha512-3NxN8+78OdzbT7C/WjGsyfPAtJaN3FNDsWxv7Y7mcDsT/oOmgW8BpyQQFFBnvZE3j9Y2Sdz1ULFLezL7Eb2yFw==}
-    engines: {node: '>= 14.6'}
-    hasBin: true
-
   yargs-parser@18.1.3:
     resolution: {integrity: sha512-o50j0JeToy/4K6OZcaQmW6lyXXKhq7csREXcDwk2omFPJEwUNOVtJKvmDr9EI1fAJZUyZcRF7kxGBWmRXudrCQ==}
     engines: {node: '>=6'}
@@ -4536,8 +4629,7 @@ snapshots:
   '@esbuild/win32-ia32@0.25.12':
     optional: true
 
-  '@esbuild/win32-x64@0.25.12':
-    optional: true
+  '@esbuild/win32-x64@0.25.12': {}
 
   '@eshaz/web-worker@1.2.2': {}
 
@@ -4733,7 +4825,7 @@ snapshots:
       - ws
       - zod
 
-  '@mavis/agent-tools@file:vendor/@mavis/agent-tools(ws@8.20.0)':
+  '@mavis/agent-tools@file:vendor/@mavis/agent-tools(@napi-rs/canvas@0.1.100)(ws@8.20.0)':
     dependencies:
       '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
@@ -4755,7 +4847,9 @@ snapshots:
       jszip: file:vendor/jszip
       minimatch: 10.2.6
       node-id3: 0.2.9
+      parse5: 7.3.0
       pdf-lib: 1.17.1
+      pdfjs-dist: 4.10.38
       piexifjs: 1.0.6
       png-chunk-text: 1.0.0
       png-chunks-encode: 1.0.0
@@ -4764,7 +4858,7 @@ snapshots:
       sm-crypto: 0.4.0
       tar: 7.5.22
       undici: 6.28.0
-      unpdf: 1.6.2
+      unpdf: 1.6.2(@napi-rs/canvas@0.1.100)
       zod: 3.25.76
     transitivePeerDependencies:
       - '@cfworker/json-schema'
@@ -4778,6 +4872,13 @@ snapshots:
 
   '@mavis/browser-core@file:vendor/@mavis/browser-core': {}
 
+  '@mavis/compute-connector@file:vendor/@mavis/compute-connector':
+    dependencies:
+      ws: 8.20.0
+    transitivePeerDependencies:
+      - bufferutil
+      - utf-8-validate
+
   '@mavis/computer-use@file:vendor/@mavis/computer-use':
     optionalDependencies:
       '@trycua/cua-driver': file:vendor/@trycua/cua-driver
@@ -4787,7 +4888,7 @@ snapshots:
       '@mavis/shared': file:vendor/@mavis/shared
       js-yaml: 4.1.1
       proper-lockfile: 4.1.2
-      yaml: 2.9.1
+      yaml: 2.9.0
     transitivePeerDependencies:
       - supports-color
 
@@ -4849,7 +4950,7 @@ snapshots:
       - utf-8-validate
       - ws
 
-  '@mavis/harness@file:vendor/@mavis/harness(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)':
+  '@mavis/harness@file:vendor/@mavis/harness(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(@napi-rs/canvas@0.1.100)(ws@8.20.0)(zod@3.25.76)':
     dependencies:
       '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
@@ -4857,7 +4958,7 @@ snapshots:
       '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@mavis/agent-extension': file:vendor/@mavis/agent-extension(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/agent-runtime': file:vendor/@mavis/agent-runtime(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
-      '@mavis/agent-tools': file:vendor/@mavis/agent-tools(ws@8.20.0)
+      '@mavis/agent-tools': file:vendor/@mavis/agent-tools(@napi-rs/canvas@0.1.100)(ws@8.20.0)
       '@mavis/config': file:vendor/@mavis/config
       '@mavis/context-manager': file:vendor/@mavis/context-manager(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/conversation-contract': file:vendor/@mavis/conversation-contract
@@ -4877,7 +4978,7 @@ snapshots:
       - ws
       - zod
 
-  '@mavis/local-runtime-v2@file:vendor/@mavis/local-runtime-v2(@opentelemetry/api@1.9.0)(ws@8.20.0)':
+  '@mavis/local-runtime-v2@file:vendor/@mavis/local-runtime-v2(@napi-rs/canvas@0.1.100)(@opentelemetry/api@1.9.0)(ws@8.20.0)':
     dependencies:
       '@earendil-works/pi-agent-core': file:vendor/@earendil-works/pi-agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@earendil-works/pi-ai': file:vendor/@earendil-works/pi-ai(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
@@ -4885,14 +4986,14 @@ snapshots:
       '@mavis/agent-core': file:vendor/@mavis/agent-core(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@mavis/agent-extension': file:vendor/@mavis/agent-extension(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/agent-runtime': file:vendor/@mavis/agent-runtime(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
-      '@mavis/agent-tools': file:vendor/@mavis/agent-tools(ws@8.20.0)
+      '@mavis/agent-tools': file:vendor/@mavis/agent-tools(@napi-rs/canvas@0.1.100)(ws@8.20.0)
       '@mavis/background-task': file:vendor/@mavis/background-task
       '@mavis/config': file:vendor/@mavis/config
       '@mavis/context-manager': file:vendor/@mavis/context-manager(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
       '@mavis/conversation-contract': file:vendor/@mavis/conversation-contract
       '@mavis/cron': file:vendor/@mavis/cron(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@mavis/goal': file:vendor/@mavis/goal(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
-      '@mavis/harness': file:vendor/@mavis/harness(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)(zod@3.25.76)
+      '@mavis/harness': file:vendor/@mavis/harness(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(@napi-rs/canvas@0.1.100)(ws@8.20.0)(zod@3.25.76)
       '@mavis/mcp': file:vendor/@mavis/mcp(zod@3.25.76)
       '@mavis/permission': file:vendor/@mavis/permission(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(ws@8.20.0)
       '@mavis/plugin-hooks': file:vendor/@mavis/plugin-hooks
@@ -4929,7 +5030,7 @@ snapshots:
       smol-toml: 1.7.0
       typebox: 1.1.38
       typescript: 5.9.3
-      yaml: 2.9.1
+      yaml: 2.9.0
       zod: 3.25.76
     optionalDependencies:
       '@larksuiteoapi/node-sdk': 1.60.0
@@ -5142,6 +5243,54 @@ snapshots:
       zod-to-json-schema: 3.25.2(zod@4.6.7)
     transitivePeerDependencies:
       - supports-color
+
+  '@napi-rs/canvas-android-arm64@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-darwin-arm64@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-darwin-x64@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-linux-arm-gnueabihf@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-linux-arm64-gnu@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-linux-arm64-musl@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-linux-riscv64-gnu@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-linux-x64-gnu@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-linux-x64-musl@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-win32-arm64-msvc@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas-win32-x64-msvc@0.1.100':
+    optional: true
+
+  '@napi-rs/canvas@0.1.100':
+    optionalDependencies:
+      '@napi-rs/canvas-android-arm64': 0.1.100
+      '@napi-rs/canvas-darwin-arm64': 0.1.100
+      '@napi-rs/canvas-darwin-x64': 0.1.100
+      '@napi-rs/canvas-linux-arm-gnueabihf': 0.1.100
+      '@napi-rs/canvas-linux-arm64-gnu': 0.1.100
+      '@napi-rs/canvas-linux-arm64-musl': 0.1.100
+      '@napi-rs/canvas-linux-riscv64-gnu': 0.1.100
+      '@napi-rs/canvas-linux-x64-gnu': 0.1.100
+      '@napi-rs/canvas-linux-x64-musl': 0.1.100
+      '@napi-rs/canvas-win32-arm64-msvc': 0.1.100
+      '@napi-rs/canvas-win32-x64-msvc': 0.1.100
+    optional: true
 
   '@napi-rs/keyring-darwin-arm64@2.1.1':
     optional: true
@@ -6289,6 +6438,8 @@ snapshots:
 
   end-or-error@1.0.1: {}
 
+  entities@6.0.1: {}
+
   env-paths@2.2.1: {}
 
   env-paths@3.0.0: {}
@@ -7354,6 +7505,10 @@ snapshots:
 
   pako@1.0.11: {}
 
+  parse5@7.3.0:
+    dependencies:
+      entities: 6.0.1
+
   parseurl@1.3.3: {}
 
   partial-json@0.1.7: {}
@@ -7390,6 +7545,10 @@ snapshots:
       '@pdf-lib/upng': 1.0.1
       pako: 1.0.11
       tslib: 1.14.1
+
+  pdfjs-dist@4.10.38:
+    optionalDependencies:
+      '@napi-rs/canvas': 0.1.100
 
   pe-library@0.4.1: {}
 
@@ -8071,7 +8230,9 @@ snapshots:
 
   universalify@2.0.1: {}
 
-  unpdf@1.6.2: {}
+  unpdf@1.6.2(@napi-rs/canvas@0.1.100):
+    optionalDependencies:
+      '@napi-rs/canvas': 0.1.100
 
   unpipe@1.0.0: {}
 
@@ -8199,8 +8360,6 @@ snapshots:
   yallist@5.0.0: {}
 
   yaml@2.9.0: {}
-
-  yaml@2.9.1: {}
 
   yargs-parser@18.1.3:
     dependencies:

@@ -128,6 +128,18 @@ export class MergeRequestController extends MergeRequestControllerBase {
             ...(changes.headSha ? { headSha: changes.headSha } : {}),
         };
     }
+    async getMergeRequestFileContent(_ctx, req) {
+        const sessionId = requireText(req.sessionId, 'sessionId');
+        const ref = fromWireRef(req.ref);
+        const headSha = requireText(req.headSha, 'headSha').trim();
+        const path = requireText(req.path, 'path');
+        const file = await invoke(() => this.actions.fileContent(sessionId, ref, headSha, path));
+        return {
+            ...(file.content !== undefined ? { content: file.content } : {}),
+            tooLarge: file.tooLarge,
+            binary: file.binary,
+        };
+    }
     async getMergeRequestMergeOptions(_ctx, req) {
         const sessionId = requireText(req.sessionId, 'sessionId');
         const ref = fromWireRef(req.ref);

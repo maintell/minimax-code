@@ -1,6 +1,7 @@
 import { dispatchAttachments, unreadableDispatchAttachments, } from '../../../infra/conversation/dispatch-attachments.js';
 import { missingTaskAttachments } from '../../coordinator-text/index.js';
-import { stoppedByRestart } from '../../session-system/index.js';
+import { isRemoteAssignment, stoppedByRestart, } from '../../session-system/index.js';
+import { resolveAssignmentTaskSession } from '../boundary/index.js';
 import { EXECUTING_ASSIGNMENT_STATES, MAX_ACTIVE_ASSIGNMENTS, WAITING_ASSIGNMENT_STATES, } from '../contracts.js';
 /**
  * User-wide admission of assigned tasks: how many of the user's slots are in
@@ -120,9 +121,11 @@ export class AssignmentQueue {
     async continueAfterRestart(sessionId) {
         if (!this.options.continueTurn)
             return 'fallback';
-        const session = await this.options.sessions.get(sessionId);
-        const assignment = session && (await this.options.tasks.get(sessionId));
-        if (!session || !assignment)
+        const assignment = await this.options.tasks.get(sessionId);
+        if (!assignment || isRemoteAssignment(assignment))
+            return 'fallback';
+        const session = await resolveAssignmentTaskSession(this.options, sessionId, assignment);
+        if (!session)
             return 'fallback';
         if (this.hasQueuedRestartContinuation(session, assignment)) {
             if (!(await this.hasPendingUserGate(session))) {
@@ -206,7 +209,13 @@ export class AssignmentQueue {
         for (const { sessionId, assignment } of await this.options.tasks.list({ archived: false })) {
             if (assignment.completion || assignment.pendingStart)
                 continue;
-            if (await this.holdsSlot(sessionId))
+            if (isRemoteAssignment(assignment)) {
+                // 这里持有派单锁。远端状态由事件和轮询更新，不能等 SSH 请求。
+                const state = this.options.remote?.facts.cachedSlotState(sessionId, assignment) ?? 'running';
+                if (!this.terminal.has(sessionId) && EXECUTING_ASSIGNMENT_STATES.has(state))
+                    count++;
+            }
+            else if (await this.holdsSlot(sessionId))
                 count++;
         }
         return count;
@@ -224,11 +233,15 @@ export class AssignmentQueue {
             : EXECUTING_ASSIGNMENT_STATES.has(state);
     }
     async startQueued(id) {
-        const current = await this.options.sessions.get(id);
-        const assignment = current && (await this.options.tasks.get(id));
-        if (!current || current.archived || !assignment?.pendingStart || assignment.completion)
+        const assignment = await this.options.tasks.get(id);
+        if (!assignment?.pendingStart || assignment.completion || (await this.isFull()))
             return;
-        if (await this.isFull())
+        if (isRemoteAssignment(assignment)) {
+            await this.options.remote?.startQueued(id);
+            return;
+        }
+        const current = await this.options.sessions.get(id);
+        if (!current || current.archived)
             return;
         const spaceId = this.options.worklines.sessionSpace(id);
         if (assignment.pendingStart.mode === 'continuation') {

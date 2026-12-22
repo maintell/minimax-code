@@ -148,11 +148,12 @@ export class WorkspaceIndexingServiceImpl {
                 return { settled: Promise.resolve() };
             try {
                 const session = await this.options.getSession?.(sessionId);
-                if (!session || !isEligible(session) || session.parentSessionId) {
+                if (!session || !session.workspaceDir.trim() || session.parentSessionId) {
                     return { settled: Promise.resolve() };
                 }
-                if (session.visibility === 'hidden')
+                if (session.visibility === 'hidden' && !session.sideChatOrigin) {
                     return { settled: Promise.resolve() };
+                }
                 const pending = capture({
                     sessionId,
                     workspaceDir: session.workspaceDir,

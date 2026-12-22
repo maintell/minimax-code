@@ -19,6 +19,20 @@ export class KeyedOperationQueue {
                 this.operations.delete(key);
         }
     }
+    /**
+     * Acquires all unique keys in deterministic lexicographical order before running `operation`,
+     * serializing multi-key mutations against single-key writes without deadlocks.
+     */
+    async runMany(keys, operation) {
+        const sorted = [...new Set(keys)].sort();
+        const acquire = (index) => {
+            const key = sorted[index];
+            if (key === undefined)
+                return operation();
+            return this.run(key, () => acquire(index + 1));
+        };
+        return acquire(0);
+    }
     async runAfter(previous, operation) {
         try {
             await previous;

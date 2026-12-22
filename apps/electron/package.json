@@ -1,6 +1,6 @@
 {
   "name": "@mmx-agent/electron",
-  "version": "3.1.26",
+  "version": "3.1.29",
   "description": "MiniMax Agent Desktop Application",
   "author": "MiniMax",
   "private": true,
@@ -29,6 +29,7 @@
     "@mavis/agent-tools": "file:./vendor/@mavis/agent-tools",
     "@mavis/background-task": "file:./vendor/@mavis/background-task",
     "@mavis/browser-core": "file:./vendor/@mavis/browser-core",
+    "@mavis/compute-connector": "file:./vendor/@mavis/compute-connector",
     "@mavis/computer-use": "file:./vendor/@mavis/computer-use",
     "@mavis/config": "file:./vendor/@mavis/config",
     "@mavis/context-manager": "file:./vendor/@mavis/context-manager",
@@ -65,6 +66,7 @@
     "better-sqlite3": "file:./vendor/better-sqlite3",
     "jszip": "file:./vendor/jszip",
     "node-pty": "file:./vendor/node-pty",
+    "@esbuild/win32-x64": "0.25.12",
     "@larksuiteoapi/node-sdk": "1.60.0",
     "@slack/socket-mode": "2.0.6",
     "@slack/web-api": "7.15.1",
@@ -97,6 +99,7 @@
     "undici": "6.24.1",
     "uuid": "9.0.1",
     "ws": "8.20.0",
+    "yaml": "2.9.0",
     "yauzl": "2.10.0"
   },
   "devDependencies": {

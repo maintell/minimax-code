@@ -51,6 +51,7 @@ export function composeDesktopToolOwners(sources) {
             applications: sources.owners.applications,
             agentService: options.agentService,
             projects: productionSessionComposition.sessionSystem.projects.service,
+            ...(sources.listBunnySshProjects ? { listBunnySshProjects: sources.listBunnySshProjects } : {}),
             isSessionBusy: (sessionId) => productionSessionComposition.goal.isSessionBusy(sessionId),
             bind: (owner) => sources.compatibility.sidebarTools?.bind(owner),
         }),

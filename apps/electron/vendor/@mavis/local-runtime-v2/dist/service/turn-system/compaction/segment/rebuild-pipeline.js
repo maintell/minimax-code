@@ -217,6 +217,7 @@ export function segmentCommitResult(input) {
         messagesBefore: input.messagesBefore,
         messagesAfter: input.messages.length,
         tokensBefore: input.before.inputTokens,
+        tokensBeforeSource: 'local_estimate',
         tokensAfter: input.after.inputTokens,
         serializedBytesBefore: input.before.serializedBytes,
         serializedBytesAfter: input.after.serializedBytes,

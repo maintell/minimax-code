@@ -4,59 +4,81 @@ import { createHash, randomUUID } from 'node:crypto';
 import { ConversationTurnRejectedError, } from '@mavis/conversation-contract';
 import { backgroundTaskNotificationReceiptId, } from '@mavis/agent-tools/desktop';
 export async function startConversationBackgroundTaskDeliveryTurn(input) {
-    const { host, conversation, ownerSessionId, tasks, batchTaskIds, observedTerminalCount, replyChannel, holdAtAdmission, } = input;
     let held;
     try {
-        const requestedTurnId = `turn_task_delivery_${randomUUID()}`;
-        const steered = await conversation.ingress.steer({
-            ...buildBackgroundTaskDeliveryInput({
-                ownerSessionId,
-                tasks,
-                batchTaskIds,
-                observedTerminalCount,
-                requestedTurnId,
-                ...(replyChannel ? { replyChannel } : {}),
-            }),
-            ...(holdAtAdmission
-                ? {
-                    preDelivery: {
-                        accept: async (admission) => {
-                            held = await holdAtAdmission(admission);
-                            if (held)
-                                throw new BackgroundDeliveryWithheldError(held);
-                        },
-                    },
-                }
-                : {}),
-        });
+        const steered = await input.conversation.ingress.steer(buildSteerRequest(input, (decision) => {
+            held = decision;
+        }));
         // Delivery only needs the admission ACK; the owner Turn keeps running.
         if (steered.mode === 'activated') {
-            settleInBackground((async () => {
-                try {
-                    await steered.completion;
-                }
-                catch (error) {
-                    host.matrixLogger?.warn({ sessionId: ownerSessionId, turnId: steered.turnId }, `Background task delivery Turn failed: ${String(error)}`);
-                }
-            })());
+            observeActivatedDeliveryTurn(input.host, input.ownerSessionId, steered, input.onActivatedTurnFailed);
         }
-        if (held)
-            return held;
-        return 'delivered';
+        return held ?? 'delivered';
     }
     catch (error) {
         if (held)
             return held;
-        if (error instanceof ConversationTurnRejectedError)
-            return 'busy';
-        try {
-            host.matrixLogger?.warn({ sessionId: ownerSessionId, turnId: batchDeliveryIdentity(batchTaskIds) }, `Local background task delivery failed for ${batchTaskIds.join(', ')}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-        catch {
-            // Diagnostic failures must not change the transport result or abandon retries.
-        }
-        return 'failed';
+        return classifyDeliveryError(input.host, input.ownerSessionId, input.batchTaskIds, error);
     }
+}
+function buildSteerRequest(input, onHeld) {
+    const { holdAtAdmission } = input;
+    const base = buildBackgroundTaskDeliveryInput({
+        ownerSessionId: input.ownerSessionId,
+        tasks: input.tasks,
+        batchTaskIds: input.batchTaskIds,
+        observedTerminalCount: input.observedTerminalCount,
+        requestedTurnId: `turn_task_delivery_${randomUUID()}`,
+        ...(input.replyChannel ? { replyChannel: input.replyChannel } : {}),
+        ...(input.deliveryAttempt ? { deliveryAttempt: input.deliveryAttempt } : {}),
+    });
+    if (!holdAtAdmission)
+        return base;
+    return {
+        ...base,
+        preDelivery: {
+            accept: async (admission) => {
+                const decision = await holdAtAdmission(admission);
+                if (decision) {
+                    onHeld(decision);
+                    throw new BackgroundDeliveryWithheldError(decision);
+                }
+            },
+        },
+    };
+}
+function observeActivatedDeliveryTurn(host, ownerSessionId, steered, onActivatedTurnFailed) {
+    settleInBackground((async () => {
+        try {
+            const settled = await steered.completion;
+            if (settled &&
+                typeof settled === 'object' &&
+                settled.status === 'failed') {
+                const detail = typeof settled.errorMessage === 'string'
+                    ? settled.errorMessage
+                    : 'Activated background delivery turn settled as failed';
+                host.matrixLogger?.warn({ sessionId: ownerSessionId, turnId: steered.turnId }, `Background task delivery Turn failed: ${detail}`);
+                onActivatedTurnFailed?.(new Error(detail));
+            }
+        }
+        catch (error) {
+            host.matrixLogger?.warn({ sessionId: ownerSessionId, turnId: steered.turnId }, `Background task delivery Turn failed: ${String(error)}`);
+            if (error?.name !== 'AbortError') {
+                onActivatedTurnFailed?.(error);
+            }
+        }
+    })());
+}
+function classifyDeliveryError(host, ownerSessionId, batchTaskIds, error) {
+    if (error instanceof ConversationTurnRejectedError)
+        return 'busy';
+    try {
+        host.matrixLogger?.warn({ sessionId: ownerSessionId, turnId: batchDeliveryIdentity(batchTaskIds) }, `Local background task delivery failed for ${batchTaskIds.join(', ')}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    catch {
+        // Diagnostic failures must not change the transport result or abandon retries.
+    }
+    return 'failed';
 }
 class BackgroundDeliveryWithheldError extends Error {
     result;
@@ -75,13 +97,14 @@ export function buildBackgroundTaskDeliveryInput(input) {
         status: task.status,
     }));
     const continuedFromTurnId = backgroundTaskOriginTurnId(input.tasks);
+    const retrySuffix = input.deliveryAttempt && input.deliveryAttempt > 0 ? `:retry${input.deliveryAttempt}` : '';
     return {
         sessionId: input.ownerSessionId,
         source: 'background-task',
         requestedTurnId: input.requestedTurnId,
         producerId: 'background-task-delivery',
-        idempotencyKey: batchDeliveryIdentity(input.batchTaskIds),
-        receiptAliases: input.tasks.map((task) => backgroundTaskNotificationReceiptId(task.taskId)),
+        idempotencyKey: `${batchDeliveryIdentity(input.batchTaskIds)}${retrySuffix}`,
+        receiptAliases: input.tasks.map((task) => `${backgroundTaskNotificationReceiptId(task.taskId)}${retrySuffix}`),
         ...(displayTasks.length
             ? {
                 activationDisplayContent: displayTasks

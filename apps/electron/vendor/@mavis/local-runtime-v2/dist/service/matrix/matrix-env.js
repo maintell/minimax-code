@@ -4,16 +4,20 @@ const MANAGED_MATRIX_BASE_URLS = {
         dev: 'https://matrix-test.xaminim.com',
         test: 'https://matrix-test.xaminim.com',
         staging: 'https://matrix-pre.xaminim.com',
-        prod: 'https://agent.minimax.cn',
+        prod: 'https://code.minimax.cn',
     },
     en: {
         dev: 'https://matrix-overseas-test.xaminim.com',
         test: 'https://matrix-overseas-test.xaminim.com',
         staging: 'https://matrix-overseas-pre.xaminim.com',
-        prod: 'https://agent.minimax.io',
+        prod: 'https://code.minimax.io',
     },
 };
-const LEGACY_MANAGED_MATRIX_BASE_URLS = new Set(['https://agent.minimaxi.com']);
+const LEGACY_MANAGED_MATRIX_BASE_URLS = new Set([
+    'https://agent.minimaxi.com',
+    'https://agent.minimax.cn',
+    'https://agent.minimax.io',
+]);
 const EXPLICIT_MATRIX_TOKEN_ENV_KEYS = ['MATRIX_TOKEN'];
 function normalizeRegion(value, env) {
     if (value === 'cn' || value === 'en')

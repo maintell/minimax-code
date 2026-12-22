@@ -1,11 +1,16 @@
-import { isAssignedByBunny, readSpaceContext, spaceContextExcerpt, spaceContextSection, } from '../session-system/index.js';
-import { escapeAssignmentData, renderExecutionReminder, renderTaskDeliverAssetsSystemPrompt, } from '../coordinator-text/index.js';
+import { OUTPUT_LIMIT_EXHAUSTED_REASON, OUTPUT_LIMIT_RETRY_REASON } from '@mavis/context-manager';
+import { resolveManagedAssignmentTask } from './boundary/index.js';
+import { isAssignedByBunny, isSpaceConventionHeading, readSpaceContext, spaceContextSections, spaceContextTaskExcerpt, } from '../session-system/index.js';
+import { escapeAssignmentData, renderExecutionReminder, renderTaskDeliverAssetsSystemPrompt, resolveTaskOutputLimitContinuationPrompt, resolveTaskTruncatedToolCallRetryPrompt, } from '../coordinator-text/index.js';
 import { criterionText } from './review-checks/done-checks.js';
+const MAX_TASK_OUTPUT_LIMIT_CONTINUATIONS = 3;
+const TASK_OUTPUT_LIMIT_CONTINUATION_REASON = 'task_output_limit_continuation';
 /**
- * The space part of the reminder: name, goal, conventions, the context.md excerpt without the
- * suggestions for the user and,
- * after it, the user's active global constraints from Bunny's ledger (13.8). A task whose
- * space was deleted has only the constraints.
+ * The space part of the reminder: name, goal, conventions, the 4,000-character structured
+ * context.md excerpt (omitting suggestions for the user, and omitting conventions only when
+ * `!isDefaultWorkspace` already injected them separately), plus the user's active `global + item`
+ * constraints and corrections from Bunny's ledger (up to 1,800 tokens). A task whose space was
+ * deleted has only the global constraints and corrections.
  */
 function spaceText(source, spaceId, workline, context) {
     const { isDefaultWorkspace, constraints } = context;
@@ -16,25 +21,35 @@ function spaceText(source, spaceId, workline, context) {
     const summary = readSpaceContext(spaceDir).summary;
     const conventions = isDefaultWorkspace
         ? ''
-        : (['约定', 'Conventions', 'Agreements']
-            .map((heading) => spaceContextSection(summary, heading))
-            .find((text) => text.length > 0) ?? '');
-    // 推进建议 / Suggested Next Steps is what the user might say to Bunny next, not a request the task should act on.
+        : spaceContextSections(summary)
+            .filter((section) => section.body.length > 0 && isSpaceConventionHeading(section.heading))
+            .map((section) => section.body)
+            .join('\n\n');
+    const safeSpaceDir = safe(spaceDir);
     const excerpt = summary
-        ? spaceContextExcerpt(summary, undefined, [
-            '推进建议',
-            'Suggested Next Steps',
-            'Next suggestions',
-        ])
+        ? spaceContextTaskExcerpt(safe(summary), {
+            spaceDir: safeSpaceDir,
+            omitConventions: !isDefaultWorkspace && conventions.length > 0,
+        })
         : '';
     return {
         spaceName: safe(workline?.name ?? spaceId),
         ...(workline?.goal ? { overallGoal: safe(workline.goal) } : {}),
         ...(conventions ? { conventions: safe(conventions) } : {}),
-        ...(excerpt ? { excerpt: safe(excerpt) } : {}),
+        ...(excerpt ? { excerpt } : {}),
         constraints: constraints.map(safe),
-        spaceDir: safe(spaceDir),
+        spaceDir: safeSpaceDir,
     };
+}
+export function assignmentSpaceBrief(summary) {
+    const conventions = spaceContextSections(summary)
+        .filter((section) => section.body.length > 0 && isSpaceConventionHeading(section.heading))
+        .map((section) => section.body)
+        .join('\n\n');
+    const excerpt = summary
+        ? spaceContextTaskExcerpt(summary, { omitConventions: Boolean(conventions) })
+        : '';
+    return { conventions, excerpt };
 }
 /**
  * Where the task's files go: a project task's execution directory, and whether it is a
@@ -56,42 +71,131 @@ function taskCriteria(assignment) {
         .filter(Boolean);
     return criteria.length ? { criteria } : {};
 }
+function externalTaskReminderText(external, session) {
+    const safe = escapeAssignmentData;
+    const r = external.reminder;
+    return {
+        ...(r.worklineName ? { spaceName: safe(r.worklineName) } : {}),
+        ...(r.overallGoal ? { overallGoal: safe(r.overallGoal) } : {}),
+        ...(r.conventions ? { conventions: safe(r.conventions) } : {}),
+        ...(r.contextExcerpt ? { excerpt: safe(r.contextExcerpt) } : {}),
+        constraints: (r.globalConstraints ?? []).map(safe),
+        ...taskCriteria({ doneWhen: r.doneWhen }),
+        ...workingDirectory(session),
+    };
+}
 export function createAssignmentExecutionReminderExtension(source) {
+    const turnAttempts = new Map();
     return {
         id: 'local-assignment-execution',
         init(pi) {
             pi.contributeSystemPrompt(async (context) => {
-                const session = await source.sessions.get(context.sessionId);
-                const assignment = session && (await source.tasks.get(context.sessionId));
-                if (!isAssignedByBunny(assignment))
+                if (!(await source.sessions.get(context.sessionId)))
                     return null;
-                return renderTaskDeliverAssetsSystemPrompt();
+                const managed = await resolveManagedAssignmentTask(source, context.sessionId);
+                if (managed?.kind === 'local' && isAssignedByBunny(managed.assignment))
+                    return renderTaskDeliverAssetsSystemPrompt();
+                return managed?.kind === 'external' && managed.task.state === 'running'
+                    ? renderTaskDeliverAssetsSystemPrompt()
+                    : null;
             });
             pi.registerReminderProvider({
                 name: 'assignment-execution',
                 async compute(context) {
                     const session = await source.sessions.get(context.sessionId);
-                    const assignment = session && (await source.tasks.get(context.sessionId));
-                    if (!isAssignedByBunny(assignment))
+                    if (!session)
                         return null;
-                    const spaceId = source.worklines.sessionSpace(context.sessionId);
-                    const workline = spaceId === undefined
-                        ? undefined
-                        : (await source.worklines.list()).find((item) => item.id === spaceId);
-                    return {
-                        requestOnly: true,
-                        content: renderExecutionReminder({
-                            ...spaceText(source, spaceId, workline, {
-                                isDefaultWorkspace: session?.isDefaultWorkspace,
-                                constraints: source.globalConstraints?.() ?? [],
+                    const managed = await resolveManagedAssignmentTask(source, context.sessionId);
+                    if (managed?.kind === 'local' && isAssignedByBunny(managed.assignment)) {
+                        const spaceId = source.worklines.sessionSpace(context.sessionId);
+                        const workline = spaceId === undefined
+                            ? undefined
+                            : (await source.worklines.list()).find((item) => item.id === spaceId);
+                        return {
+                            requestOnly: true,
+                            content: renderExecutionReminder({
+                                ...spaceText(source, spaceId, workline, {
+                                    isDefaultWorkspace: session?.isDefaultWorkspace,
+                                    constraints: source.globalConstraints?.(workline ? spaceId : undefined) ?? [],
+                                }),
+                                ...taskCriteria(managed.assignment),
+                                ...workingDirectory(session),
                             }),
-                            ...taskCriteria(assignment),
-                            ...workingDirectory(session),
-                        }),
-                    };
+                        };
+                    }
+                    if (managed?.kind === 'external' && managed.task.state === 'running') {
+                        return {
+                            requestOnly: true,
+                            content: renderExecutionReminder(externalTaskReminderText(managed.task, session)),
+                        };
+                    }
+                    return null;
                 },
             });
+            pi.on('after_llm_call', (event) => handleTaskLengthStop(source, turnAttempts, event));
+            pi.on('turn_end', (event) => {
+                turnAttempts.delete(`${event.sessionId}\0${event.turnId}`);
+            });
         },
+    };
+}
+function hasVisibleTextWithoutToolCall(content) {
+    const hasVisibleText = content.some((block) => block.type === 'text' && (block.text ?? '').trim().length > 0);
+    const hasToolCall = content.some((block) => block.type === 'toolCall');
+    return { hasVisibleText, hasToolCall };
+}
+async function handleTaskLengthStop(source, turnAttempts, event) {
+    if (event.message.stopReason !== 'length')
+        return { type: 'continue' };
+    const session = await source.sessions.get(event.sessionId);
+    const assignment = session && (await source.tasks.get(event.sessionId));
+    if (!isAssignedByBunny(assignment))
+        return { type: 'continue' };
+    const key = `${event.sessionId}\0${event.turnId}`;
+    const used = turnAttempts.get(key) ?? 0;
+    const { hasVisibleText, hasToolCall } = hasVisibleTextWithoutToolCall(event.message.content);
+    if (!hasVisibleText) {
+        return handleEmptyLengthStop(turnAttempts, key, used);
+    }
+    if (hasToolCall) {
+        return handleVisibleTruncatedToolCall(turnAttempts, event.signal, { key, used });
+    }
+    return decideVisibleTextLengthContinuation(source, turnAttempts, event, { key, used });
+}
+function handleVisibleTruncatedToolCall(turnAttempts, signal, attempt) {
+    if (signal?.aborted)
+        return { type: 'continue' };
+    if (attempt.used >= MAX_TASK_OUTPUT_LIMIT_CONTINUATIONS) {
+        turnAttempts.delete(attempt.key);
+        return { type: 'fail', reason: OUTPUT_LIMIT_EXHAUSTED_REASON };
+    }
+    turnAttempts.set(attempt.key, attempt.used + 1);
+    return {
+        type: 'retry',
+        reason: OUTPUT_LIMIT_RETRY_REASON,
+        prompt: resolveTaskTruncatedToolCallRetryPrompt(),
+    };
+}
+function handleEmptyLengthStop(turnAttempts, key, used) {
+    if (used >= MAX_TASK_OUTPUT_LIMIT_CONTINUATIONS) {
+        turnAttempts.delete(key);
+        return { type: 'fail', reason: OUTPUT_LIMIT_EXHAUSTED_REASON };
+    }
+    turnAttempts.set(key, used + 1);
+    return { type: 'continue' };
+}
+async function decideVisibleTextLengthContinuation(source, turnAttempts, event, attempt) {
+    if (event.signal?.aborted || attempt.used >= MAX_TASK_OUTPUT_LIMIT_CONTINUATIONS) {
+        return { type: 'continue' };
+    }
+    if ((await source.hasPendingUserInput?.(event.sessionId)) === true) {
+        return { type: 'continue' };
+    }
+    turnAttempts.set(attempt.key, attempt.used + 1);
+    return {
+        type: 'followUp',
+        reason: TASK_OUTPUT_LIMIT_CONTINUATION_REASON,
+        prompt: resolveTaskOutputLimitContinuationPrompt(),
     };
 }
 //# sourceMappingURL=execution-reminder.js.map

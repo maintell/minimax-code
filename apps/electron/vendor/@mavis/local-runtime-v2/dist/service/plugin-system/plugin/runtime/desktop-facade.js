@@ -1,6 +1,7 @@
 import { MAC_APPS_MARKETPLACE, isUserManagedPluginMarketplace } from '@mavis/shared/plugin-id';
 import { formatPluginId, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_MARKETPLACE, pluginIdKey, } from '@mavis/shared';
 import { InstalledPluginSource, MarketplaceCategory, PluginInstallationPolicy, } from '@mavis/thrift-gen/generated/desktop-service/types';
+import { releaseMiniAppAfterDisable, releaseMiniAppAfterUninstall, } from './wire/miniapp-release.js';
 import { withConnectorCatalog } from '../../app/plugin-apps.js';
 import { findInstalledLocalPlugin, findLocalPlugin } from '../../plugin-system-helpers.js';
 import { installedLocalPlugin } from '../local/local-plugin-lifecycle.js';
@@ -267,7 +268,12 @@ export class PluginDesktopFacade {
         const result = await this.requireMarketplaces().remove(readUserMarketplaceName(req.marketplaceName));
         // Even a removal that stops at a failed plugin has committed the earlier uninstalls.
         for (const id of result.uninstalled) {
-            await this.releaseMiniAppAfterUninstall('uninstall', false, id.name, 'local');
+            await releaseMiniAppAfterUninstall(this.options, {
+                action: 'uninstall',
+                installExists: false,
+                pluginName: id.name,
+                source: 'local',
+            });
         }
         return {
             removed: result.removed,
@@ -402,7 +408,17 @@ export class PluginDesktopFacade {
                 installationPolicy: response.installationPolicy ?? PluginInstallationPolicy.USER_MANAGED,
                 ...(response.package ? { package: response.package } : {}),
             }, scope);
-            await this.releaseMiniAppAfterUninstall(action, response.installExists, requestedName, 'official');
+            await releaseMiniAppAfterUninstall(this.options, {
+                action,
+                installExists: response.installExists,
+                pluginName: requestedName,
+                source: 'official',
+            });
+            await releaseMiniAppAfterDisable(this.options, {
+                action,
+                enabled: response.enabled,
+                pluginName: requestedName,
+            });
             return await withInstallPostInstall(this.options.system, action, requestedName, response);
         }
         catch (error) {
@@ -411,57 +427,6 @@ export class PluginDesktopFacade {
             // Recover from the authoritative full state without delaying this error.
             this.options.system.requestOfficialRecovery(scope);
             throw error;
-        }
-    }
-    /**
-     * A confirmed uninstall drops the Mini App grants of every account (a reinstall starts afresh)
-     * and releases what other owners keep for the Mini App.
-     */
-    async releaseMiniAppAfterUninstall(action, installExists, pluginName, source) {
-        if (action !== 'uninstall' || installExists)
-            return;
-        // The uninstall is already committed, so release is best effort and never fails it.
-        // A same-name copy, even disabled or withheld by the Host version gate, keeps the Mini App:
-        // its source keeps the permission switches, and either source keeps the plugin-wide state.
-        const remaining = await this.installedMiniAppSources(pluginName, source);
-        if (!(source === 'local' ? remaining.local : remaining.official)) {
-            try {
-                this.options.system.miniAppPublication.forgetPermissions(pluginName, source);
-            }
-            catch (error) {
-                this.options.logger?.warn({ pluginName, error: error instanceof Error ? error.message : String(error) }, 'Mini App uninstall could not forget its permission switches');
-            }
-        }
-        if (remaining.local || remaining.official)
-            return;
-        try {
-            await this.options.onMiniAppUninstalled?.(pluginName);
-        }
-        catch {
-            // The composition root logs the hook's own failures.
-        }
-    }
-    /** Which sources still install a Mini App named `pluginName`; unread sources count as none. */
-    async installedMiniAppSources(pluginName, source) {
-        // A local copy read before the official states failed still keeps the Mini App.
-        let local = false;
-        try {
-            const system = this.options.system;
-            await system.waitUntilReady();
-            local = system.currentSnapshot.localPlugins.some((entry) => entry.name === pluginName &&
-                entry.unavailableReason !== 'SOURCE_MISSING' &&
-                Boolean((entry.authoredPlugin ?? entry.plugin).miniapp));
-            // A remaining local copy already keeps the plugin-wide state; official is read only when
-            // its permission switches or that state depend on it.
-            const official = (source === 'official' || !local) &&
-                (await system.listOfficialPluginStates()).some((entry) => entry.installation.installed &&
-                    entry.installation.name === pluginName &&
-                    Boolean(entry.plugin?.miniapp));
-            return { local, official };
-        }
-        catch (error) {
-            this.options.logger?.warn({ pluginName, error: error instanceof Error ? error.message : String(error) }, 'Mini App uninstall could not read the remaining Mini Apps; releasing it');
-            return { local, official: false };
         }
     }
     async mutateLocal(selector, action) {
@@ -497,7 +462,17 @@ export class PluginDesktopFacade {
         const result = action === 'uninstall'
             ? await this.options.system.uninstallLocalPlugin(selector)
             : await this.options.system.setLocalPluginEnabled(selector, action === 'enable');
-        await this.releaseMiniAppAfterUninstall(action, result.installExists, selector.name, 'local');
+        await releaseMiniAppAfterUninstall(this.options, {
+            action,
+            installExists: result.installExists,
+            pluginName: selector.name,
+            source: 'local',
+        });
+        await releaseMiniAppAfterDisable(this.options, {
+            action,
+            enabled: result.enabled,
+            pluginName: selector.name,
+        });
         return {
             source: InstalledPluginSource.LOCAL,
             installExists: result.installExists,

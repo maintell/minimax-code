@@ -62,6 +62,7 @@ export function buildChannelLegacyHttpSurface(input) {
                 telegram: subsystem.telegramChannelApi,
                 wechat: subsystem.wechatChannelApi,
                 ...(subsystem.qqConnection ? { qq: subsystem.qqConnection } : {}),
+                ...(subsystem.feishuPairing ? { feishuPairing: subsystem.feishuPairing } : {}),
                 cancelFeishuAuthorization: (connectionId) => feishuOnboardService.cancelAuthorizationForConnection(connectionId),
             })) ?? notFound(`/${parts.join('/')}`));
         }
@@ -99,6 +100,11 @@ export function buildChannelLegacyHttpSurface(input) {
         ...(subsystem.qqConnection ? {
             beginQQBotPairing: subsystem.qqConnection.authorize.bind(subsystem.qqConnection),
         } : {}),
+        ...(subsystem.feishuPairing
+            ? {
+                beginFeishuBotPairing: subsystem.feishuPairing.beginPairing.bind(subsystem.feishuPairing),
+            }
+            : {}),
         dispatch: async (routeInput) => {
             try {
                 return await routeRecognized(routeInput);

@@ -96,7 +96,10 @@ function escapeXml(text) {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&apos;');
 }
-function escapeMarkdown(text) {
+export function escapeMarkdown(text) {
     return text.replace(/([\\`*_[~])/g, '\\$1');
+}
+export function unescapeMarkdown(text) {
+    return text.replace(/\\([\\`*_[~])/gu, '$1');
 }
 //# sourceMappingURL=questionnaire-response.js.map

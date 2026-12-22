@@ -7,6 +7,14 @@ import { ChannelApplication } from '../../application/channel/channel-applicatio
 import { channelWireError, isChannelWireError } from '../../application/channel/wire-error.js';
 const LOCAL_RUNTIME_ORIGIN = 'http://local-runtime.test';
 const LEGACY_JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
+const FEISHU_BRAND_HEADER = 'x-feishu-brand';
+function readFeishuBrandHeader(ctx, req) {
+    const bodyBrand = req.brand;
+    if (typeof bodyBrand === 'string' && bodyBrand.trim())
+        return bodyBrand.trim();
+    const headerBrand = ctx.requestHeaders?.get?.(FEISHU_BRAND_HEADER)?.trim();
+    return headerBrand || undefined;
+}
 /**
  * The 15 generated channel methods over the Channel Application (MR3 A).
  *
@@ -25,6 +33,9 @@ class ReadyChannelController extends ChannelControllerBase {
         this.application = new ChannelApplication({
             gateway: buildChannelLegacyGateway(surface),
             ...(surface.beginQQBotPairing ? { beginQQBotPairing: surface.beginQQBotPairing } : {}),
+            ...(surface.beginFeishuBotPairing
+                ? { beginFeishuBotPairing: surface.beginFeishuBotPairing }
+                : {}),
             ...(resolveAgentReadScope ? { agentResolver: { resolveAgentReadScope } } : {}),
         });
     }
@@ -67,6 +78,15 @@ class ReadyChannelController extends ChannelControllerBase {
             return this.application.beginQQBotPairing(req);
         });
     }
+    beginFeishuBotPairing(ctx, req) {
+        return this.run(async () => {
+            if (ctx.fromRemoteControl) {
+                throw channelWireError(403, 'Connect Feishu on the local desktop.', 'FEISHU_LOCAL_ONLY');
+            }
+            const brand = readFeishuBrandHeader(ctx, req);
+            return this.application.beginFeishuBotPairing(brand ? { ...req, brand } : req);
+        });
+    }
     bindTelegram(ctx, req) {
         void ctx;
         return this.run(() => this.application.bindTelegram(req));
@@ -80,8 +100,8 @@ class ReadyChannelController extends ChannelControllerBase {
         return this.run(() => this.application.getWechatBindStatus(req));
     }
     bindFeishu(ctx, req) {
-        void ctx;
-        return this.run(() => this.application.bindFeishu(req));
+        const brand = readFeishuBrandHeader(ctx, req);
+        return this.run(() => this.application.bindFeishu(brand ? { ...req, brand } : req));
     }
     startLarkOnboard(ctx, req) {
         void ctx;

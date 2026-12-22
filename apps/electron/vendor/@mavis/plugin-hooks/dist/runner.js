@@ -1204,7 +1204,11 @@ function firstDefined(...values) {
 export function mergePluginHookDecisions(current, next) {
     const decision = strongerDecision(current.decision, next.decision);
     const permissionDecision = strongerPermissionDecision(current.permissionDecision, next.permissionDecision);
-    const permissionAutoApproval = strongerPermissionAutoApproval(current.permissionAutoApproval, next.permissionAutoApproval);
+    // Concurrent hooks all inspect the original tool input. Never graft one
+    // hook's auto-approval (especially Codex `any_prompt`) onto another hook's
+    // `updatedInput` or `updatedPermissions`, and clear auto-approval when both
+    // sides independently mutate input/permissions without seeing each other.
+    const permissionAutoApproval = mergePermissionAutoApproval(current, next);
     const toolPermissionDecision = strongerToolPermissionDecision(current.toolPermissionDecision, next.toolPermissionDecision);
     return {
         decision,
@@ -1271,6 +1275,20 @@ export function mergePluginHookDecisions(current, next) {
                 }
                 : {}),
     };
+}
+function hasPermissionInputOrRuleMutation(decision) {
+    return decision.updatedInput !== undefined || Boolean(decision.updatedPermissions?.length);
+}
+function mergePermissionAutoApproval(current, next) {
+    const currentMutated = hasPermissionInputOrRuleMutation(current);
+    const nextMutated = hasPermissionInputOrRuleMutation(next);
+    if (currentMutated && nextMutated)
+        return undefined;
+    if (currentMutated)
+        return current.permissionAutoApproval;
+    if (nextMutated)
+        return next.permissionAutoApproval;
+    return strongerPermissionAutoApproval(current.permissionAutoApproval, next.permissionAutoApproval);
 }
 function strongerDecision(left, right) {
     const rank = {

@@ -1,5 +1,6 @@
 import { KeyedOperationQueue } from '../../../infra/util/keyed-operation-queue.js';
 import { createExtensionDiagnostic, } from '../sdk/diagnostics.js';
+import { artifactActivationFields } from './activations.js';
 /**
  * `preview` ①–④ (two.md §10.2): snapshot and static scan without running code, then activation of
  * exactly the candidate that was bound. The user's approval is the `extension` tool's `preview`
@@ -235,13 +236,7 @@ export class ExtensionPreviewService {
             source: 'LOCAL_PREVIEW',
             sessionId,
             artifactDigest: artifact.digest,
-            root: artifact.candidateRoot,
-            entry: artifact.entry,
-            files: artifact.files,
-            scan: artifact.scan,
-            compiled: artifact.compiled,
-            compilerFingerprint: artifact.compilerFingerprint,
-            sdkVersion: artifact.sdkVersion,
+            ...artifactActivationFields(artifact),
             activatedAt: this.deps.nowMs(),
         };
         const failure = await this.deps.prepare(activation);

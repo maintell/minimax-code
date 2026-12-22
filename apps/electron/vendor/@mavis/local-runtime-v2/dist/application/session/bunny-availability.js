@@ -4,6 +4,27 @@ import { startupRecoveryControls } from './runtime-services-lifecycle.js';
 import { composeBunnyVariant } from '../../service/bunny-variant/index.js';
 import { composeBunnyShadow, createBunnyShadowGate } from '../../service/bunny-shadow/index.js';
 import { composeBunnyFirstStep } from '../../service/bunny-first-step/index.js';
+import { bindBunnyStateHistory } from '../../service/bunny-state-history/index.js';
+import { bindBunnyStepSnapshots } from '../../service/bunny-step-snapshot/index.js';
+/** Bunny's state history and step snapshots; each only records in the builds its gate opens. */
+export function bindBunnyCaptures(options, config, nowMs) {
+    const input = {
+        dataDir: options.dataDir,
+        db: options.db,
+        bunnyStore: options.bunnyStore,
+        config,
+        eventBus: options.eventBus,
+        nowMs,
+    };
+    bindBunnyStateHistory({
+        ...input,
+        warn: (error) => options.logger?.warn({ error: String(error) }, 'bunny state history capture failed'),
+    });
+    bindBunnyStepSnapshots({
+        ...input,
+        warn: (error) => options.logger?.warn({ error: String(error) }, 'bunny step snapshot capture failed'),
+    });
+}
 /**
  * Bunny for this run, or Bunny turned off when its store could not be opened.
  *

@@ -203,7 +203,14 @@ export class LocalFeishuOnboardService {
             this.markError(session, 'FEISHU_ONBOARD_FAILED');
             return;
         }
-        const poll = await this.onboardingHttp.pollAppRegistration(session.appDeviceCode);
+        const poll = await this.onboardingHttp.pollAppRegistration(session.appDeviceCode, {
+            ...(session.brand ? { brand: session.brand } : {}),
+            ...(session.domainSwitched ? { domainSwitched: true } : {}),
+        });
+        if (poll.brand)
+            session.brand = poll.brand;
+        if (poll.domainSwitched)
+            session.domainSwitched = true;
         if (!poll.ok) {
             if (this.isExpired(session, poll.error))
                 this.markExpired(session);
@@ -232,7 +239,7 @@ export class LocalFeishuOnboardService {
             this.finish(session);
             return;
         }
-        const user = await this.onboardingHttp.beginUserDeviceCode(session.appId);
+        const user = await this.onboardingHttp.beginUserDeviceCode(session.appId, session.brand ? { brand: session.brand } : undefined);
         if (!user.ok) {
             this.markError(session, 'FEISHU_ONBOARD_FAILED');
             return;
@@ -370,6 +377,7 @@ export class LocalFeishuOnboardService {
             appSecret: session.appSecret,
             botName: 'Mavis Feishu Bot',
             mode: 'websocket',
+            ...(session.brand ? { brand: session.brand } : {}),
         }, session.registrationCreatorOpenId);
         if ('error' in result) {
             return {

@@ -6,11 +6,12 @@ import { getActiveShortcutOverrides } from "@mavis/shared/keyboard-shortcuts";
 import { IPC_CHANNELS } from "../config/constants";
 import { isBrowserPreviewScope, isBrowserPreviewLayout, isBrowserDevicePreviewRequest } from "@mavis/shared/browser-device-preview";
 import { getEmbeddedBrowserManager, openEmbeddedBrowserExternally } from "../modules/browser/embedded-browser-manager";
-import { normalizeCommentKeys, normalizeCommentRevisions, validateCommentKey } from "../modules/browser/embedded-browser-manager-helpers";
+import { validateCommentKey, normalizeCommentKeys, normalizeCommentRevisions } from "../modules/browser/embedded-browser-manager-helpers";
 import { createNewEmbeddedBrowserTab } from "../modules/browser/embedded-browser-new-tab";
 import { normalizeFindInPageRequest, normalizeFindInPageStopAction } from "../modules/browser/embedded-browser-find";
 import { isDesktopRuntimeId } from "@mavis/shared/desktop-runtime";
 import { MAX_LOCAL_SERVER_HINTS } from "@mavis/shared/local-server-origins";
+import { getDeveloperOptions } from "../modules/developer-options";
 import { getLocalServerRegistry } from "../modules/local-servers/registry";
 import { getTerminalManager } from "../modules/terminal";
 import { getCategoryLogger } from "../utils/logger";
@@ -47,9 +48,14 @@ function normalizeCommentThemePalette(value) {
 const COMMENT_STRING_KEYS = [
     'propsOnlyFeedback',
     'autosaved',
-    'undo',
+    'autosavedRemaining',
+    'autosavedFull',
+    'quotaFull',
+    'quotaFullAction',
     'pending',
     'done',
+    'deleteComment',
+    'discardComment',
     'voice',
 ];
 /** Copy only the known UI strings; the bridge renders them as text, never HTML. */
@@ -59,6 +65,40 @@ function normalizeCommentStrings(value) {
     const raw = value;
     const entries = COMMENT_STRING_KEYS.flatMap((key) => typeof raw[key] === 'string' ? [[key, raw[key].slice(0, 200)]] : []);
     return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+/** Comments the message can still take; all counts must be whole and non-negative. */
+function normalizeCommentQuota(value) {
+    if (!value || typeof value !== 'object')
+        return undefined;
+    const { remaining, max, recipient, consumedKeys } = value;
+    if (typeof remaining !== 'number' ||
+        typeof max !== 'number' ||
+        !Number.isSafeInteger(remaining) ||
+        !Number.isSafeInteger(max) ||
+        max <= 0 ||
+        remaining < 0 ||
+        remaining > max) {
+        return undefined;
+    }
+    const normalizedRecipient = typeof recipient === 'string' && recipient.trim() ? recipient.trim().slice(0, 128) : undefined;
+    // consumedKeys names the comments the host already holds for this tab, so the page can match
+    // its own unsent comments by key. A count cannot: it also covers earlier documents in the tab,
+    // which would cancel out a comment still on its way. Unkeyed legacy comments stay out, and
+    // every entry goes through the shared stable-key rule so this cannot drift from it.
+    const normalizedConsumedKeys = Array.isArray(consumedKeys)
+        ? [
+            ...new Set(consumedKeys.flatMap((key) => {
+                const result = validateCommentKey(key);
+                return result.ok ? [result.key] : [];
+            })),
+        ].slice(0, 512)
+        : undefined;
+    return {
+        remaining,
+        max,
+        ...(normalizedRecipient ? { recipient: normalizedRecipient } : {}),
+        ...(normalizedConsumedKeys ? { consumedKeys: normalizedConsumedKeys } : {}),
+    };
 }
 function normalizeBounds(value) {
     const raw = value && typeof value === 'object' ? value : {};
@@ -473,6 +513,9 @@ export function setupEmbeddedBrowserIPC() {
             (typeof params.modeId !== 'string' || !params.modeId || params.modeId.length > 128)) {
             return { success: false, error: 'Invalid annotation mode ID' };
         }
+        const quota = normalizeCommentQuota(params?.quota);
+        const hasHint = typeof params?.hint === 'string';
+        const hint = hasHint ? params.hint.trim().slice(0, 200) : undefined;
         // Only a missing field opts into legacy full-page handling.
         // Explicit malformed values must never widen the operation.
         let selectiveKeys;
@@ -502,6 +545,11 @@ export function setupEmbeddedBrowserIPC() {
             ...(typeof params?.propsExpanded === 'boolean'
                 ? { propsExpanded: params.propsExpanded }
                 : {}),
+            ...(hasHint ? { hint } : {}),
+            ...(params?.pageKind === 'local' || params?.pageKind === 'external'
+                ? { pageKind: params.pageKind }
+                : {}),
+            ...(quota ? { quota } : {}),
             ...normalizeBrowserTarget(params),
         });
     });
@@ -604,6 +652,12 @@ export function setupEmbeddedBrowserIPC() {
             : {}),
     }));
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_OPEN_EXTERNAL, async (_event, params) => openEmbeddedBrowserExternally(normalizeBrowserTarget(params)));
+    ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_OPEN_DEVTOOLS, async (_event, params) => {
+        if (!getDeveloperOptions().available) {
+            return { success: false, error: 'unsupported_environment' };
+        }
+        return manager.openDevTools(normalizeBrowserTarget(params));
+    });
     ipcMain.handle(IPC_CHANNELS.EMBEDDED_BROWSER_LIST_LOCAL_SERVERS, async (event, params) => {
         if (params?.hints !== undefined && !trustedPreviewHost(event)) {
             return { success: false, error: 'untrusted_sender', servers: [] };

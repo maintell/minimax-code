@@ -2,16 +2,17 @@ import { buildCanvasPluginTools, buildLocalToolRegistry, DesktopSpaceDriveBacken
 import { CANVAS_PLUGIN_NAME, isCanvasHostCapability } from '@mavis/shared/plugin-mention';
 import { MatrixWebSearchToolDef } from '@mavis/agent-tools';
 import { SkillSourceType } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { getConfig, isBunnyVerdictGateEnabledInConfig, resolveAgentCapabilities, } from '@mavis/config';
+import { getConfig, isBunnyVerdictGateEnabledInConfig, isGenUiEnabledInConfig, resolveAgentCapabilities, } from '@mavis/config';
 import { logger } from '../../../infra/logging/logger.js';
 import { executeLocalMemoryTool } from '../../memory-system/index.js';
-import { buildLocalHostTrashRuntime } from '../../permission/index.js';
+import { buildLocalHostTrashRuntime, findProtectedDestinationDenial, } from '../../permission/index.js';
 import { resolveAgentBashEnvPolicy } from '../../../infra/process/ensure-rm-shim.js';
 import { isBrowserUseHostCapability, isCoordinatorAgent, } from '@mavis/shared/agent-coordination';
 import { emitLocalTodoUpdatedEvent } from '../file-changes/todo-event.js';
 import { initializeWebFetch } from '../../web-fetch/index.js';
 import { createManagedLocalWebSearchClient } from '../../web-search/index.js';
-import { LocalWebsiteDeployClient } from '../../website/index.js';
+import { LocalWebsiteDeployClient, LocalWebsiteManagementClient } from '../../website/index.js';
+import { genUiWidgetStoreFor } from '../../gen-ui/index.js';
 import { createLocalUserQuestionHost } from '../../questionnaire/index.js';
 import { DESKTOP_TOOL_CATALOG_RULES } from './desktop-catalog-rules.js';
 import { LocalMatrixClient } from '../../matrix/index.js';
@@ -75,9 +76,13 @@ export function buildLocalNativeRuntimeTools(input) {
             appManageAdapter: input.appManageAdapter,
             uiRequestAdapter: input.uiRequestAdapter,
             bunnyVerdictGate: readBunnyVerdictGate(input),
+            ...(input.taskFileAdapter ? { taskFileAdapter: input.taskFileAdapter } : {}),
+            ...(input.bunnySshAssignmentEnabled ? { bunnySshAssignmentEnabled: true } : {}),
             workspaceSemanticSearchAdapter: input.workspaceSemanticSearchAdapter,
             ...(input.imNotifyAdapter ? { imNotifyAdapter: input.imNotifyAdapter } : {}),
             websiteDeployAdapter: createLocalWebsiteDeployAdapter(input),
+            websiteManagementAdapter: createLocalWebsiteManagementAdapter(input),
+            ...(isGenUiAvailable(input) ? { genUiAvailable: true } : {}),
             space: createLocalSpaceSources(input),
             codeReviewAdapter: input.codeReviewAdapter,
         }).values(),
@@ -92,10 +97,71 @@ export function buildLocalNativeRuntimeTools(input) {
     });
 }
 /**
+ * 新版 GenUI 只给桌面应用自己的非协调者 Runtime：有桌面窗口（uiRequestAdapter 只在 Electron owner 存在）、
+ * 非协调者主对话（Bunny 走 send_to_user 通道且只做任务派发），且功能开关打开。
+ * SSH 远端、TUI / CLI 没有窗口，模型看不到这个工具。
+ */
+function isGenUiAvailable(input) {
+    if (input.uiRequestAdapter === undefined)
+        return false;
+    if (isCoordinatorAgent(input.coordination))
+        return false;
+    return isGenUiEnabledInConfig((input.configGetter ?? getConfig)());
+}
+/**
+ * The website management gateway behind website_read / domain / traffic /
+ * lifecycle. One client per Turn, like the deploy adapter.
+ */
+function createLocalWebsiteManagementAdapter(input) {
+    const client = new LocalWebsiteManagementClient({
+        ...(input.authContext ? { authContext: input.authContext } : {}),
+        ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+        ...(input.accountHoldReporter ? { accountHoldReporter: input.accountHoldReporter } : {}),
+        routingContextGetter: input.routingContextGetter,
+    });
+    return {
+        listWebsites: (offset, limit, signal) => client.listWebsites(offset, limit, { sortBy: 'updated_at', sortOrder: 'desc' }, signal),
+        getState: (nodeId, signal) => client.getState(nodeId, signal),
+        getTraffic: (nodeId, days, query, signal) => client.getTraffic(nodeId, days, query, signal),
+        checkAlias: (nodeId, alias, signal) => client.checkAlias(nodeId, alias, signal),
+        setAlias: (nodeId, alias, signal) => client.setAlias(nodeId, alias, signal),
+        unbindAlias: (nodeId, alias, signal) => client.unbindAlias(nodeId, alias, signal),
+        unpublish: (nodeId, signal) => client.unpublish(nodeId, signal),
+        republish: (nodeId, signal) => client.republish(nodeId, signal),
+        cancel: (nodeId, signal) => client.cancel(nodeId, signal),
+    };
+}
+/**
  * The deploy client lives for the whole Turn; a deploy late in a long Turn must
  * use the host's current token, not the one captured when tools were built.
  */
 function createLocalWebsiteDeployAdapter(input) {
+    const client = createLocalWebsiteDeployClient(input);
+    if (!input.dataDir || !isGenUiAvailable(input))
+        return client;
+    // 卡片菜单“发布为网站”发起的一轮：部署成功后把站点写进那个 widget 的发布记录（方案第 14 节）。
+    const store = genUiWidgetStoreFor(input.dataDir);
+    return {
+        deploy: async (args, signal) => {
+            const result = await client.deploy(args, signal);
+            if (result.cdn_url && result.node_id) {
+                const turnId = args.turnId || input.turnId;
+                try {
+                    await store.recordDeployment(args.sessionId, {
+                        nodeId: result.node_id,
+                        url: result.cdn_url,
+                        ...(turnId ? { turnId } : {}),
+                    });
+                }
+                catch {
+                    // 发布记录只影响下次的“更新原站点”提示，写失败不影响这次部署结果。
+                }
+            }
+            return result;
+        },
+    };
+}
+function createLocalWebsiteDeployClient(input) {
     return new LocalWebsiteDeployClient({
         ...(input.authContext ? { authContext: input.authContext } : {}),
         ...(input.authContextGetter ? { authContextGetter: input.authContextGetter } : {}),
@@ -110,6 +176,7 @@ function createLocalWebsiteDeployAdapter(input) {
 }
 /** Drive-backed `space_*` tool sources for this Turn. */
 function createLocalSpaceSources(input) {
+    const dataDir = input.dataDir?.trim();
     return {
         backend: new DesktopSpaceDriveBackend(new LocalMatrixClient({
             ...(input.authContext ? { authContext: input.authContext } : {}),
@@ -122,6 +189,15 @@ function createLocalSpaceSources(input) {
             routingContextGetter: input.routingContextGetter,
         })),
         ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+        ...(dataDir
+            ? {
+                assertLocalWriteAllowed: (destination) => {
+                    const denial = findProtectedDestinationDenial(dataDir, destination);
+                    if (denial)
+                        throw new Error(denial);
+                },
+            }
+            : {}),
     };
 }
 /**
@@ -325,6 +401,8 @@ function buildTurnNativeTools(input, nativeInput) {
 /** Optional native ports forwarded only when the owner supplied them. */
 function optionalNativePorts(input) {
     return {
+        ...(input.taskFileAdapter ? { taskFileAdapter: input.taskFileAdapter } : {}),
+        ...(input.bunnySshAssignmentEnabled ? { bunnySshAssignmentEnabled: true } : {}),
         ...(input.imNotifyAdapter ? { imNotifyAdapter: input.imNotifyAdapter } : {}),
         ...(input.accountHoldBashShimDir
             ? { accountHoldBashShimDir: input.accountHoldBashShimDir }
@@ -344,6 +422,7 @@ function nativeToolsInput(input, builtinCapabilities) {
         configGetter: input.configGetter,
         workspaceRoot: input.workspaceRoot,
         agentName: input.agentName,
+        ...(input.turnId ? { turnId: input.turnId } : {}),
         ...nativeAgentScope(input),
         eventWriter: input.eventWriter,
         bashAdapter: input.bashAdapter,
@@ -421,6 +500,8 @@ export function namespacedToolGates(availability) {
         desktopManageAvailable: availability.desktopToolsAvailable,
         cronToolsAvailable: availability.cronToolsAvailable,
         memoryToolsAvailable: availability.memoryToolsAvailable,
+        websiteToolsAvailable: availability.websiteToolsAvailable,
+        genUiToolsAvailable: availability.genUiToolsAvailable,
     };
 }
 /** This Turn's own adapters, read the same way `buildLocalToolRegistry` reads them. */
@@ -429,6 +510,10 @@ function namespacedToolAvailability(input) {
         desktopToolsAvailable: hasDesktopManageTools(input),
         cronToolsAvailable: cronToolsAvailable(input),
         memoryToolsAvailable: memoryToolsRegistered(input),
+        // Both website adapters are built unconditionally below, so a Turn that
+        // gets native tools at all has the website tools.
+        websiteToolsAvailable: true,
+        genUiToolsAvailable: isGenUiAvailable(input),
     };
 }
 /**

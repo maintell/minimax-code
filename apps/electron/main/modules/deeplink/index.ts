@@ -23,7 +23,7 @@
  */
 import * as path from "path";
 import { app } from "electron";
-import { getMainWindow, windowManager } from "../../windows";
+import { windowManager, getMainWindow } from "../../windows";
 import { IPC_CHANNELS } from "../../config/constants";
 import { bringToFront } from "../../utils";
 import { isTest, isStaging, isZh, isDev } from "../../config/env";
@@ -32,12 +32,14 @@ import { resolveLocalRuntimeDataDir } from "../local-runtime/data-dir";
 import { getWindowsOpenFilePaths } from "../dock/windows-file-arguments";
 import { buildSingleInstanceLockKey } from "./single-instance-lock";
 import { isSupportedDeepLinkUrl, parseDeepLink, SHARE_DEEP_LINK_ACTION } from "./parse";
+import { BUNNY_OPEN_ACTION, rememberBunnyOpenRequest, setupBunnyOpen } from "./bunny-open";
 import { setPendingShareLink } from "./pending-share-link";
 import { WORKSPACE_OPEN_ACTION, rememberWorkspaceOpenRequest, setupWorkspaceOpen } from "./workspace-open";
 import { PLUGIN_TRY_ACTION, rememberPluginTryRequest, setupPluginTry } from "./plugin-try";
 import { PLUGIN_DETAILS_ACTION, rememberPluginDetailsRequest } from "./plugin-details";
 import { PLUGIN_BOOT_ACTION, rememberPluginBootRequest } from "./plugin-boot";
 import { PLUGIN_MARKETPLACE_ACTION, rememberPluginMarketplaceRequest, setupPluginMarketplace } from "./plugin-marketplace";
+import { CONNECTION_SETTINGS_ACTION, rememberConnectionSettingsRequest, setupConnectionSettings } from "./connection-settings";
 function getProtocolEnvSuffix() {
     const domainUrl = process.env.NEXT_PUBLIC_DOMAIN_URL || '';
     if (isTest ||
@@ -71,6 +73,7 @@ const handlers = new Map([
     [PLUGIN_DETAILS_ACTION, rememberPluginDetailsRequest],
     [PLUGIN_BOOT_ACTION, rememberPluginBootRequest],
     [PLUGIN_MARKETPLACE_ACTION, rememberPluginMarketplaceRequest],
+    [CONNECTION_SETTINGS_ACTION, rememberConnectionSettingsRequest],
 ]);
 let deepLinkEventHandlersInstalled = false;
 async function handleDeepLink(url) {
@@ -84,7 +87,21 @@ async function handleDeepLink(url) {
         return;
     }
     console.log('[DeepLink] Parsed action:', parsed.action, 'params:', Object.keys(parsed.params));
-    // 只有注册了处理器的 action（workspace/open、share、plugin/try、plugin/details、plugin/boot、plugin/marketplace）走下面的分支；其他深链保持原有流程。
+    if (parsed.action === BUNNY_OPEN_ACTION) {
+        const queued = rememberBunnyOpenRequest();
+        if (!app.isReady())
+            return;
+        if (!queued) {
+            // The login window is already in use; let the user see it.
+            windowManager.focusWindow();
+            return;
+        }
+        if (!getMainWindow())
+            await windowManager.createInitialWindow();
+        getMainWindow()?.webContents.send(IPC_CHANNELS.DEEPLINK_RECEIVED, parsed);
+        return;
+    }
+    // 注册的处理器先暂存请求，再通知当前窗口。
     // 处理器暂存的状态（如 pendingShareLink）必须在任何渲染进程能拉取之前就绪。
     const handler = handlers.get(parsed.action);
     if (handler) {
@@ -109,13 +126,20 @@ async function handleDeepLink(url) {
         }
     }
     let mainWindow = getMainWindow();
-    if (!mainWindow) {
+    if (!mainWindow || mainWindow.isDestroyed?.()) {
         await windowManager.createInitialWindow();
         mainWindow = getMainWindow();
     }
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed?.()) {
         if (mainWindow.isMinimized()) {
             mainWindow.restore();
+        }
+        // macOS/Windows 关闭按钮会将主窗口 hide() 到托盘（isMinimized() 为 false 且不可见）；
+        // macOS 自定义协议走 open-url 而非 second-instance，必须显式 show() 并激活前台应用。
+        mainWindow.show?.();
+        if (process.platform === 'darwin') {
+            app.dock?.show?.();
+            app.focus?.({ steal: true });
         }
         mainWindow.focus();
         mainWindow.webContents.send(IPC_CHANNELS.DEEPLINK_RECEIVED, parsed);
@@ -181,12 +205,22 @@ export function setupDeepLinkEventHandlers() {
     // so the extension's "Back to MiniMax Code" button wakes exactly this build instead of guessing.
     process.env.MCODE_APP_SCHEME = PROTOCOL_NAME;
     setupWorkspaceOpen();
+    setupBunnyOpen(PROTOCOL_NAME, process.platform === 'win32' && process.defaultApp ? getWindowsDevProtocolArgs() : []);
     setupPluginTry();
     setupPluginMarketplace();
+    setupConnectionSettings();
+    // Windows passes the shortcut as argv. Queue it before normal startup
+    // builds the main window, so the renderer can claim it without flashing Home.
+    const launchUrl = process.argv.find(isDeepLinkUrl);
+    if (launchUrl && parseDeepLink(launchUrl)?.action === BUNNY_OPEN_ACTION) {
+        rememberBunnyOpenRequest();
+    }
     app.on('second-instance', (_event, commandLine) => {
         const url = commandLine.find(isDeepLinkUrl);
         if (url) {
             handleDeepLink(url);
+            if (parseDeepLink(url)?.action === BUNNY_OPEN_ACTION)
+                return;
         }
         bringToFront();
     });
@@ -217,10 +251,7 @@ export function setupDeepLink(lockAlreadyAcquired = false) {
         // Dev mode starts the generic Electron binary. Always refresh the handler:
         // macOS can report Electron.app as the default client while its launch args
         // still point at the placeholder "path-to-app".
-        const mainEntry = path.join(app.getAppPath(), 'dist', 'main', 'index.js');
-        const protocolArgs = process.platform === 'win32'
-            ? [mainEntry, ...buildDevProtocolLaunchArgs(buildDevProtocolLaunchEnvironment())]
-            : [mainEntry];
+        const protocolArgs = process.platform === 'win32' ? getWindowsDevProtocolArgs() : [getDevMainEntry()];
         const ok = app.setAsDefaultProtocolClient(PROTOCOL_NAME, process.execPath, protocolArgs);
         if (!ok) {
             console.warn(`[DeepLink] Failed to register dev protocol handler: ${PROTOCOL_NAME}`);
@@ -240,13 +271,19 @@ export function setupDeepLink(lockAlreadyAcquired = false) {
         }
     }
     const deepLinkUrl = process.argv.find(isDeepLinkUrl);
-    if (deepLinkUrl) {
+    if (deepLinkUrl && parseDeepLink(deepLinkUrl)?.action !== BUNNY_OPEN_ACTION) {
         app.whenReady().then(() => {
             // 稍微延迟，确保窗口已创建
             setTimeout(() => handleDeepLink(deepLinkUrl), 500);
         });
     }
     return true;
+}
+function getDevMainEntry() {
+    return path.join(app.getAppPath(), 'dist', 'main', 'index.js');
+}
+function getWindowsDevProtocolArgs() {
+    return [getDevMainEntry(), ...buildDevProtocolLaunchArgs(buildDevProtocolLaunchEnvironment())];
 }
 function buildDevProtocolLaunchEnvironment() {
     return {

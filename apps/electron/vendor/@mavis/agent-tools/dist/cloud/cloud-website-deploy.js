@@ -33,19 +33,25 @@ var __runInitializers = (this && this.__runInitializers) || function (thisArg, i
     return useValue ? value : void 0;
 };
 import { Type } from '@sinclair/typebox';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { join, posix, win32 } from 'node:path';
 import { bindTool, } from '@mavis/agent-core/tools';
 import { logger } from './runtime-types.js';
 import { createLocalWebsiteDeployFiles, } from './website-deploy-files.js';
-import { ENTITLEMENT_LIMIT_EXCEEDED_ERROR_CODE, WEBSITE_ENTITLEMENT_LIMIT_EXCEEDED_CODE, buildEntitlementLimitReachedEvent, parseEntitlementDenial, websiteDeployEntitlementLimitText, } from '../shared/entitlement.js';
+import { ENTITLEMENT_LIMIT_EXCEEDED_ERROR_CODE, WEBSITE_DOMAIN_LIMIT_EXCEEDED_CODE, WEBSITE_ENTITLEMENT_LIMIT_EXCEEDED_CODE, buildEntitlementLimitReachedEvent, parseEntitlementDenial, websiteDeployEntitlementLimitText, } from '../shared/entitlement.js';
+import { isArchonBusinessVerdict, readArchonResponseVerdict } from './mavis/output.js';
 const ARCHIVE_MIME = 'application/zip';
 const MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
 const ARCHIVE_REQUEST_TIMEOUT_MS = 1_500_000;
 const GET_UPLOAD_URL_PATH = '/matrix/api/v1/mcp/get_upload_url';
 const PUBLISH_WEBSITE_ARCHIVE_PATH = '/matrix/api/v1/mcp/publish_website_archive';
+const UPDATE_WEBSITE_ARCHIVE_PATH = '/matrix/api/v1/mcp/update_website_archive';
 export { isWebsiteDeployIgnoredName, } from './website-deploy-files.js';
 export const WebsiteDeployToolDef = {
     name: 'website_deploy',
+    // On demand behind the `website` namespace, exactly like the Desktop tool of
+    // the same name, so both runtimes expose the same five tools the same way.
+    namespace: 'website',
+    loading: 'on_demand',
     description: '⚠️ **Public deployment — user confirmation required.** This tool publishes the ' +
         'built site to a **publicly-accessible URL on the open Internet**. Anyone with the link ' +
         'can view the deployed site. Before invoking this tool you MUST: (1) tell the user the ' +
@@ -64,10 +70,30 @@ export const WebsiteDeployToolDef = {
         'first and pass the dist/ output. `source_path` may be the same directory for a ' +
         'self-contained static site. The site is registered as a node in the user drive ' +
         '(category=website). Returns the public URL and node ID.\n\n' +
+        'Omit `node_id` for a first publish. To update an existing site in place, pass the exact ' +
+        'string `node_id` returned by the prior deployment; its URLs stay attached to that node and ' +
+        'the live content is replaced wholesale. A site has one primary domain — the one its ' +
+        '`default_url` and `display_url` point at — plus optional secondary links, and the service ' +
+        'decides how many domains one site may have through `domain_limit` (2 by default): ' +
+        '`subdomain` creates the site on that domain as its primary domain, or, during an update, ' +
+        'switches a secondary link of that site to the primary domain, or binds a new domain as ' +
+        'the primary domain while the site has room for another one.\n\n' +
+        'On a first publish, check the name before you ask for confirmation: call the read-only ' +
+        'website_domain({ action: "check", subdomain }) without `node_id`, which reports ' +
+        '`custom_domain_supported` for this account and the global availability of the name. When ' +
+        'the user named a subdomain, check that one; when they did not, choose a short, meaningful ' +
+        'label for the site yourself. With `custom_domain_supported: true` and `availability: ' +
+        '"AVAILABLE"`, name that domain in the publication confirmation and publish on it with ' +
+        '`subdomain` once the user confirms. When the name is not available, choose a more specific ' +
+        'label and check again. With `custom_domain_supported: false`, publish without `subdomain` ' +
+        'on the generated default domain instead of blocking the publish; only when the user ' +
+        'explicitly requires a custom domain, tell them it needs a membership plan that supports ' +
+        'it. On an in-place update, omit `subdomain` so the site keeps its current domains, and pass ' +
+        'it only when the user asked for this update to switch or add a domain.\n\n' +
         'When delivering the deployed site to the user, output it inside a <deliver-assets> block ' +
         'with type="website":\n\n' +
         '<deliver-assets>\n' +
-        '<media type="website" src="<the deployed URL returned in tool result>" name="<project_name>" />\n' +
+        '<media type="website" src="<the deployed URL returned in tool result>" node_id="<the node ID returned in tool result>" name="<project_name>" />\n' +
         '</deliver-assets>\n\n' +
         'Use the URL string as src; the runtime maps it to a drive transport id transparently.',
     schema: Type.Object({
@@ -84,6 +110,31 @@ export const WebsiteDeployToolDef = {
             description: 'Used as the display name of the drive node and the HTML <title> tag when missing from ' +
                 'the source. Pick a short human-readable name.',
         }),
+        node_id: Type.Optional(Type.String({
+            minLength: 1,
+            description: 'Optional exact string ID of an existing website drive node. Omit for a first publish. ' +
+                'Pass it only after the user has explicitly chosen to update that existing site in ' +
+                'place — doing so replaces the live site content wholesale while keeping its URLs. ' +
+                'Never convert node IDs to numbers.',
+        })),
+        subdomain: Type.Optional(Type.String({
+            minLength: 1,
+            description: 'Optional managed subdomain label, without the managed suffix. On a first publish it ' +
+                'creates the site directly on that domain as its primary domain. On an in-place ' +
+                'update it switches that domain to the primary domain when the site already carries ' +
+                'it as a secondary link, and otherwise binds it as the new primary domain while the ' +
+                'site has room for another one (the service reports how many domains one site may ' +
+                'have through domain_limit, 2 by default); when the site is already full the update ' +
+                'is refused before anything is uploaded. Omit it to leave the domains of the site as ' +
+                'they are, and use website_domain to manage them separately.' +
+                ' On a first publish, pass the label you checked with website_domain (action ' +
+                '"check", without node_id), named after what the site is: 1–63 lowercase letters, ' +
+                'digits and hyphens, no leading or trailing hyphen, ideally two or three specific ' +
+                'topic words such as "aurum-audio-studio" or "pomodoro-focus-timer" rather than a ' +
+                'generic label like "app", "demo", "test" or "my-site" that is likely to be taken. ' +
+                'On an in-place update, omit it unless the user asked for this update to switch or ' +
+                'add a domain.',
+        })),
     }),
 };
 let CloudWebsiteDeployTool = (() => {
@@ -202,13 +253,17 @@ let CloudWebsiteDeployTool = (() => {
             });
             if (!sourceUpload.ok)
                 return archiveUploadFailure(sourceUpload);
+            const nodeId = stringValue(input.node_id);
+            const subdomain = stringValue(input.subdomain)?.toLowerCase();
             let response;
             try {
-                response = await this.archonServer.postJson(PUBLISH_WEBSITE_ARCHIVE_PATH, {
+                response = await this.archonServer.postJson(nodeId ? UPDATE_WEBSITE_ARCHIVE_PATH : PUBLISH_WEBSITE_ARCHIVE_PATH, {
+                    ...(nodeId ? { node_id: nodeId } : {}),
                     oss_key: siteUpload.ossKey,
                     source_oss_key: sourceUpload.ossKey,
                     project_name: input.project_name,
                     session_id: sessionId,
+                    ...(subdomain ? { subdomain } : {}),
                 }, signal, { timeoutMs: ARCHIVE_REQUEST_TIMEOUT_MS });
             }
             catch {
@@ -222,21 +277,36 @@ let CloudWebsiteDeployTool = (() => {
             }
             const baseResp = recordValue(response.base_resp);
             const baseStatusCode = numberValue(baseResp?.status_code) ?? 0;
-            const statusCode = baseStatusCode !== 0 ? baseStatusCode : (numberValue(response.code) ?? 0);
+            // 外层 base_resp 失败优先(桌面端 publish-response.ts 同口径):此时不读顶层业务分支,
+            // 只有服务端确认过的业务拒绝才按不可重试输出,其余一律按可重试的服务异常处理。
+            if (baseStatusCode !== 0)
+                return publishRpcFailure(response, baseResp, baseStatusCode);
+            const statusCode = numberValue(response.code) ?? 0;
             if (statusCode !== 0) {
                 const entitlementFailure = await entitlementLimitFailure(ctx, response, statusCode);
                 if (entitlementFailure)
                     return entitlementFailure;
-                return aiReadableFailure('Deploy was rejected by the publish service. This usually means the deployment ' +
-                    'infrastructure has a config issue and the user cannot fix it from the chat.', {
+                if (statusCode === WEBSITE_DOMAIN_LIMIT_EXCEEDED_CODE) {
+                    return aiReadableFailure('Deploy was refused before anything was uploaded: this site already has the maximum ' +
+                        'number of domains, so the requested subdomain could not be bound. Unbind one ' +
+                        'secondary link with website_domain (action "unbind") first, then retry; to replace ' +
+                        'the current primary domain, set another domain of the site as the primary domain ' +
+                        'with website_domain (action "set") before unbinding the old one. Nothing about the ' +
+                        'live site changed.', { reason: 'domain_limit_exceeded', status_code: statusCode });
+                }
+                // 拒绝原因只能来自顶层业务 message:成功 envelope 的 base_resp.status_msg('ok' 之类)
+                // 绝不是拒绝原因,拿不到 message 也只给中立的技术描述。
+                const backendMessage = stringValue(response.message);
+                const errorCode = stringValue(response.error_code);
+                // details 里保持既有字段与取值:status_msg 在后端未给可用 message 时仍回落到同一句
+                // 技术描述,下游按 reason/status_code 分类的工具不受影响。
+                const statusMsg = backendMessage ?? `publish service returned status_code=${statusCode}`;
+                return aiReadableFailure(publishRejectionText(backendMessage, statusCode, errorCode), {
                     reason: 'rpc_business_failure',
+                    retryable: false,
                     status_code: statusCode,
-                    status_msg: stringValue(baseResp?.status_msg) ??
-                        stringValue(response.message) ??
-                        `publish service returned status_code=${statusCode}`,
-                    ...(stringValue(response.error_code)
-                        ? { error_code: stringValue(response.error_code) }
-                        : {}),
+                    status_msg: statusMsg,
+                    ...(errorCode ? { error_code: errorCode } : {}),
                 });
             }
             const node = recordValue(response.node);
@@ -245,16 +315,24 @@ let CloudWebsiteDeployTool = (() => {
                 return aiReadableFailure('Deploy returned an empty URL — this is unexpected. Please tell the user the deployment ' +
                     'did not complete cleanly and ask if they would like to retry.', { reason: 'rpc_empty_cdn_url' });
             }
-            const nodeId = stringValue(response.node_id) ?? stringValue(node?.node_id);
-            if (!nodeId) {
+            const returnedNodeId = stringValue(response.node_id) ?? stringValue(node?.node_id) ?? nodeId;
+            if (!returnedNodeId) {
                 return aiReadableFailure('Deploy returned an empty node ID — this is unexpected. Please ask the user to retry.', { reason: 'rpc_empty_node_id' });
             }
-            const text = `Website deployed: ${websiteUrl}`;
+            // Every URL the site answers on, so the model never has to guess which one
+            // to hand over. A server that reports no domain list contributes the
+            // published URL alone.
+            const urls = [websiteUrl, ...domainUrls(response)];
+            const text = [
+                `${nodeId ? 'Website updated' : 'Website deployed'}: ${websiteUrl}`,
+                `Drive node ID: ${returnedNodeId}`,
+                ...(urls.length > 1 ? [`All URLs: ${urls.join(', ')}`] : []),
+            ].join('\n');
             return {
                 tool_name: WebsiteDeployToolDef.name,
                 text,
                 content: [{ type: 'text', text }],
-                details: { ok: true, website_url: websiteUrl, node_id: nodeId },
+                details: { ok: true, website_url: websiteUrl, node_id: returnedNodeId, urls },
             };
         }
     };
@@ -421,9 +499,40 @@ function archiveUploadFailure(result) {
 function totalBytes(files) {
     return files.reduce((sum, file) => sum + file.bytes, 0);
 }
+export function isDeployPathInside(parent, candidate) {
+    const useWin32 = (!posix.isAbsolute(parent) && win32.isAbsolute(parent)) ||
+        (!posix.isAbsolute(candidate) && win32.isAbsolute(candidate));
+    const pathImpl = useWin32 ? win32 : posix;
+    const normParent = useWin32 ? pathImpl.normalize(parent) : parent;
+    const normCandidate = useWin32 ? pathImpl.normalize(candidate) : candidate;
+    const rel = pathImpl.relative(normParent, normCandidate);
+    if (useWin32) {
+        const lowerRel = rel.toLowerCase();
+        return (lowerRel !== '' &&
+            lowerRel !== '..' &&
+            !lowerRel.startsWith(`..${pathImpl.sep}`) &&
+            !pathImpl.isAbsolute(rel));
+    }
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${pathImpl.sep}`) && !pathImpl.isAbsolute(rel);
+}
 function isPathInside(parent, candidate) {
-    const rel = relative(parent, candidate);
-    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+    return isDeployPathInside(parent, candidate);
+}
+/** Every URL the site answers on, read from the response's domain list. */
+function domainUrls(response) {
+    const state = recordValue(response.state);
+    const list = Array.isArray(state?.domains)
+        ? state.domains
+        : Array.isArray(response.domains)
+            ? response.domains
+            : [];
+    const urls = [];
+    for (const raw of list) {
+        const url = stringValue(recordValue(raw)?.url);
+        if (url && !urls.includes(url))
+            urls.push(url);
+    }
+    return urls;
 }
 function recordValue(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -443,6 +552,50 @@ function aiReadableFailure(message, details) {
         content: [{ type: 'text', text: message }],
         details: { ok: false, ...details },
     };
+}
+/** 成功 envelope 的占位 message:绝不能当作拒绝原因转述给用户。 */
+const SUCCESS_PLACEHOLDER_MESSAGES = new Set(['ok', 'success']);
+/** 可读的 RPC 失败原因:空串与成功占位都视为「后端没给原因」。 */
+function readableRpcMessage(value) {
+    const message = stringValue(value);
+    return message && !SUCCESS_PLACEHOLDER_MESSAGES.has(message.toLowerCase()) ? message : undefined;
+}
+/** 业务侧拒绝文案:拿到可读 message 就原样转述并给下一步,拿不到也只给中立的技术描述。 */
+function publishRejectionText(backendMessage, statusCode, errorCode) {
+    if (backendMessage) {
+        const errorCodeSuffix = errorCode ? ` (error_code=${errorCode})` : '';
+        return `Deploy was rejected by the publish service: ${backendMessage}${errorCodeSuffix}. Relay this reason to the user as the actual cause and tell them the concrete next step it implies. This is a business-side rejection, so retrying the same call will not succeed until that condition is resolved.`;
+    }
+    const errorCodeDetail = errorCode ? `, error_code=${errorCode}` : '';
+    return `Deploy was rejected by the publish service, which returned no reason message (status_code=${statusCode}${errorCodeDetail}). Tell the user the publish request was rejected and surface this technical detail. This is a business-side rejection, so retrying the same call will not succeed.`;
+}
+/**
+ * 外层 `base_resp.status_code !== 0` 的失败:只有服务端确认过的业务拒绝(verdict 或已知
+ * non-fatal 业务码)才按不可重试输出;临时 RPC / 系统错误一律按可重试的服务异常输出,绝不
+ * 把系统错误永久化成业务拒绝(cloud-harness-server 对 HTTP 200 的 base_resp 失败不抛异常,
+ * run-archon-adapter 也不会自动重试它)。
+ */
+function publishRpcFailure(response, baseResp, baseStatusCode) {
+    const rpcMessage = readableRpcMessage(baseResp?.status_msg) ?? readableRpcMessage(response.message);
+    const statusMsg = rpcMessage ?? `publish service returned status_code=${baseStatusCode}`;
+    const verdict = readArchonResponseVerdict(response) ?? readArchonResponseVerdict(baseResp);
+    if (isArchonBusinessVerdict(verdict, baseStatusCode)) {
+        return aiReadableFailure(publishRejectionText(rpcMessage, baseStatusCode, undefined), {
+            reason: 'rpc_business_failure',
+            retryable: false,
+            status_code: baseStatusCode,
+            status_msg: statusMsg,
+        });
+    }
+    const text = rpcMessage
+        ? `Deploy failed because the publish service returned an error: ${rpcMessage} (status_code=${baseStatusCode}). This may be a transient service error — retry the same call once, and surface this technical detail to the user if it persists.`
+        : `Deploy failed because the publish service returned an error with no detail message (status_code=${baseStatusCode}). This may be a transient service error — retry the same call once, and surface this technical detail to the user if it persists.`;
+    return aiReadableFailure(text, {
+        reason: 'rpc_failed',
+        retryable: true,
+        status_code: baseStatusCode,
+        status_msg: statusMsg,
+    });
 }
 /**
  * WebsiteManagementCode.ENTITLEMENT_LIMIT_EXCEEDED = 19（方案 §四-C3 envelope）：

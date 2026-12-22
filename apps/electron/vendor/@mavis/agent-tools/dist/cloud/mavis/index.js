@@ -133,8 +133,8 @@ let DofldTool = (() => {
                     error: {
                         code: 'CRON_TOOL_MOVED',
                         message: isCallableInRunCode(ctx, 'cron_read')
-                            ? 'Use self_reminder for task follow-up. Search for cron_create, cron_read, cron_update or cron_delete with tool_search, then call the chosen tool inside run_code, e.g. await tools.cron_read(args).'
-                            : 'Use self_reminder for task follow-up; discover Cron CRUD through tool_search and execute through mcp_invoke.',
+                            ? 'Search for self_reminder, cron_create, cron_read, cron_update or cron_delete with tool_search, then call the chosen tool inside run_code, e.g. await tools.cron_read(args).'
+                            : 'Search for self_reminder, cron_create, cron_read, cron_update or cron_delete with tool_search, then call mcp_invoke.',
                     },
                 });
                 return markToolRejection({ tool_name: 'mavis', text, content: [{ type: 'text', text }], isError: true }, 'validation');

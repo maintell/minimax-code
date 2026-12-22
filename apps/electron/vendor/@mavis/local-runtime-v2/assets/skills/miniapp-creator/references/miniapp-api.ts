@@ -600,9 +600,10 @@ export interface MiniAppAgentClient {
 }
 
 /**
- * Always present. Read-only access to the user's conversations (the Desktop chat list).
- * Every method needs `permissions.session: ["read"]`, except that this Mini App's own sessions (those
- * `agent.create` / `agent.run` made) are readable under `permissions.agent: ["run"]` alone. When
+ * Always present. Access to the user's conversations (the Desktop chat list).
+ * Every reading method needs `permissions.session: ["read"]`, except that this Mini App's own sessions (those
+ * `agent.create` / `agent.run` made) are readable under `permissions.agent: ["run"]` alone; `run`
+ * needs `permissions.session: ["run"]`. When
  * undecided, calls wait while the Mini App has an open page or reject `APPROVAL_REQUIRED`. While
  * `session:read` is denied, calls on other sessions fail with `PERMISSION_DENIED` and running
  * observers end. Check `context.capabilities?.has('session.list')` on Hosts that may predate it.
@@ -633,7 +634,57 @@ export interface MiniAppSessionClient {
       readonly signal?: AbortSignal;
     },
   ): Promise<void>;
+  /**
+   * Send `text` as the next turn of one of the user's conversations, which the user watches in
+   * that chat. Needs `permissions.session: ["run"]` (independent of `session.read` and
+   * `agent.run`; without it this rejects `NOT_PERMITTED` before anything is sent); check
+   * `context.capabilities?.has('session.run')` on Hosts that may predate it. Shares
+   * `agentConcurrency` slots, the wait queue and the per-minute start limit with `agent.run`;
+   * `whenBusy` and `BUSY` reasons work as there. Aborting `signal` withdraws a queued text
+   * (`REQUEST_CANCELLED`) or aborts a turn started by this call (`status:
+   * 'aborted'`); a steered text cannot be withdrawn (`AGENT_OUTCOME_UNKNOWN`). When this process
+   * stops or is replaced, a turn that already started keeps running in the user's conversation.
+   */
+  run(
+    input: MiniAppSessionRunInput,
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly onEvent?: (event: MiniAppSessionRunEvent) => void;
+    },
+  ): Promise<MiniAppSessionRunResult>;
 }
+
+/**
+ * `session.run` input. The turn uses the conversation's own Agent, model and project directory,
+ * so `model` and `agent` are refused with `INVALID_ARGUMENTS`.
+ */
+export interface MiniAppSessionRunInput {
+  /** Plain text, at most 100,000 UTF-16 code units. */
+  readonly text: string;
+  /**
+   * Required on Node: a conversation from `session.list()` (visible, not archived, not a Mini
+   * App's own session); anything else is `SESSION_NOT_FOUND`. A page passes its chat's id.
+   */
+  readonly sessionId: string;
+  readonly whenBusy?: MiniAppAgentWhenBusy;
+}
+
+/**
+ * Progress of one `session.run`: the run events without asks. The conversation's approvals and
+ * questionnaires stay with the user in the Host chat. `turn.started.model` is absent when the Host
+ * could not read the conversation's model. Ignore unknown `type` values.
+ */
+export type MiniAppSessionRunEvent =
+  | MiniAppAgentRunEventOf<'run.queued' | 'message.pending' | 'message.steered'>
+  | (Omit<MiniAppAgentRunEventOf<'turn.started'>, 'model'> & {
+      readonly model?: MiniAppAgentModelSelection;
+    })
+  | MiniAppAgentRunEventOf<
+      'text.delta' | 'message.committed' | 'tool.started' | 'tool.finished' | 'turn.finished'
+    >;
+
+/** `agent.run`'s result without `pendingQuestion`: questionnaires are answered in the Host chat. */
+export type MiniAppSessionRunResult = Omit<MiniAppAgentRunResult, 'pendingQuestion'>;
 
 export interface MiniAppLifecycle {
   dispose(): void | Promise<void>;
@@ -648,7 +699,7 @@ export interface MiniAppContext {
   readonly logger: MiniAppLogger;
   /**
    * Synchronous probe of the methods this Host offers **on the Node side**, named by API path
-   * (`agent.run`, `agent.list`, `session.list`, `session.get`, `session.observe`,
+   * (`agent.run`, `agent.list`, `session.list`, `session.get`, `session.observe`, `session.run`,
    * `connector.call`, `connector.list`, `tool.call`, `tool.list`, `tool.request`). A
    * page-only method is false here. A few Host-wide names remain until the deprecated aliases go:
    * `agent.agents`, `agent.observe`, `agent.sessions`, `agent.session`, `hostConnector`, `tool`.
@@ -685,6 +736,7 @@ export interface MiniAppContext {
   /**
    * Always present, as on the page. Reading conversations other than this Mini App's own needs
    * `permissions.session: ["read"]`. Own sessions can also use `permissions.agent: ["run"]`.
+   * `run` needs `permissions.session: ["run"]`.
    */
   readonly session: MiniAppSessionClient;
 }

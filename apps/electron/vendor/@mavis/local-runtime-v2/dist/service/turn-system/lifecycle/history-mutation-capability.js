@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { canonicalActiveHistoryRevision, inspectCanonicalHistorySequence, createSideChatModeMessage, isSideChatModeMessage, } from '../../session-system/index.js';
+import { canonicalActiveHistoryRevision, inspectCanonicalHistorySequence, createSideChatModeMessage, } from '../../session-system/index.js';
 import { forgetToolSearchAnnouncements } from '@mavis/agent-tools/mcp-disclosure';
 import { forgetSkillCatalogAnnouncements } from '@mavis/agent-tools/skill-catalog-window';
 import { BACKGROUND_CADENCE_REMINDER_CUSTOM_TYPE, createHiddenContextBoundaryRecord, historyMutationErrorOf, HistoryMutationError, isRecallPointersMessage, isStateDeltaMessage, WAKE_LINE_CUSTOM_TYPE, withoutSourceBackgroundReminders, } from '@mavis/harness';
@@ -42,7 +42,7 @@ async function prepareSideChat(options, input) {
     });
     const mode = createSideChatModeMessage(0);
     const active = [
-        ...frozen.active.filter(({ message }) => !isSideChatModeMessage(message)),
+        ...frozen.active,
         boundary,
         createHiddenContextBoundaryRecord(`sidechat:${input.target.sessionId}`, {
             kind: mode.customType,
@@ -113,9 +113,13 @@ async function selectForkPrefix(options, input) {
     const inclusiveBoundary = input.throughMessageId ?? input.throughAssistantMessageId;
     const boundary = inclusiveBoundary ?? input.beforeUserMessageId;
     const source = await readBoundarySource(options, input.sourceSessionId, boundary, input.beforeUserMessageId);
-    const located = findBoundaryArtifact(source, boundary, Boolean(input.throughMessageId));
-    if (!located)
-        boundaryNotFound(boundary);
+    const located = input.targetGeneration !== undefined
+        ? findGenerationArtifact(source, input.targetGeneration)
+        : findBoundaryArtifact(source, boundary, true);
+    if (!located) {
+        boundaryNotFound(boundary ??
+            (input.targetGeneration !== undefined ? `generation:${input.targetGeneration}` : undefined));
+    }
     const sourceArtifact = await loadArtifact(options, input.sourceSessionId, source, located);
     const index = boundary
         ? sourceArtifact.records.findIndex((envelope) => envelope.message_id === boundary)
@@ -536,6 +540,12 @@ function sameDisplayOnlyBoundary(left, right) {
 }
 function sameStringArray(left, right) {
     return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+function findGenerationArtifact(source, generation) {
+    if (generation === source.activeGeneration)
+        return { generation };
+    const snapshot = source.snapshots.find((entry) => entry.generation === generation);
+    return snapshot ? { generation: snapshot.generation, snapshot } : undefined;
 }
 /** Locates the generation holding a message by record entries, without loading any snapshot. */
 function findBoundaryArtifact(source, boundary, preferLatest = false) {

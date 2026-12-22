@@ -22,6 +22,7 @@ export * from './console-diagnostic-sanitizer.js';
 export * from './dom-serializer.js';
 export * from './element-map-manager.js';
 export * from './operation-timeout.js';
+export { browserScreenshotArtifact, screenshotTimeoutError } from './browser-action-artifacts.js';
 export * from './program/host-results.js';
 export { BrowserSnapshotSupport, } from './browser-snapshot.js';
 export { cdp, describeCdpException, evaluate, asNumber, asString, byteLength, delay, isRecord, stringArray, } from './browser-state.js';

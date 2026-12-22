@@ -1,10 +1,11 @@
 import { CONTEXT_USAGE_PROMPT_KINDS, } from '../preparation/contracts.js';
+import { applyProcessLocalToolResultPolicy } from '../runner/policy/process-local-tool-result-policy.js';
 import { isLightweightRootSession } from '../preparation/session-read.js';
 import { readPromptOverrideTurnFacts } from '../preparation/prompt-override-turn-fields.js';
 import { RESUMED_TASKS_REMINDER_TAG } from '../history/background/resumed-task-reminder.js';
 import { hasTrackedStaticWindow, isStaticWindowLockedWithDifferentPtc, } from './model-hooks/static-first-user-message.js';
 import { isCompleteSystemReminderBlock } from './model-hooks/system-reminder-tags.js';
-import { readPtcTurnReminder } from './ptc/catalog.js';
+import { isNativeTaskOutputTool, readPtcChildTools, readPtcTurnReminder } from './ptc/catalog.js';
 /** @internal Exported for the provider-context regression test. */
 export const LIGHTWEIGHT_SYSTEM_PROMPT = [
     'You are MiniMax Code in lightweight mode, optimized for conversation and general knowledge questions.',
@@ -15,8 +16,52 @@ export const LIGHTWEIGHT_SYSTEM_PROMPT = [
 ].join('\n');
 export const LIGHTWEIGHT_TOOL_CALL_FALLBACK = 'This request needs tools, which are unavailable in lightweight mode. Start a new standard Session with `mcode --mode standard`; standard is also the default when `--mode` is omitted.';
 export { isLightweightRootSession };
-export function resolveProviderContextMode(session, context, operation = 'turn') {
-    if (operation === 'compaction' || !isLightweightRootSession(session))
+function validateRoutedTurnTools(tools) {
+    return tools.reduce((catalog, tool) => {
+        if (catalog.some((candidate) => candidate.def.name === tool.def.name)) {
+            throw new Error(`Duplicate tool name '${tool.def.name}' after v2 tool routing.`);
+        }
+        return [...catalog, tool];
+    }, []);
+}
+function admitRequestTools(assemblyTools, policy = {}, agentShell) {
+    const cliProductPolicy = policy.cliProductPolicy === true;
+    const admittedTools = applyProcessLocalToolResultPolicy(validateRoutedTurnTools(assemblyTools), cliProductPolicy);
+    const rawPtcTools = readPtcChildTools(assemblyTools);
+    const ptcTools = rawPtcTools
+        ? applyProcessLocalToolResultPolicy(rawPtcTools, cliProductPolicy)
+        : undefined;
+    const canConsumeNativeTaskOutput = (ptcTools ?? admittedTools).some(isNativeTaskOutputTool);
+    const prepareBashTools = policy.prepareBashTools ?? ((tools) => tools);
+    const standardTools = prepareBashTools(admittedTools, canConsumeNativeTaskOutput, policy.nativeDelete?.() === true, agentShell);
+    return {
+        admittedTools,
+        ptcTools,
+        canConsumeNativeTaskOutput,
+        standardTools,
+    };
+}
+/**
+ * Shared stateless request prefix builder for both Turn execution (including
+ * automatic before-LLM compaction) and standalone manual `/compact`, keeping
+ * system prompt, admitted tools, Bash capabilities and lightweight-mode gating
+ * byte-identical across both paths.
+ */
+export function prepareRequestProviderContext(input) {
+    const admitted = admitRequestTools(input.assembly.tools, input.policy, input.preparation.agentShell);
+    const baseSystemPrompt = readPreparedSystemPrompt(input.preparation.agentConfig);
+    const providerContext = resolveProviderContextMode(input.session, {
+        ...sentSystemPrompt(input.preparation.agentConfig, input.assembly.systemPromptPrefix, baseSystemPrompt),
+        tools: admitted.standardTools,
+    });
+    return {
+        ...admitted,
+        providerContext,
+    };
+}
+/** @internal Exported for focused tests. */
+export function resolveProviderContextMode(session, context) {
+    if (!isLightweightRootSession(session))
         return context;
     return {
         systemPrompt: LIGHTWEIGHT_SYSTEM_PROMPT,
@@ -34,6 +79,7 @@ export function renderAgentRuntimeReminders(reminders) {
     })
         .join('\n\n');
 }
+/** @internal Exported for focused tests. */
 export function readPreparedSystemPrompt(agentConfig) {
     const value = agentConfig.system_prompt;
     if (typeof value !== 'string') {
@@ -63,7 +109,7 @@ export function readPreparedContextUsagePromptRanges(agentConfig, systemPromptPr
  * extension prompts, unless the development override turned them off for the
  * Turn, then the prepared system prompt.
  */
-export function sentSystemPrompt(agentConfig, systemPromptPrefix, baseSystemPrompt) {
+function sentSystemPrompt(agentConfig, systemPromptPrefix, baseSystemPrompt) {
     const off = readPromptOverrideTurnFacts(agentConfig).extensionPromptsOff;
     const prefix = off ? '' : systemPromptPrefix;
     const ranges = readPreparedContextUsagePromptRanges(agentConfig, prefix, baseSystemPrompt);

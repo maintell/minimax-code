@@ -253,7 +253,7 @@ function buildTestRequest(target) {
  */
 function geminiProbeThinkingConfig(target) {
     const thinking = resolveModelThinkingProtocol(target.api, target.effort, target.modelId);
-    if (!thinking)
+    if (!thinking || thinking.providerDefault)
         return undefined;
     const enabled = thinking.enabled !== false;
     const model = {

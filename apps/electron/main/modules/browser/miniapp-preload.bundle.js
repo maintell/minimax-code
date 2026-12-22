@@ -14,6 +14,13 @@ var pendingMessages = [];
 var inFlightMessage = null;
 var drainPromise = null;
 var retryTimer = null;
+var drainWaiters = [];
+function flushDrainWaiters() {
+  if (pendingMessages.length > 0 || drainPromise || retryTimer) return;
+  while (drainWaiters.length > 0) {
+    drainWaiters.shift()?.();
+  }
+}
 function scheduleRetry() {
   if (retryTimer) return;
   retryTimer = setTimeout(() => {
@@ -47,6 +54,7 @@ function drainPendingMessages() {
     }
   })().finally(() => {
     drainPromise = null;
+    flushDrainWaiters();
   });
   return drainPromise;
 }
@@ -67,6 +75,18 @@ import_electron.contextBridge.exposeInIsolatedWorld(EMBEDDED_COMMENT_WORLD_ID, E
       pendingMessages.push({ envelope, resolve });
       void drainPendingMessages();
     });
+  },
+  /**
+   * Resolves once every queued comment event has finished delivering to Main,
+   * including one waiting out a retryable backpressure gap. Main awaits this
+   * before turning comment mode off so a comment the user already saved is
+   * never rejected for arriving after the mode changed.
+   */
+  whenCommentQueueIdle() {
+    if (pendingMessages.length === 0 && !drainPromise && !retryTimer) return Promise.resolve();
+    return new Promise((resolve) => {
+      drainWaiters.push(() => resolve());
+    });
   }
 });
 import_electron.contextBridge.exposeInIsolatedWorld(
@@ -78,10 +98,13 @@ import_electron.contextBridge.exposeInIsolatedWorld(
     }
   }
 );
+var STANDALONE_MODIFIER_KEYS = /* @__PURE__ */ new Set(["Control", "Meta", "Alt", "Shift", "AltGraph", "Fn"]);
 var pageWindow = globalThis;
 function reportUnhandledShortcutKey(event) {
   if (!event.isTrusted || event.repeat || event.isComposing) return;
-  if (!event.ctrlKey && !event.metaKey) return;
+  const fnKey = event.getModifierState("Fn");
+  if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && !fnKey) return;
+  if (STANDALONE_MODIFIER_KEYS.has(event.key)) return;
   const report = {
     key: event.key,
     code: event.code,
@@ -89,14 +112,15 @@ function reportUnhandledShortcutKey(event) {
     metaKey: event.metaKey,
     altKey: event.altKey,
     shiftKey: event.shiftKey,
-    altGraph: event.getModifierState("AltGraph")
+    altGraph: event.getModifierState("AltGraph"),
+    ...fnKey ? { fnKey: true } : {}
   };
   setTimeout(() => {
     if (event.defaultPrevented) return;
     import_electron.ipcRenderer.send(EMBEDDED_BROWSER_PAGE_SHORTCUT_KEY, report);
   }, 0);
 }
-pageWindow.addEventListener?.("keydown", reportUnhandledShortcutKey);
+pageWindow.addEventListener?.("keydown", reportUnhandledShortcutKey, true);
 
 // main/modules/browser/miniapp-preload.ts
 var import_electron4 = require("electron");
@@ -345,11 +369,8 @@ function parseMiniAppWindowResult(value) {
 // ../../packages/shared/dist/miniapp-permissions.js
 var MINIAPP_SWITCH_BY_CAPABILITY = Object.freeze({
   "agent.run": "agent:run",
-  "session.read": "session:read"
-});
-var MINIAPP_CAPABILITY_BY_GROUP = Object.freeze({
-  agent: "agent.run",
-  session: "session.read"
+  "session.read": "session:read",
+  "session.run": "session:run"
 });
 var MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS = Object.freeze({
   "session.run": "agent.run",
@@ -529,9 +550,11 @@ var MINIAPP_PAGE_CAPABILITIES = Object.freeze([
   "host.ui.getState",
   "host.ui.subscribe",
   "message.append",
+  "session.cancel",
   "session.get",
   "session.list",
   "session.observe",
+  "session.run",
   "speech.transcribe",
   "tool",
   "tool.request",
@@ -561,6 +584,7 @@ var MINIAPP_NODE_CAPABILITIES = Object.freeze([
   "session.get",
   "session.list",
   "session.observe",
+  "session.run",
   "tool",
   "tool.call",
   "tool.list",
@@ -874,6 +898,30 @@ function readMiniAppAgentSessionRequest(value) {
     return null;
   return value.sessionId === void 0 ? {} : readMiniAppAgentOpenRequest(value);
 }
+function readMiniAppSessionRunRequest(value) {
+  if (!value || typeof value !== "object")
+    return null;
+  const input = value;
+  if (input.model !== void 0 || input.agent !== void 0)
+    return null;
+  const { text, sessionId, requestId, whenBusy } = input;
+  const observe = readMiniAppAgentObserveFlag(input.observe);
+  if (typeof text !== "string" || text.length > MINIAPP_AGENT_MAX_TEXT_LENGTH)
+    return null;
+  if (!isMiniAppAgentRequestId(requestId) || observe === null)
+    return null;
+  if (!isOptionalNonEmptyString(sessionId))
+    return null;
+  if (whenBusy !== void 0 && !isMiniAppAgentWhenBusy(whenBusy))
+    return null;
+  return {
+    requestId,
+    text,
+    ...sessionId !== void 0 ? { sessionId } : {},
+    ...whenBusy !== void 0 ? { whenBusy } : {},
+    observe
+  };
+}
 var MINIAPP_AGENT_MAX_SESSIONS = 100;
 function isMiniAppAgentSessionStatus(value) {
   return value === "idle" || value === "running" || value === "error" || value === "aborted";
@@ -1018,30 +1066,36 @@ function readRunOutcome(input) {
   };
 }
 function readMiniAppAgentRunEvent(value) {
-  return readAgentStreamEvent(value, false);
+  return readAgentStreamEvent(value, "run");
+}
+function readMiniAppSessionRunEvent(value) {
+  return readAgentStreamEvent(value, "session-run");
 }
 function readMiniAppAgentObservedEvent(value) {
-  return readAgentStreamEvent(value, true);
+  return readAgentStreamEvent(value, "observed");
 }
-function readAgentStreamEvent(value, observed) {
+function readAgentStreamEvent(value, kind) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return null;
   const input = value;
+  const observed = kind === "observed";
   if (input.type === "run.queued")
     return observed ? null : readRunQueuedEvent(input);
   const { sessionId } = input;
   if (!isNonEmptyString(sessionId))
     return null;
   if (input.type === "question.requested") {
-    return observed ? null : readQuestionRequestedEvent(sessionId, input);
+    return kind === "run" ? readQuestionRequestedEvent(sessionId, input) : null;
   }
   if (input.type === "permission.requested") {
-    return observed ? null : readPermissionRequestedEvent(sessionId, input);
+    return kind === "run" ? readPermissionRequestedEvent(sessionId, input) : null;
   }
   const { turnId, title } = input;
   if (!isNonEmptyString(turnId))
     return null;
   if (observed && title !== void 0 && typeof title !== "string")
+    return null;
+  if (kind === "session-run" && title !== void 0)
     return null;
   const titled = observed && typeof title === "string" ? { title } : {};
   switch (input.type) {
@@ -1049,7 +1103,7 @@ function readAgentStreamEvent(value, observed) {
       const model = readMiniAppAgentModelSelection(input.model);
       if (model)
         return { type: "turn.started", sessionId, turnId, model, ...titled };
-      return observed && input.model === void 0 ? { type: "turn.started", sessionId, turnId, ...titled } : null;
+      return kind !== "run" && input.model === void 0 ? { type: "turn.started", sessionId, turnId, ...titled } : null;
     }
     case "text.delta":
       return typeof input.text === "string" ? { type: "text.delta", sessionId, turnId, text: input.text } : null;
@@ -1119,6 +1173,14 @@ function parseMiniAppAgentRunResult(value) {
     }
   }
   return { ok: false, code: "result_unknown" };
+}
+function parseMiniAppSessionRunResult(value) {
+  const response = parseMiniAppAgentRunResult(value);
+  if (!response.ok)
+    return response;
+  if (response.result.pendingQuestion !== void 0)
+    return { ok: false, code: "result_unknown" };
+  return response;
 }
 function parseMiniAppAgentReplyResult(value) {
   if (value && typeof value === "object") {
@@ -1463,6 +1525,7 @@ function createMiniAppHostAPI(environment) {
 // main/modules/browser/miniapp-preload.ts
 var MINIAPP_COMPOSER_APPEND = "miniapp:composer-append";
 var MINIAPP_AGENT_RUN = "miniapp:agent-run";
+var MINIAPP_SESSION_RUN = "miniapp:session-run";
 var MINIAPP_AGENT_CANCEL = "miniapp:agent-cancel";
 var MINIAPP_DEPRECATED_API = "miniapp:deprecated-api";
 var MINIAPP_AGENT_EVENT = "miniapp:agent-event";
@@ -1645,19 +1708,19 @@ function warnDeprecatedGlobal(id) {
   } catch {
   }
 }
-async function invokeAgentTurn(channel, requestId, payload, options) {
+async function invokeAgentTurn(turn, requestId, payload, options) {
   if (inFlightAgentRequests.has(requestId)) throw agentFailureError("busy");
   const onEvent = typeof options?.onEvent === "function" ? options.onEvent : void 0;
   inFlightAgentRequests.add(requestId);
   const observe = onEvent !== void 0;
-  const invoke2 = () => import_electron4.ipcRenderer.invoke(channel, { requestId, ...payload, observe });
+  const invoke2 = () => import_electron4.ipcRenderer.invoke(turn.channel, { requestId, ...payload, observe });
   let response;
   try {
     if (onEvent) {
       response = await followAgentStream({
         requestId,
         onEvent,
-        read: readMiniAppAgentRunEvent,
+        read: turn.read,
         invoke: invoke2,
         // The turn may already have been submitted; never retry implicitly.
         lost: "result_unknown"
@@ -1672,9 +1735,44 @@ async function invokeAgentTurn(channel, requestId, payload, options) {
   } finally {
     inFlightAgentRequests.delete(requestId);
   }
-  const result = parseMiniAppAgentRunResult(response);
+  const result = turn.parse(response);
   if (!result.ok) throw agentFailureError(result);
   return result.result;
+}
+var AGENT_TURN = {
+  read: readMiniAppAgentRunEvent,
+  parse: parseMiniAppAgentRunResult
+};
+function cancelAgentRequest(requestId) {
+  if (!inFlightAgentRequests.has(requestId)) return;
+  import_electron4.ipcRenderer.send(MINIAPP_AGENT_CANCEL, { requestId });
+}
+async function runSession(input, options) {
+  const fields = input && typeof input === "object" ? input : {};
+  const request = readMiniAppSessionRunRequest({
+    text: fields.text,
+    sessionId: fields.sessionId,
+    whenBusy: fields.whenBusy,
+    model: fields.model,
+    agent: fields.agent,
+    requestId: fields.requestId ?? `${agentRequestPrefix}-${++agentRequestSequence}`
+  });
+  if (!request) throw agentFailureError("invalid_request");
+  const { requestId, text, sessionId, whenBusy } = request;
+  return invokeAgentTurn(
+    {
+      channel: MINIAPP_SESSION_RUN,
+      read: readMiniAppSessionRunEvent,
+      parse: parseMiniAppSessionRunResult
+    },
+    requestId,
+    {
+      text,
+      ...sessionId !== void 0 ? { sessionId } : {},
+      ...whenBusy !== void 0 ? { whenBusy } : {}
+    },
+    options
+  );
 }
 function agentFailureError(failure3) {
   const { code, reason, retryable } = typeof failure3 === "string" ? { code: failure3 } : failure3;
@@ -1741,7 +1839,7 @@ if (process.isMainFrame) {
         if (!request) throw agentFailureError("invalid_request");
         const { requestId, text, sessionId, model, agent, whenBusy } = request;
         return invokeAgentTurn(
-          MINIAPP_AGENT_RUN,
+          { channel: MINIAPP_AGENT_RUN, ...AGENT_TURN },
           requestId,
           {
             text,
@@ -1753,11 +1851,7 @@ if (process.isMainFrame) {
           options
         );
       },
-      // AbortSignal cannot cross contextBridge, so cancellation is an explicit id-based call.
-      cancel(requestId) {
-        if (!inFlightAgentRequests.has(requestId)) return;
-        import_electron4.ipcRenderer.send(MINIAPP_AGENT_CANCEL, { requestId });
-      },
+      cancel: cancelAgentRequest,
       async reply(input) {
         const request = readMiniAppAgentReplyRequest(input);
         if (!request) throw agentFailureError("invalid_request");
@@ -1781,7 +1875,7 @@ if (process.isMainFrame) {
         if (!request) throw agentFailureError("invalid_request");
         const { requestId, sessionId, questionId, answers, model } = request;
         return invokeAgentTurn(
-          MINIAPP_AGENT_ANSWER,
+          { channel: MINIAPP_AGENT_ANSWER, ...AGENT_TURN },
           requestId,
           { sessionId, questionId, answers, ...model ? { model } : {} },
           options
@@ -1824,7 +1918,9 @@ if (process.isMainFrame) {
     session: {
       list: listAgentSessions,
       get: getAgentSession,
-      observe: observeAgent
+      observe: observeAgent,
+      run: runSession,
+      cancel: cancelAgentRequest
     },
     // Only `request`: listing and calling tools is Node `context.tool`.
     tool: {

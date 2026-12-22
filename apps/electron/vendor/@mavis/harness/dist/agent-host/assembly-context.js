@@ -58,19 +58,19 @@ export class AgentHostAssemblyContextValidationError extends Error {
 }
 export function createSecretFreeTurnAssemblyContext(scope) {
     const { input, canonicalUserInput } = scope;
-    const context = createSecretFreeModelContextAssemblyContext({
+    const sideChat = isSideChatSession(scope.session);
+    const { plan: _modelPlan, ...context } = createSecretFreeModelContextAssemblyContext({
         sessionId: input.lease.sessionId,
         turnId: input.lease.turnId,
         session: scope.session,
         agent: scope.agent,
         preparation: scope.preparation,
         history: scope.history,
+        ...(scope.plan ? { plan: scope.plan } : {}),
+        ...(scope.promptRead ? { promptRead: scope.promptRead } : {}),
     });
+    void _modelPlan;
     const turnIntent = projectTurnIntent(input.request.provenance);
-    // The session record is the source of truth: a promoted SideChat keeps the
-    // sidechat_mode marker in its history but becomes visible. Same rule as
-    // isConversationMutationEligibleSession.
-    const sideChat = Boolean(scope.session.sideChatOrigin) && scope.session.visibility === 'hidden';
     const outputSchema = input.request.outputContract?.type === 'json_schema'
         ? input.request.outputContract.schema
         : undefined;
@@ -94,17 +94,28 @@ export function createSecretFreeTurnAssemblyContext(scope) {
             : {}),
         ...(turnIntent ? { turnIntent } : {}),
         ...(scope.plan ? { plan: scope.plan } : {}),
-        ...(scope.promptRead ? { promptRead: scope.promptRead } : {}),
     };
+}
+/**
+ * The session record is the source of truth: a promoted SideChat keeps the
+ * sidechat_mode marker in its history but becomes visible. Same rule as
+ * isConversationMutationEligibleSession.
+ */
+function isSideChatSession(session) {
+    return Boolean(session.sideChatOrigin) && session.visibility === 'hidden';
 }
 export function createSecretFreeModelContextAssemblyContext(scope) {
     const { sessionId, turnId, session, agent, preparation, history } = scope;
     const model = projectResolvedModel(preparation);
+    const sideChat = isSideChatSession(session);
+    const plan = scope.plan ?? (session.interactionMode === 'plan' ? { active: true } : undefined);
+    const promptRead = scope.promptRead ?? preparation.promptRead;
     return {
         sessionId,
         turnId,
         agentName: agent.agentName,
         workspaceDir: session.workspaceDir,
+        nextStepSessionEligible: isNextStepSession(session, sideChat),
         agentConfig: {
             ...projectAllowedFields(preparation.agentConfig, AGENT_CONFIG_ALLOWLIST),
             model,
@@ -115,6 +126,8 @@ export function createSecretFreeModelContextAssemblyContext(scope) {
         },
         model,
         history,
+        ...(plan ? { plan } : {}),
+        ...(promptRead ? { promptRead } : {}),
         ...(session.miniAppOrigin
             ? { sessionOrigin: { miniApp: { pluginId: session.miniAppOrigin.pluginId } } }
             : {}),

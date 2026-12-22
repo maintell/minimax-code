@@ -2,11 +2,29 @@
  * Reads of the Goal request ledger: the accounting projection published on a
  * Goal and the per-Turn wrap-up count that the request barrier checks.
  */
-import { and, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { localRuntimeV2GoalRequests as requests } from '../../../infra/db/schema/goal.js';
 import { goalTokenChargesIncomplete } from './token-charges.js';
 /** Rows that occupy work budget: everything except a voided or discarded request. */
 const OCCUPYING_PHASES = ['reserved', 'dispatching', 'settled', 'unresolved'];
+/**
+ * Extract single-turn prompt occupancy (`input + cacheRead + cacheWrite`) from
+ * the last physical attempt that reported prompt tokens, never summing across
+ * retries.
+ */
+export function extractLastAttemptPromptTokens(attempts) {
+    for (let index = attempts.length - 1; index >= 0; index -= 1) {
+        const usage = attempts[index]?.usage;
+        if (!usage)
+            continue;
+        const promptTokens = Math.max(0, Math.trunc(Number(usage.input) || 0)) +
+            Math.max(0, Math.trunc(Number(usage.cacheRead) || 0)) +
+            Math.max(0, Math.trunc(Number(usage.cacheWrite) || 0));
+        if (Number.isFinite(promptTokens) && promptTokens > 0)
+            return promptTokens;
+    }
+    return undefined;
+}
 /** The accounting projection of one Goal, from the ledger and its frozen legacy turns. */
 export function readGoalRequestAccounting(db, goalId, legacyTurns) {
     const rows = db
@@ -70,5 +88,49 @@ export function listGoalRequestTurnIds(db, goalId) {
         .where(eq(requests.goalId, goalId))
         .all()
         .map((row) => row.turnId);
+}
+/**
+ * Durable fallback for single-turn prompt fill (`input + cacheRead + cacheWrite`)
+ * after a restart. Ledger token columns sum physical retries (`attempts > 1`)
+ * for billing, so only single-attempt rows (`attempts <= 1`) represent an exact
+ * single-request prompt window occupancy.
+ */
+export function readLatestGoalPromptTokens(db, goalId) {
+    const latest = db
+        .select({
+        turnId: requests.turnId,
+        attempts: requests.attempts,
+        inputTokens: requests.inputTokens,
+        cacheReadTokens: requests.cacheReadTokens,
+        cacheWriteTokens: requests.cacheWriteTokens,
+    })
+        .from(requests)
+        .where(and(eq(requests.goalId, goalId), eq(requests.phase, 'settled')))
+        .orderBy(desc(requests.updatedAtMs), desc(requests.createdAtMs), desc(requests.requestId))
+        .limit(1)
+        .get();
+    if (!latest)
+        return undefined;
+    const target = Number(latest.attempts ?? 1) <= 1
+        ? latest
+        : db
+            .select({
+            turnId: requests.turnId,
+            attempts: requests.attempts,
+            inputTokens: requests.inputTokens,
+            cacheReadTokens: requests.cacheReadTokens,
+            cacheWriteTokens: requests.cacheWriteTokens,
+        })
+            .from(requests)
+            .where(and(eq(requests.goalId, goalId), eq(requests.turnId, latest.turnId), eq(requests.phase, 'settled'), sql `${requests.attempts} <= 1`))
+            .orderBy(desc(requests.updatedAtMs), desc(requests.createdAtMs), desc(requests.requestId))
+            .limit(1)
+            .get();
+    if (!target)
+        return undefined;
+    const total = Number(target.inputTokens ?? 0) +
+        Number(target.cacheReadTokens ?? 0) +
+        Number(target.cacheWriteTokens ?? 0);
+    return Number.isFinite(total) && total > 0 ? total : undefined;
 }
 //# sourceMappingURL=request-projection.js.map

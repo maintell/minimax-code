@@ -5,18 +5,34 @@ import { LOCALE } from "../config/env.js";
 import { getEmbeddedBrowserManager, subscribeManagedMiniAppAttention } from "../modules/browser/embedded-browser-manager.js";
 import { requestUtilityMiniApp, submitUtilityMiniAppPermissions } from "../modules/local-runtime/utility";
 import { getDesktopConfig } from "./storage.ipc.js";
+function sameTarget(a, b) {
+    return (a !== null &&
+        a.pluginId === b.pluginId &&
+        a.anchorKey === b.anchorKey &&
+        (a.runId ?? '') === (b.runId ?? ''));
+}
 /**
  * `window.miniAppPopoutChecklistAPI` in a pop-out window's host document. The Mini App is the
  * one that window shows, resolved from the sender; nothing in the message names it. Every
  * failure answers `null`: the host document then shows nothing (read) or its own error (submit).
  */
 export function setupMiniAppPopoutChecklistIPC() {
-    const resolve = (event) => getEmbeddedBrowserManager().miniAppOfPopoutHost(event.sender, event.senderFrame);
+    const resolve = (event) => {
+        const manager = getEmbeddedBrowserManager();
+        const target = manager.miniAppOfPopoutHost(event.sender, event.senderFrame);
+        if (!target)
+            return null;
+        const runId = manager
+            .miniAppPopoutHosts(target.pluginId)
+            .find(({ host }) => host === event.sender)?.runId;
+        return runId === undefined ? target : { ...target, runId };
+    };
     ipcMain.handle(IPC_CHANNELS.MINIAPP_POPOUT_CHECKLIST_READ, async (event) => {
         const target = resolve(event);
         if (!target)
             return null;
-        return checklistState(target, () => requestUtilityMiniApp('permissions.list', target.pluginId));
+        const state = await checklistState(target, () => requestUtilityMiniApp('permissions.list', target.pluginId));
+        return sameTarget(resolve(event), target) ? state : null;
     });
     ipcMain.handle(IPC_CHANNELS.MINIAPP_POPOUT_CHECKLIST_SUBMIT, async (event, choices) => {
         const target = resolve(event);
@@ -25,13 +41,32 @@ export function setupMiniAppPopoutChecklistIPC() {
             : null;
         if (!target || !request)
             return null;
-        return checklistState(target, () => submitUtilityMiniAppPermissions(request));
+        const state = await checklistState(target, () => submitUtilityMiniAppPermissions(request));
+        if (!state)
+            return null;
+        const current = resolve(event);
+        if (sameTarget(current, target))
+            return state;
+        const active = current?.pluginId === target.pluginId ? current : target;
+        return {
+            ...state,
+            pluginName: active.pluginName,
+            anchorKey: active.anchorKey,
+            pending: [],
+        };
     });
+    const onOpen = (event, open) => {
+        if (typeof open !== 'boolean' || !resolve(event))
+            return;
+        getEmbeddedBrowserManager().setMiniAppPopoutChecklistOpen(event.sender, event.senderFrame, open);
+    };
+    ipcMain.on(IPC_CHANNELS.MINIAPP_POPOUT_CHECKLIST_OPEN, onOpen);
     const stopWatchingRuns = watchPopoutRuns();
     return () => {
         stopWatchingRuns();
         ipcMain.removeHandler(IPC_CHANNELS.MINIAPP_POPOUT_CHECKLIST_READ);
         ipcMain.removeHandler(IPC_CHANNELS.MINIAPP_POPOUT_CHECKLIST_SUBMIT);
+        ipcMain.removeListener(IPC_CHANNELS.MINIAPP_POPOUT_CHECKLIST_OPEN, onOpen);
     };
 }
 /**

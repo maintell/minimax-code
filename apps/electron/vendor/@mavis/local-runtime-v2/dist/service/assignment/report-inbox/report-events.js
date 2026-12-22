@@ -5,6 +5,7 @@
  */
 import { stoppedByRestart, } from '../../session-system/index.js';
 import { classifyFinishStepError } from '@mavis/shared/llm-error-classifier';
+import { deliveredArtifacts, } from '../contracts.js';
 import { checkedByBunny } from '../state/origin-routing.js';
 export function sameAssignment(current, expected) {
     return (current !== undefined &&
@@ -28,7 +29,16 @@ export function reportPayload(pending, signal, holdUntilMs) {
         ...(holdUntilMs === undefined ? {} : { holdUntilMs }),
     };
 }
-const REPORT_STATES = new Set(['completed', 'failed', 'stopped']);
+/**
+ * The round a reply review is for. One round's reply is one text, however its report is reached:
+ * the capture beside the chain and a leftover event's own deferral share one gateway review.
+ */
+export function roundKey(sessionId, turnId) {
+    return `${sessionId}:${turnId ?? ''}`;
+}
+export function isReportedRoundState(state) {
+    return state === 'completed' || state === 'failed' || state === 'stopped';
+}
 /** A report event's payload, or undefined for one this version cannot read. */
 function nonEmptyString(value) {
     return typeof value === 'string' && value ? value : undefined;
@@ -55,14 +65,13 @@ export function readReportPayload(payload) {
 function readReportCore(payload) {
     const { turnId, state, key, initiator, assignerSessionId } = payload;
     const known = typeof turnId === 'string' &&
-        typeof state === 'string' &&
-        REPORT_STATES.has(state) &&
+        isReportedRoundState(state) &&
         typeof key === 'string' &&
         (initiator === 'user' || initiator === 'assigner') &&
         typeof assignerSessionId === 'string';
     if (!known)
         return undefined;
-    return { turnId, state: state, key, initiator, assignerSessionId };
+    return { turnId, state, key, initiator, assignerSessionId };
 }
 /** A Turn's end: finished, failed or aborted. */
 export function isTerminalEvent(event) {
@@ -217,5 +226,30 @@ export function roundErrorKind(event) {
         ...(typeof errorCode === 'number' ? { statusCode: errorCode } : {}),
     });
     return reason === 'network' ? 'network' : undefined;
+}
+export async function isUserStartedRound(options, signal) {
+    if (!signal.turnId)
+        return false;
+    try {
+        return (await options.facts.startedByUser?.(signal.sessionId, signal.turnId)) === true;
+    }
+    catch (error) {
+        options.logger.warn({ error: error instanceof Error ? error.message : String(error), ...signal }, 'Assignment round source unreadable; reporting it as the assigner round');
+        return false;
+    }
+}
+export async function closeCompletedUserRound(options, pending) {
+    const { assignment, item } = pending;
+    if (item.initiator !== 'user' || item.state !== 'completed' || assignment.completion)
+        return pending;
+    const closed = await options.tasks.close(item.sessionId, {
+        state: 'completed',
+        by: 'user',
+        at: options.nowMs(),
+        reason: 'user_round',
+        summary: pending.summary,
+        ...(await deliveredArtifacts(options.assets, item.sessionId)),
+    });
+    return closed ? { ...pending, assignment: closed } : pending;
 }
 //# sourceMappingURL=report-events.js.map

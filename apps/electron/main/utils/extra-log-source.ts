@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import { resolveLocalRuntimeDataDir } from "../modules/local-runtime/data-dir";
 import { resolveLocalRuntimeV2DirectoryContract } from "../modules/local-runtime/v2-paths";
+import { mcodeBrowserHome } from "./mcode-browser-extension";
 /**
  * Per-file tail cap for external log files when running in plain-tail mode:
  * 20MB (files larger than this are truncated to the trailing 20MB).
@@ -25,6 +26,8 @@ export let RUNTIME_FALLBACK_TAIL_BYTES = 1 * 1024 * 1024;
  * 256 KiB 足够覆盖最近多次连接。
  */
 export let SHADOW_DESKTOP_HOST_LOG_TAIL_BYTES = 256 * 1024;
+/** mcode-browser 桥接自建日志（install/server/relay），单文件截尾部 256 KiB。 */
+export let MCODE_BROWSER_LOG_TAIL_BYTES = 256 * 1024;
 /**
  * Default error-level detector: matches lines whose very first token is
  * `ERROR` / `WARN` / `FATAL` followed by whitespace or end-of-line. Sources
@@ -47,6 +50,10 @@ const LOCAL_RUNTIME_ERROR_LEVEL_REGEX = /^\[\d{2}:\d{2}:\d{2}\.\d{3}\]\s+(?:ERRO
  */
 export function resolveRuntimeLogsDir() {
     return resolveLocalRuntimeV2DirectoryContract(resolveLocalRuntimeDataDir()).logs;
+}
+function resolveMcodeBrowserLogsDir() {
+    const p = process.platform === 'win32' ? path.win32 : path.posix;
+    return p.join(mcodeBrowserHome(), 'logs');
 }
 /**
  * File-name patterns produced by the local runtime and its sub-processes.
@@ -153,6 +160,12 @@ export function getExtraLogSources() {
             dir: path.join(contract.observability, 'cli', 'incidents'),
             match: (name) => name.endsWith('.json'),
             prefix: 'mavis-cli-incidents/',
+        },
+        {
+            dir: resolveMcodeBrowserLogsDir(),
+            match: (name) => name === 'install.log' || name === 'server.log' || name === 'relay.log',
+            prefix: 'mcode-browser/',
+            maxBytesPerFile: MCODE_BROWSER_LOG_TAIL_BYTES,
         },
         ...(process.platform === 'win32'
             ? [

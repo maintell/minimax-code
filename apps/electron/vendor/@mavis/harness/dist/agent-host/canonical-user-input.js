@@ -2,6 +2,7 @@ import { normalizeModelSelection } from './preparation/config/model-selection-in
 import { isInputSafetyDecision } from './runner/input-safety.js';
 import { parsePeerSessionOrigin } from './contracts.js';
 import { captureSemanticSnapshot } from './history/semantic-identity.js';
+import { normalizeGenUiInput, renderGenUiReminder } from './preparation/gen-ui-input.js';
 const USER_MESSAGE_ID_RE = /^msg-user-v1-[A-Za-z0-9_-]+$/u;
 /**
  * 投递来源是否由用户本人撰写。它决定 genuine user query text 与 AskUser 等待是否结束。
@@ -39,6 +40,7 @@ export class AgentHostUserInputValidationError extends TypeError {
 }
 const MESSAGE_FIELDS = [
     'computerUse',
+    'genUi',
     'text',
     'attachments',
     'origin',
@@ -419,12 +421,21 @@ function snapshotMessage(input) {
     const channelContext = snapshotChannelContext(input.channelContext);
     return {
         text: input.text,
+        ...snapshotGenUi(input.genUi),
         ...(computerUse ? { computerUse: structuredClone(computerUse) } : {}),
         ...(attachments ? { attachments } : {}),
         ...(origin ? { origin } : {}),
         ...(quotedMessage ? { quotedMessage } : {}),
         ...(channelContext ? { channelContext } : {}),
     };
+}
+function snapshotGenUi(value) {
+    if (value === undefined)
+        return {};
+    if (!isRecord(value))
+        throw new AgentHostUserInputValidationError('invalid-structure');
+    const genUi = normalizeGenUiInput(value);
+    return genUi ? { genUi } : {};
 }
 function snapshotAttachments(value) {
     if (value === undefined)
@@ -663,6 +674,8 @@ function renderMessage(message, source) {
             message.text,
         ].join('\n')
         : message.text;
-    return source === 'cron' ? `[System CronTask]\n${content}` : content;
+    const reminder = renderGenUiReminder(message.genUi);
+    const withReminder = reminder ? `${content}\n\n${reminder}` : content;
+    return source === 'cron' ? `[System CronTask]\n${withReminder}` : withReminder;
 }
 //# sourceMappingURL=canonical-user-input.js.map

@@ -40,23 +40,7 @@ export class SessionHandoffCloudClient {
                 turn_count: input.checkpoint.turnCount,
                 last_message_id: input.checkpoint.lastMessageId,
             },
-            session_spec: {
-                agent_name: input.sessionSpec.agentName,
-                ...(input.sessionSpec.title ? { title: input.sessionSpec.title } : {}),
-                ...(input.sessionSpec.model
-                    ? {
-                        model: {
-                            provider_id: input.sessionSpec.model.providerId,
-                            model_id: input.sessionSpec.model.modelId,
-                            // 真值判断会吞掉显式取值 —— variant 的语义由 handoffCloudModel
-                            // 决定,这里只负责如实转成线协议字段。
-                            ...(input.sessionSpec.model.variant !== undefined
-                                ? { variant: input.sessionSpec.model.variant }
-                                : {}),
-                        },
-                    }
-                    : {}),
-            },
+            session_spec: serializePrepareSessionSpec(input.sessionSpec),
             artifacts: input.artifacts.map((artifact) => ({
                 kind: ARTIFACT_KIND[artifact.kind],
                 sha256: artifact.sha256,
@@ -584,5 +568,27 @@ function cloudError(message, retryable = false, diagnostic = { reason: 'invalid_
 }
 function retryableHTTPStatus(status) {
     return status === 408 || status === 429 || status >= 500;
+}
+function serializePrepareSessionSpec(sessionSpec) {
+    return {
+        agent_name: sessionSpec.agentName,
+        ...(sessionSpec.title ? { title: sessionSpec.title } : {}),
+        ...(sessionSpec.model ? { model: serializePrepareModel(sessionSpec.model) } : {}),
+    };
+}
+function serializePrepareModel(model) {
+    return {
+        provider_id: model.providerId,
+        model_id: model.modelId,
+        ...(model.variant !== undefined ? { variant: model.variant } : {}),
+        ...(model.thinking ? { thinking: serializePrepareThinking(model.thinking) } : {}),
+    };
+}
+function serializePrepareThinking(thinking) {
+    return {
+        ...(thinking.effort !== undefined ? { effort: thinking.effort } : {}),
+        ...(thinking.offBehavior !== undefined ? { off_behavior: thinking.offBehavior } : {}),
+        ...(thinking.budgets ? { budgets: { ...thinking.budgets } } : {}),
+    };
 }
 //# sourceMappingURL=cloud-client.js.map

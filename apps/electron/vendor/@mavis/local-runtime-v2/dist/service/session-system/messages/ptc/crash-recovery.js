@@ -84,9 +84,55 @@ function warnSkippedHistoryRecovery(sessionId, error) {
         // Diagnostics must not affect startup recovery.
     }
 }
+const RECOVERY_TAIL_MESSAGE_LIMIT = 50;
+function extractRowTurnId(row) {
+    for (const candidate of [row.turnId, row.turn_id, row.meta?.turnId]) {
+        if (typeof candidate === 'string' && candidate.length > 0)
+            return candidate;
+    }
+    return undefined;
+}
+function collectCandidateRecoveryTurnIds(tail, terminalFacts) {
+    const turnIds = new Set();
+    for (const fact of terminalFacts) {
+        if (fact.turnId)
+            turnIds.add(fact.turnId);
+    }
+    for (const row of tail) {
+        const turnId = extractRowTurnId(row);
+        if (turnId)
+            turnIds.add(turnId);
+    }
+    return [...turnIds];
+}
+function mergeDistinctDisplayMessages(batches) {
+    const merged = new Map();
+    let fallbackIndex = 0;
+    for (const rows of batches) {
+        for (const row of rows) {
+            const key = typeof row.msg_id === 'string' && row.msg_id.length > 0
+                ? row.msg_id
+                : `__anon_${String((fallbackIndex += 1))}`;
+            if (!merged.has(key))
+                merged.set(key, row);
+        }
+    }
+    return [...merged.values()];
+}
+async function loadRecoveryDisplayMessages(messages, sessionId, terminalFacts) {
+    const tail = (await messages.list(sessionId, { limit: RECOVERY_TAIL_MESSAGE_LIMIT })).messages;
+    if (typeof messages.listTurn !== 'function')
+        return tail;
+    const listTurn = messages.listTurn.bind(messages);
+    const turnIds = collectCandidateRecoveryTurnIds(tail, terminalFacts);
+    if (turnIds.length === 0)
+        return tail;
+    const turnBatches = await Promise.all(turnIds.map((turnId) => listTurn(sessionId, turnId)));
+    return mergeDistinctDisplayMessages([...turnBatches, tail]);
+}
 async function recoverSessionPtcCrashState(options, input) {
-    const listed = await options.messages.list(input.sessionId);
-    const parents = findPtcParents(listed.messages);
+    const recoveryMessages = await loadRecoveryDisplayMessages(options.messages, input.sessionId, input.terminalFacts);
+    const parents = findPtcParents(recoveryMessages);
     if (parents.length === 0)
         return { outcome: 'no_ptc_parent' };
     const activeMessages = await readActiveMessagesForRecovery(options.history, input.sessionId);
@@ -99,12 +145,12 @@ async function recoverSessionPtcCrashState(options, input) {
     if (!matchedTurn)
         return { outcome: 'unmatched' };
     const { turnId, parentIds, completedAtMs } = resolveRecoveryCompletion(matchedTurn, input);
-    const detailsByParent = collectPtcDetails(listed.messages, parentIds);
+    const detailsByParent = collectPtcDetails(recoveryMessages, parentIds);
     if (pendingRound.abandoned) {
         const closedCards = await persistRecoveredDisplayFacts(options.messages, {
             sessionId: input.sessionId,
             turnId,
-            messages: listed.messages,
+            messages: recoveryMessages,
             parentIds,
             detailsByParent,
         });
@@ -125,7 +171,7 @@ async function recoverSessionPtcCrashState(options, input) {
         await persistRecoveredDisplayFacts(options.messages, {
             sessionId: input.sessionId,
             turnId,
-            messages: listed.messages,
+            messages: recoveryMessages,
             parentIds,
             detailsByParent,
         });

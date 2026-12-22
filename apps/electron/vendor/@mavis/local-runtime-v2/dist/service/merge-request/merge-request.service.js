@@ -54,6 +54,10 @@ export class MergeRequestService {
         const links = this.options.links.listActive([sessionId]);
         const repo = await this.resolveRepo(session.workspaceDir, force);
         const detailRefs = input.detailRefs ?? [];
+        if (force) {
+            for (const ref of detailRefs)
+                this.options.gateway.invalidateChanges?.(ref);
+        }
         const detailKeys = new Set(detailRefs.map(mergeRequestKey));
         const viewed = await this.viewable(detailRefs, links, repo);
         const request = panelRequest(links, repo, detailRefs, viewed);

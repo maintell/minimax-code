@@ -102,6 +102,7 @@ export function startLocalRuntimeUtilityServer(options) {
     let pendingRunawayGuardConfig = null;
     let pendingAccountHoldPolicy = null;
     let pendingPromptSuggestionPolicy = null;
+    let pendingGenUiPolicy = null;
     let pendingAdvisorPolicy = null;
     let pendingBunnyPolicy = null;
     let pendingToolResultCompactionConfig = null;
@@ -116,6 +117,7 @@ export function startLocalRuntimeUtilityServer(options) {
     let healthTimer = null;
     let streamCoordinator = null;
     const pendingPorts = new Map();
+    const pendingPeerPorts = [];
     const connections = new Map();
     const recentlyClosedConnections = new Map();
     function stopHealthReporting() {
@@ -246,6 +248,14 @@ export function startLocalRuntimeUtilityServer(options) {
             }
         }
         pendingPorts.clear();
+        for (const pending of pendingPeerPorts.splice(0)) {
+            try {
+                pending.port.close();
+            }
+            catch {
+                // Ignore: closing an unstarted peer port is best-effort.
+            }
+        }
         recentlyClosedConnections.clear();
         streamCoordinator?.clear();
         streamCoordinator = null;
@@ -356,6 +366,10 @@ export function startLocalRuntimeUtilityServer(options) {
                 surface.setPromptSuggestionPolicy(pendingPromptSuggestionPolicy);
                 pendingPromptSuggestionPolicy = null;
             }
+            if (pendingGenUiPolicy !== null) {
+                surface.setGenUiPolicy(pendingGenUiPolicy);
+                pendingGenUiPolicy = null;
+            }
             if (pendingAdvisorPolicy !== null) {
                 surface.setAdvisorPolicy(pendingAdvisorPolicy);
                 pendingAdvisorPolicy = null;
@@ -389,6 +403,20 @@ export function startLocalRuntimeUtilityServer(options) {
             pendingPorts.clear();
             for (const [connectionId, port] of queuedPorts)
                 wirePort(connectionId, port);
+            const queuedPeerPorts = pendingPeerPorts.splice(0);
+            for (const pending of queuedPeerPorts) {
+                if (options.onSshPeerPortConnect) {
+                    options.onSshPeerPortConnect(pending.message, pending.port);
+                }
+                else {
+                    try {
+                        pending.port.close();
+                    }
+                    catch {
+                        // No peer handler wired.
+                    }
+                }
+            }
             parentPort.postMessage({ type: 'runtime-ready' });
             surface.startDevReloadWatch?.();
             startHealthReporting();
@@ -569,6 +597,14 @@ export function startLocalRuntimeUtilityServer(options) {
                     pendingPromptSuggestionPolicy = message.policy;
                 }
                 return;
+            case 'runtime-gen-ui-policy':
+                if (surface && (phase === 'starting' || phase === 'ready')) {
+                    surface.setGenUiPolicy(message.policy);
+                }
+                else if (phase === 'idle' || phase === 'starting') {
+                    pendingGenUiPolicy = message.policy;
+                }
+                return;
             case 'runtime-advisor-policy':
                 // Same startup window as the prompt-suggestion policy above.
                 if (surface && (phase === 'starting' || phase === 'ready')) {
@@ -633,6 +669,39 @@ export function startLocalRuntimeUtilityServer(options) {
                     recentlyClosedConnections.delete(message.connectionId);
                     closeConnection(message.connectionId);
                     pendingPorts.set(message.connectionId, port);
+                }
+                return;
+            }
+            case 'runtime-ssh-peer-connect': {
+                const port = event.ports[0];
+                if (!port) {
+                    log(`runtime-ssh-peer-connect without a transferred port (${message.connectionId})`);
+                    return;
+                }
+                if (phase === 'draining' || phase === 'failed') {
+                    try {
+                        port.close();
+                    }
+                    catch {
+                        // Nothing to release beyond the port itself.
+                    }
+                    return;
+                }
+                if (phase === 'ready') {
+                    if (options.onSshPeerPortConnect) {
+                        options.onSshPeerPortConnect(message, port);
+                    }
+                    else {
+                        try {
+                            port.close();
+                        }
+                        catch {
+                            // No peer handler wired.
+                        }
+                    }
+                }
+                else {
+                    pendingPeerPorts.push({ message, port });
                 }
                 return;
             }

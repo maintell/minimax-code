@@ -248,6 +248,7 @@ const PLUGIN_SNAPSHOT_COMPONENTS = [
 const PTC_SURFACES = ['desktop', 'tui', 'other'];
 /** Who reads the PTC session-store metrics. */
 const PTC_STORE_CONSUMER = 'PTC owners, for run_code store adoption watch and store investigations';
+const PTC_INPUTS_CONSUMER = 'PTC owners, for run_code inputs adoption watch and syntax-error watch';
 /** Who reads the yield and interruption metrics of cloud-harness-server runs. */
 const CHS_CONSUMER = 'Grafana dashboard CHS / Harness v2 (uid chs-harness-core), for yields and interrupted tool calls across releases';
 /** Who reads every Bunny metric. */
@@ -263,6 +264,20 @@ const BUNNY_STEER_OUTCOMES = [
 ];
 /** Copies `ContextCompactionPhase` in harness compaction/host-contracts.ts. */
 const CONTEXT_COMPACTION_PHASES = ['initial', 'iteration', 'manual'];
+/**
+ * Label values of `compact_failure_total.error_code`: the lower snake_case form of
+ * `CompactionFailureCode` in harness agent-host/compaction/contracts.ts.
+ */
+export const COMPACTION_FAILURE_ERROR_CODES = [
+    'invalid_history',
+    'invalid_checkpoint',
+    'checkpoint_provider_failed',
+    'compaction_input_too_large',
+    'compaction_model_unavailable',
+    'post_admission_failed',
+    'compaction_aborted',
+    'unknown_error',
+];
 /**
  * `result` of `compaction_default_model_apply_total`: how a device's single chance to write the
  * Apollo-configured default compaction model ended. See the metric's help for each value.
@@ -417,6 +432,7 @@ export const NAMESPACE_METRIC_LABELS = [
     'cron',
     'memory',
     'bunny_task',
+    'website',
     'other',
 ];
 /** Copies `NamespaceSearchObservation['match']` in agent-tools src/mcp-disclosure/bounded-tool-search.ts. */
@@ -478,7 +494,11 @@ export const MANAGED_TOOL_LABELS = [
     'cron_read',
     'cron_update',
     'cron_delete',
-    'self_reminder',
+    'website_deploy',
+    'website_read',
+    'website_domain',
+    'website_traffic',
+    'website_lifecycle',
     'other',
 ];
 /**
@@ -1164,6 +1184,7 @@ export const METRIC_DEFINITIONS = {
                 'user',
                 'user_answer',
                 'task_report',
+                'attention',
                 'cron',
                 'self_reminder',
                 'background_task',
@@ -1290,7 +1311,7 @@ export const METRIC_DEFINITIONS = {
     bunny_task_tokens_total: {
         type: 'counter',
         unit: 'count',
-        help: 'Input plus output tokens of each closed Bunny task that recorded them, by close state. Divided by bunny_task_closed_total: the average tokens per task.',
+        help: 'Incremental four-category tokens (input, cacheRead, cacheWrite, output across the task and direct child sessions) recorded on each Bunny task.closed event, by close state. Divided by bunny_task_closed_total: the average incremental tokens per close.',
         consumer: BUNNY_CONSUMER,
         labels: { state: BUNNY_TASK_CLOSE_STATES },
     },
@@ -1546,6 +1567,18 @@ export const METRIC_DEFINITIONS = {
         consumer: 'Context compaction owners, for legacy history repair watch',
         labels: { phase: CONTEXT_COMPACTION_PHASES },
     },
+    // Failed and aborted context compactions by stable failure code.
+    compact_failure_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'Failed and aborted context compactions by stable failure code, one per attempt, counted beside compact_outcome_total{outcome="failed"|"aborted"}. trigger matches compact_outcome_total (unknown when the attempt never reported a start). error_code is the lower snake_case form of the error_code of the context_compaction_failed log line: invalid_history, invalid_checkpoint, checkpoint_provider_failed, compaction_input_too_large, compaction_model_unavailable, post_admission_failed, compaction_aborted for an aborted attempt, or unknown_error for any other error without a stable code.',
+        consumer: 'Context compaction owners, for the failure-type mix behind the compaction failure rate',
+        labels: {
+            trigger: ['auto', 'manual', 'unknown'],
+            outcome: ['aborted', 'failed'],
+            error_code: COMPACTION_FAILURE_ERROR_CODES,
+        },
+    },
     // Context compaction model selection: which model ran one compaction, and why.
     compact_model_selection_total: {
         type: 'counter',
@@ -1589,6 +1622,16 @@ export const METRIC_DEFINITIONS = {
         help: 'load() calls of a finished run_code program that reached the host, whether or not the key existed; a program that loaded nothing records nothing. surface: the product surface of the Turn.',
         consumer: PTC_STORE_CONSUMER,
         labels: { surface: PTC_SURFACES },
+    },
+    // PTC (run_code) top-level inputs: how often a program carried a non-empty
+    // inputs object, and how those calls went.
+    ptc_inputs_call_total: {
+        type: 'counter',
+        unit: 'count',
+        help: 'run_code calls that carried a non-empty top-level inputs object, one per call, whether the program finished or the payload was refused before it ran. surface: the product surface of the Turn. status: ok for a finished program, error for a failed one and for a refused payload.',
+        consumer: PTC_INPUTS_CONSUMER,
+        labels: { surface: PTC_SURFACES, status: ['ok', 'error'] },
+        optionalLabels: { provider: INGEST_NORMALIZED, model: INGEST_NORMALIZED },
     },
     // Merge request panel (beta.reviewStatus): the glab / gh requests behind it.
     merge_request_cli_request_total: {

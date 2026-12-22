@@ -370,6 +370,8 @@ async function disconnectPlatformBinding(input, view) {
     const { channel, agentName } = view.connection;
     if (channel === 'qq' && input.qq)
         return input.qq.disconnect(view.connection.connectionId);
+    if (channel === 'feishu')
+        input.feishuPairing?.cancelPairing(view.connection.connectionId);
     const api = platformApiFor(input, channel);
     if (!api) {
         throw new LocalImConnectionError(503, 'CHANNEL_PLATFORM_UNBIND_UNAVAILABLE', 'The platform binding cannot be disconnected because its adapter is unavailable.');
@@ -385,6 +387,7 @@ async function cancelPlatformAuthorization(input, view, channel) {
         return;
     }
     if (channel === 'feishu') {
+        input.feishuPairing?.cancelPairing(view.connection.connectionId);
         if (!input.cancelFeishuAuthorization) {
             throw new LocalImConnectionError(503, 'CHANNEL_PLATFORM_CANCEL_UNAVAILABLE', 'Feishu authorization cancellation is unavailable.');
         }

@@ -194,6 +194,9 @@ const createSchema = Type.Object({
         'Omit by default so the runtime selects the model’s highest supported thinking effort. ' +
         'Pass only when the user explicitly specifies a reasoning level; unsupported values fail with the model’s valid options.')),
     request_id: Type.Optional(requiredText('Idempotency key for retries')),
+    closes_question_ids: Type.Optional(Type.Array(requiredText('Active open_question ledger entry ID resolved by dispatching this task'), {
+        description: 'Optional working-state open_question entry IDs that this dispatch resolves. Closed as answered in the same transaction when the task is accepted (immediately or queued); non-existent, non-question or already-closed IDs are ignored.',
+    })),
     takes_over: Type.Optional(requiredText('Session ID of your own open task to take over, including running, stopped, failed or waiting for user input. Closed, canceled or superseded tasks cannot be taken over. Use assignment_send to continue a completed task. ' +
         'Use takeover for an unrecoverable execution error or a conversation too long to resume. Do not cancel first. For rework, send the request to the original task with assignment_send. ' +
         'The original stops and closes as superseded before its replacement starts. Omit space to inherit its space. Omitting model uses the global task model in settings; pass model explicitly to keep a user-specified model from the original task or to switch temporarily without changing settings. Describe previous progress and file locations for the replacement.')),
@@ -210,6 +213,26 @@ const createSchemaWithReviewTrigger = Type.Object({
     review_of: reviewOfProperty(REVIEW_OF_TRIGGER + REVIEW_OF_DESCRIPTION_OFF),
     takes_over: takesOverSchemaProperty,
     computer_use: computerUseSchemaProperty,
+});
+const SSH_PROJECT_DESCRIPTION_SUFFIX = ' For an SSH project, pass the runtime_id from project_list (or runtime_id:relative/sub/dir).' +
+    ' If the default task model uses a custom provider, omit model to use the SSH host default unless the user specifies a model.';
+const sshSkillsProperty = Type.Optional(Type.Array(requiredText('Skill name required on the target SSH host'), {
+    description: 'Optional skill names that must be installed on the target SSH host before the task starts.',
+}));
+const sshReuseWorktreeOfProperty = Type.Optional(requiredText('Optional session ID of an earlier task on the same SSH project whose existing Git worktree should be reused instead of creating another .worktrees/ directory.'));
+function withSshAssignmentSchema(base) {
+    const baseProjectDesc = base.properties.project.description ?? '';
+    return Type.Object({
+        ...base.properties,
+        project: Type.Optional(requiredText(baseProjectDesc + SSH_PROJECT_DESCRIPTION_SUFFIX)),
+        skills: sshSkillsProperty,
+        reuse_worktree_of: sshReuseWorktreeOfProperty,
+    });
+}
+const createSchemaSsh = withSshAssignmentSchema(createSchema);
+const createSchemaWithReviewTriggerSsh = Type.Object({
+    ...createSchemaSsh.properties,
+    review_of: createSchemaWithReviewTrigger.properties.review_of,
 });
 const SEND_REASONS = ['rework', 'supplement', 'decision'];
 const sendSchema = Type.Object({
@@ -421,6 +444,14 @@ export function buildLocalAssignmentTools(deps) {
     const adapter = deps.sessionAdapter;
     const consecutiveSendToUserFailures = new Map();
     const verdictGate = deps.verdictGate === true;
+    const sshEnabled = deps.sshAssignmentEnabled === true;
+    const activeCreateSchema = sshEnabled
+        ? verdictGate
+            ? createSchemaWithReviewTriggerSsh
+            : createSchemaSsh
+        : verdictGate
+            ? createSchemaWithReviewTrigger
+            : createSchema;
     /**
      * `computer_use: true` becomes a grant only when the Turn holds an active `computerUseGrant.source`
      * (from a direct local desktop message with Computer Use enabled, or a verified IM `@computer-use`
@@ -449,9 +480,7 @@ export function buildLocalAssignmentTools(deps) {
     return [
         defineRuntimeTool({
             name: 'assignment_create',
-            schema: (verdictGate
-                ? createSchemaWithReviewTrigger
-                : createSchema),
+            schema: activeCreateSchema,
             description: 'Dispatch a task in a space at the selected location and send its first instructions. The runtime supplies the space context and execution agreements and reports completion or failure. The response includes the session ID, space, execution directory and queue status. Report a successful dispatch only after receiving a session ID. Up to 20 tasks per user can run across all spaces; additional tasks queue. Tasks awaiting approval, input or review, failed tasks and stopped tasks do not occupy slots. A task has the in-app Browser by default: browser work needs no parameter and no grant from the user. Bunny only.',
             execute: (ctx, input, signal) => run('assignment_create', async () => {
                 const callerSessionId = await requireBunny(ctx);
@@ -477,6 +506,10 @@ export function buildLocalAssignmentTools(deps) {
                 if (input.effort !== undefined && !effort)
                     throw new Error('effort must not be empty');
                 const takesOver = input.takes_over?.trim();
+                const closesQuestionIds = input.closes_question_ids?.map((id) => id.trim());
+                if (closesQuestionIds?.some((id) => !id)) {
+                    throw new Error('closes_question_ids elements must not be empty');
+                }
                 const reviewSessionId = input.review_of?.session_id.trim();
                 const reviewReportKey = input.review_of?.report_key?.trim();
                 const reviewOf = reviewSessionId
@@ -507,12 +540,19 @@ export function buildLocalAssignmentTools(deps) {
                         space: input.space,
                         worktree: input.worktree,
                         requestId: input.request_id,
+                        ...(closesQuestionIds?.length ? { closesQuestionIds } : {}),
                         ...(reviewOf ? { reviewOf } : {}),
                         ...(originChannel ? { originChannel } : {}),
                         ...computerUse,
                         reportBack: true,
                     }),
                     ...(takesOver ? { takesOver } : {}),
+                    ...(sshEnabled && input.skills?.length
+                        ? { skills: input.skills.map((item) => item.trim()).filter(Boolean) }
+                        : {}),
+                    ...(sshEnabled && input.reuse_worktree_of?.trim()
+                        ? { reuseWorktreeOf: input.reuse_worktree_of.trim() }
+                        : {}),
                 }, signal);
             }),
         }),

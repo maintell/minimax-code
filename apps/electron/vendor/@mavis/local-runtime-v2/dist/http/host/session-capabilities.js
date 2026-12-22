@@ -77,7 +77,7 @@ export function createV1SessionCompatibility(host) {
             capability: diffCapability,
             rewind: diffRewind,
             inputNavigation: {
-                listSessionDiffs: (sessionId) => diffStore.listFilePathsBySession(sessionId),
+                listSessionDiffs: (sessionId, assistantMessageIds) => diffStore.listFilePathsBySession(sessionId, assistantMessageIds),
             },
             pruneExpired: async (cutoffMs, batchSize, protectedSessionIds) => {
                 const removed = await diffStore.pruneExpired(cutoffMs, batchSize, protectedSessionIds);

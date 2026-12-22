@@ -1,7 +1,8 @@
 import { skillSnapshot } from './deviation.js';
 import { SKILL_AVAILABILITY_NOTICE_TAG, userMessageText } from './notice.js';
 import { adoptSkillCatalogSessionState, disposeSkillCatalogSession, forgetSkillCatalogAnnouncements, peekSkillCatalogSessionState, } from './state.js';
-const RECORD_VERSION = 1;
+/** Bumped to 2 when `<available_skills>` added XML entity escaping so stale unescaped windows re-render. */
+const RECORD_VERSION = 2;
 /** The Session's state as a record; undefined when this process keeps none. */
 export function exportSkillCatalogSession(sessionId) {
     const state = peekSkillCatalogSessionState(sessionId);

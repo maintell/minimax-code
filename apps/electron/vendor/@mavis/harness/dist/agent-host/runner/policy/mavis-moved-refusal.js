@@ -1,4 +1,6 @@
-import { LocalMavisToolDef, mavisCoordinatorRefusal, mavisToolMovedMessage, mavisToolMovedRefusalTool, } from '@mavis/agent-tools/namespaced-tools';
+import { LocalMavisToolDef, mavisCoordinatorRefusal, mavisToolMovedMessage, mavisToolMovedRefusalTool, nonCoordinatorBunnyToolRefusal, } from '@mavis/agent-tools/namespaced-tools';
+import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
+export { nonCoordinatorBunnyToolRefusal };
 /**
  * A legacy top-level `mavis({ command })` call is answered by a resolver in
  * both tool-call modes, so the refusal reaches the arguments the model sent.
@@ -47,6 +49,11 @@ export function runCodeMavisRefusalTool(metrics, coordination) {
  */
 export function mcpInvokeMavisRefusal(gatewayInput, coordination) {
     const input = recordValue(gatewayInput);
+    if (!isCoordinatorAgent(coordination) && typeof input.tool_name === 'string') {
+        const bunnyRefusal = nonCoordinatorBunnyToolRefusal(input.tool_name);
+        if (bunnyRefusal)
+            return bunnyRefusal;
+    }
     if (input.tool_name !== LocalMavisToolDef.name)
         return undefined;
     const command = recordValue(input.arguments).command;

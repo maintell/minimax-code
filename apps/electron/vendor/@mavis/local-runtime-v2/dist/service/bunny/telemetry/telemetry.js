@@ -17,6 +17,7 @@ const WAKE_PRIORITY = [
     'user',
     'user_answer',
     'task_report',
+    'attention',
     'cron',
     'self_reminder',
     'background_task',

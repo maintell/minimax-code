@@ -4,7 +4,54 @@
  * home directory behind a leading `~` — comes from the host instead of
  * `os.homedir()`, so a host without a home rejects such paths explicitly.
  */
-import { isAbsolute, join, resolve as resolvePath } from 'node:path';
+import * as nodePath from 'node:path';
+import { isAbsolute, join, posix, resolve as resolvePath, win32 } from 'node:path';
+const WIN32_PI_BRIDGE_PREFIX = '/__mavis_win32__/';
+export function isWin32Workspace(workspaceRoot) {
+    return !posix.isAbsolute(workspaceRoot) && win32.isAbsolute(workspaceRoot);
+}
+export function workspacePathImpl(workspaceRoot) {
+    return isWin32Workspace(workspaceRoot) ? win32 : nodePath;
+}
+/**
+ * Pi's vendored file tools call host `node:path.resolve`, which treats Win32
+ * paths (`C:\...` / `\\server\share\...`) as relative when CHS runs on Linux.
+ * Wrapping Win32 paths into a synthetic POSIX absolute prefix across Pi's
+ * boundary and unwrapping inside custom operations preserves Pi's queue/diff/
+ * truncation logic while keeping physical/remote paths in native Win32 form.
+ */
+export function toPiBridgePath(pathInput, workspaceRoot) {
+    if (process.platform === 'win32' || !isWin32Workspace(workspaceRoot)) {
+        return pathInput;
+    }
+    const resolved = win32.isAbsolute(pathInput)
+        ? win32.normalize(pathInput)
+        : win32.resolve(workspaceRoot, pathInput);
+    if (resolved.startsWith('\\\\')) {
+        return `${WIN32_PI_BRIDGE_PREFIX}__unc__/${resolved.slice(2).replaceAll('\\', '/')}`;
+    }
+    const slash = resolved.replaceAll('\\', '/').replace(/\/+$/, '');
+    return `${WIN32_PI_BRIDGE_PREFIX}${slash}`;
+}
+export function fromPiBridgePath(piPath) {
+    if (!piPath.startsWith(WIN32_PI_BRIDGE_PREFIX)) {
+        return piPath;
+    }
+    const rest = piPath.slice(WIN32_PI_BRIDGE_PREFIX.length);
+    if (rest.startsWith('__unc__/')) {
+        return win32.normalize(`\\\\${rest.slice('__unc__/'.length).replaceAll('/', '\\')}`);
+    }
+    if (/^[A-Za-z]:$/.test(rest)) {
+        return `${rest}\\`;
+    }
+    return win32.normalize(rest);
+}
+export function restorePiBridgePathText(text, bridgedPath, displayPath) {
+    if (bridgedPath === displayPath || !text.includes(bridgedPath)) {
+        return text;
+    }
+    return text.replaceAll(bridgedPath, displayPath);
+}
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 function missingHomeError(path) {
     return new Error(`Cannot expand "~" in ${path}: this environment has no home directory. Use an absolute or workspace-relative path.`);
@@ -25,11 +72,17 @@ export function expandHomePath(input, home) {
     let normalized = input.replace(UNICODE_SPACES, ' ');
     if (normalized.startsWith('@'))
         normalized = normalized.slice(1);
-    if (normalized !== '~' && !normalized.startsWith('~/'))
+    const winHome = home !== undefined && isWin32Workspace(home);
+    const isTilde = normalized === '~' ||
+        normalized.startsWith('~/') ||
+        ((process.platform === 'win32' || winHome) && normalized.startsWith('~\\'));
+    if (!isTilde)
         return input;
     if (home === undefined)
         throw missingHomeError(input);
-    return normalized === '~' ? home : join(home, normalized.slice(2));
+    if (normalized === '~')
+        return home;
+    return (winHome ? win32.join : join)(home, normalized.slice(2));
 }
 /**
  * Lexical normalization for capture hints and read dispatch, aligned with
@@ -48,19 +101,33 @@ export function normalizeLocalExistingPath(absolutePath, resolveAbsolutePath = r
  * pi's private path-utils.
  */
 export function resolveCandidatePath(input, workspaceRoot, host) {
+    const useWin32 = isWin32Workspace(workspaceRoot);
+    const pathImpl = useWin32 ? win32 : { isAbsolute, resolve: resolvePath };
     let path = input;
     if (path === '~') {
-        return normalizeLocalExistingPath(requireHome(host, input));
+        return normalizeLocalExistingPath(requireHome(host, input), pathImpl.resolve);
     }
-    if (path.startsWith('~/') || (process.platform === 'win32' && path.startsWith('~\\'))) {
-        path = resolvePath(requireHome(host, input), path.slice(2));
+    if (path.startsWith('~/') ||
+        ((process.platform === 'win32' || useWin32) && path.startsWith('~\\'))) {
+        path = pathImpl.resolve(requireHome(host, input), path.slice(2));
     }
-    return normalizeLocalExistingPath(isAbsolute(path) ? path : resolvePath(workspaceRoot, path));
+    return normalizeLocalExistingPath(pathImpl.isAbsolute(path) ? path : pathImpl.resolve(workspaceRoot, path), pathImpl.resolve);
 }
 export function resolveSearchRoot(workspaceRoot, inputPath) {
+    const pathImpl = isWin32Workspace(workspaceRoot) ? win32 : { isAbsolute, resolve: resolvePath };
     if (!inputPath?.trim())
-        return resolvePath(workspaceRoot);
-    return isAbsolute(inputPath) ? resolvePath(inputPath) : resolvePath(workspaceRoot, inputPath);
+        return pathImpl.resolve(workspaceRoot);
+    return pathImpl.isAbsolute(inputPath)
+        ? pathImpl.resolve(inputPath)
+        : pathImpl.resolve(workspaceRoot, inputPath);
+}
+export function isConnectorAvailabilityError(err) {
+    if (typeof err !== 'object' || err === null)
+        return false;
+    const code = err.code;
+    return (code === 'ECONNECTOR_OFFLINE' ||
+        code === 'ECONNECTOR_NOT_FOUND' ||
+        code === 'ECONNECTOR_TIMEOUT');
 }
 export function textResult(toolName, text) {
     return {

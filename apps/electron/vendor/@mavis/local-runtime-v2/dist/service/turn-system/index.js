@@ -64,7 +64,6 @@ export { memoryToolsRegistered, namespacedToolGates, } from './product-tools/loc
 export { applyLocalRunLocation } from './runtime/run-location.js';
 export { LocalRunLocationError } from './runtime/run-location.js';
 export { readLocalRunLocationInput } from './runtime/run-location.js';
-export { isPeekEnabled } from './runtime/peek-gate.js';
 export { readPromptBundleScopeWithBuiltinFallback } from '../../infra/prompts/prompt-read.js';
 export { messagesContainImageData } from '@mavis/harness';
 export { estimateMessagesTokens } from '@mavis/harness';

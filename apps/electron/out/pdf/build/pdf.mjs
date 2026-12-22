@@ -19,6 +19,7 @@
  * @licend The above is the entire license notice for the
  * JavaScript code in this page
  */
+import { appendGridRow } from "./pdf-text-grid.mjs";
 
 /******/ var __webpack_modules__ = ({
 
@@ -22520,7 +22521,16 @@ class TextLayerRenderTask {
     this._capability.reject(new _shared_util_js__WEBPACK_IMPORTED_MODULE_2__.AbortException("TextLayer task cancelled."));
   }
   _processItems(items, styleCache) {
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (this._isReadableStream && this._container === this._rootContainer &&
+          this._textDivs.length >= 2048 && !this._fontInspectorEnabled && item.str) {
+        const count = appendGridRow(this, items, i, styleCache, getAscent);
+        if (count) {
+          i += count - 1;
+          continue;
+        }
+      }
       if (item.str === undefined) {
         if (item.type === "beginMarkedContentProps" || item.type === "beginMarkedContent") {
           const parent = this._container;
@@ -22559,18 +22569,30 @@ class TextLayerRenderTask {
       reject
     } = Promise.withResolvers();
     let styleCache = Object.create(null);
+    // A stream chunk can end in the middle of a row. Bound the look-ahead
+    // and flush the tail before announcing textlayerrendered.
+    const pending = [];
     if (this._isReadableStream) {
       const pump = () => {
         this._reader.read().then(({
           value,
           done
         }) => {
-          if (done) {
+          if (done || this._canceled) {
+            if (!this._canceled && pending.length) this._processItems(pending, styleCache);
             resolve();
             return;
           }
           Object.assign(styleCache, value.styles);
-          this._processItems(value.items, styleCache);
+          if (this._textDivs.length >= 2048) {
+            for (const item of value.items) pending.push(item);
+            if (pending.length >= 1024) {
+              this._processItems(pending, styleCache);
+              pending.length = 0;
+            }
+          } else {
+            this._processItems(value.items, styleCache);
+          }
           pump();
         }, reject);
       };
@@ -22623,6 +22645,7 @@ function updateTextLayer({
     };
     for (const div of textDivs) {
       params.properties = textDivProperties.get(div);
+      if (!params.properties) continue; // Grid rows scale via the shared page CSS variable.
       params.div = div;
       layout(params);
     }

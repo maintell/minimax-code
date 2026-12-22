@@ -93,7 +93,7 @@ export const sidebarToolDefinitions = [
 ];
 export function buildLocalSidebarTools(adapter) {
     return [
-        tool(ProjectListToolDef, (input, signal) => adapter.listProjects(pageRequest(input), signal)),
+        tool(ProjectListToolDef, (input, signal, ctx) => adapter.listProjects({ ...pageRequest(input), ...(ctx.sessionId ? { callerSessionId: ctx.sessionId } : {}) }, signal)),
         tool(SidebarReadToolDef, (input, signal) => adapter.readSidebar(pageRequest(input), signal)),
         tool(SidebarPinToolDef, (input, signal) => adapter.setPinned({ item_type: pinItemType(input.item_type), id: input.id, pinned: input.pinned }, signal)),
         tool(ProjectArchiveSessionsToolDef, (input, signal) => adapter.archiveProjectSessions({ project: input.project }, signal)),
@@ -128,9 +128,9 @@ function tool(def, run) {
         loading: def.loading,
         description: def.description,
         schema: def.schema,
-        execute: async (_ctx, input, signal) => {
+        execute: async (ctx, input, signal) => {
             try {
-                const data = await run(input, signal);
+                const data = await run(input, signal, ctx);
                 return desktopToolOk(def.name, data, {
                     ...(data.has_more === true ? { hasMore: true } : {}),
                 });

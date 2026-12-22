@@ -1,3 +1,4 @@
+import { hasExternalRequestMediaRefs, resolveMaxImagesPerRequest, } from '@mavis/agent-core/pi-turn-runner';
 import { isRuntimeToolInputValid } from '@mavis/agent-core/tools';
 import { isComputerUseDefaultEligible } from '../assembly-context.js';
 import { computerUseGrantRoute, reconcileSteeredComputerUseGrant, } from '../preparation/computer-use-grant-policy.js';
@@ -361,6 +362,12 @@ function computerUseGrantContext(execution, coordinator) {
         },
     };
 }
+function resolvedModelMediaToolContext(model) {
+    return {
+        maxImagesPerRequest: resolveMaxImagesPerRequest(model),
+        ...(hasExternalRequestMediaRefs(model) ? { externalizesRequestMedia: true } : {}),
+    };
+}
 function createToolContext(execution, eventWriter, browserAssets, channelContext) {
     const identity = readTrustedBuiltinAgentProfileIdentity(execution.preparation.agentConfig.agent_profile);
     const forceReadOnlyFilesystem = identity.trustedBuiltin && identity.canonicalViewName === 'explore';
@@ -369,6 +376,7 @@ function createToolContext(execution, eventWriter, browserAssets, channelContext
         turnId: execution.lease.turnId,
         agentName: execution.agent.agentName,
         parentAgentConfig: execution.preparation.agentConfig,
+        ...resolvedModelMediaToolContext(execution.preparation.llm.model),
         ...(execution.preparation.additionalWorkspaceRoots
             ? { workspaceRoots: [...execution.preparation.additionalWorkspaceRoots] }
             : {}),

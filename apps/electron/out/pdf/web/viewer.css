@@ -36,6 +36,19 @@
     transform-origin:0% 0%;
   }
 
+.textLayer .pdfGridRow{
+    position:absolute;
+    transform-origin:0 0;
+    font:16px/1 monospace;
+    font-variant-ligatures:none;
+    white-space:pre;
+    direction:ltr;
+  }
+
+.textLayer .pdfGridRow > span{
+    position:static;
+  }
+
 .textLayer span.markedContent{
     top:0;
     height:0;
@@ -3734,6 +3747,7 @@ dialog :link{
 }
 #passwordDialog .toolbarField{
   width:200px;
+  background-color:var(--field-bg-color);
 }
 
 #documentPropertiesDialog{

@@ -16,7 +16,7 @@ import { EmbeddedBrowserDownloadTracker } from "./embedded-browser-downloads.js"
 import { BackgroundBrowserRenderHost, isBackgroundRenderForegroundClaim } from "./background-browser-render-host";
 import { EmbeddedBrowserToolRuntime } from "./embedded-browser-tool-runtime";
 import { getBrowserJsDialogGate } from "./browser-js-dialog-registry";
-import { EMBEDDED_COMMENT_WORLD_ID, EMBEDDED_COMMENT_BRIDGE_SCRIPT, EMBEDDED_COMMENT_CONTROL_NAME, normalizeCommentBridgeMessage } from "./embedded-comment-bridge";
+import { EMBEDDED_COMMENT_WORLD_ID, EMBEDDED_COMMENT_BRIDGE_SCRIPT, EMBEDDED_COMMENT_CONTROL_NAME, EMBEDDED_COMMENT_BRIDGE_API_KEY, normalizeCommentBridgeMessage } from "./embedded-comment-bridge";
 import { loadEmbeddedPropsPanelScript } from "./embedded-props-panel";
 import { IPC_CHANNELS } from "../../config/constants";
 import { captureTabScreenshotWithoutAgentCursor, withDevicePreviewLease, bestEffortHideAgentCursor, isAgentCursorVisible, handleAgentCursorBridgeEvent, withAgentCursorHiddenForCapture, executeWithAgentExecutionGlow, executeWithAgentCursorLease, holdAgentProgramGlow, releaseAgentProgramGlow } from "./embedded-browser-agent-cursor";
@@ -36,14 +36,14 @@ import { EmbeddedBrowserAdaptiveBudget } from "./embedded-browser-adaptive-budge
 import { capturePageResume, restorePageResume } from "./embedded-browser-page-resume";
 import { safeEmbeddedBrowserFaviconUrl } from "./embedded-browser-tab-metadata";
 import { runFindInPage, createEmbeddedBrowserFindReporter, toEmbeddedBrowserFindResult, pendingEmbeddedBrowserFindResult, isEmbeddedBrowserFindShortcut } from "./embedded-browser-find";
-import { isEmbeddedBrowserReloadShortcut } from "./embedded-browser-reload";
-import { forwardEmbeddedBrowserPageShortcut } from "./embedded-browser-host-shortcut";
+import { claimsEmbeddedBrowserReloadShortcut, isEmbeddedBrowserReloadShortcut, runEmbeddedBrowserPageReload } from "./embedded-browser-reload";
+import { matchesEmbeddedBrowserPageShortcutAction, forwardEmbeddedBrowserPageShortcut } from "./embedded-browser-host-shortcut";
 import { isAgentInputActive } from "./agent-input-marker";
 import { isUserScrollGuarded, setUserScrollGuard } from "./agent-scroll-guard";
 import { isDetachedWindowInView, openDetachedWindow, attachDetachedTab, releaseDetachedWindow, closeKeptDetachedWindow, bindKeptDetachedWindow, adoptDetachedWindow, showDetachedPlaceholder, hideDetachedPlaceholder, closeDetachedWindow } from "./miniapp-detached-window";
 import { registerMiniAppLoopbackAuth } from "./miniapp-loopback-auth";
 import { MiniAppDevicePermissionGate } from "./miniapp-device-permissions";
-import { presentMiniAppWindowMinimized, revealMiniAppWindow, readMiniAppWindowState, updateMiniAppWindow, focusMiniAppWindow } from "./miniapp-window-handle";
+import { presentMiniAppWindowMinimized, revealMiniAppWindow, setMiniAppWindowChecklistOpen, readMiniAppWindowState, updateMiniAppWindow, focusMiniAppWindow, syncMiniAppWindowClickThrough } from "./miniapp-window-handle";
 const logger = getCategoryLogger('archon');
 /** show_tab waits this long for the renderer to put the page on screen. */
 const SHOW_TAB_TIMEOUT_MS = 4000;
@@ -64,6 +64,8 @@ function browserPageDestroyedError(label) {
 const MAX_PAGE_DIAGNOSTIC_TEXT_CHARS = 4096;
 const COMMENT_SCREENSHOT_MAX_EDGE = 1280;
 const COMMENT_SCREENSHOT_JPEG_QUALITY = 80;
+/** How long turning comment mode off waits for the page's queued comment events. */
+const COMMENT_QUEUE_DRAIN_TIMEOUT_MS = 3000;
 const BROWSER_NAVIGATION_DIAGNOSTIC_WORLD_ID = 1004;
 const SECURITY_CHALLENGE_SIGNALS = [
     '访问受到安全保护',
@@ -269,7 +271,9 @@ export class EmbeddedBrowserManager {
             options.readMiniAppCredential ??
                 (async (pluginId) => (await import('./miniapp-surface')).readRunningMiniAppCredential(pluginId));
         this.detachedWindowHost = {
-            createWindow: (_tab, windowOptions) => createMiniAppWebviewWindow(windowOptions),
+            createWindow: (_tab, windowOptions) => createMiniAppWebviewWindow(windowOptions, {
+                onHostRecovering: (host) => this.clearMiniAppPopoutChecklistOpen(host),
+            }),
             transferPage: async (tab, target, bounds, signal) => {
                 if (!('webContents' in target))
                     throw new Error('BROWSER_WEBVIEW_HOST_REQUIRED');
@@ -324,6 +328,14 @@ export class EmbeddedBrowserManager {
             refreshTabState: (tab) => this.refreshTabState(tab),
             clearRequestedUrlForNavigation: (tab, nextUrl) => this.clearRequestedUrlForNavigation(tab, nextUrl),
             getWebContents: (tab) => this.getWebContents(tab),
+            ensureTabPage: async (tab) => {
+                const current = this.getWebContents(tab);
+                if (current && !current.isDestroyed())
+                    return;
+                const host = tab.detachedWindow ?? this.resolveParentWindow();
+                if (host && 'webContents' in host)
+                    await this.ensureWebviewPage(tab);
+            },
             captureMiniAppPage: (tab, contents) => {
                 try {
                     const page = this.captureMiniAppPage(contents, contents.mainFrame);
@@ -333,7 +345,7 @@ export class EmbeddedBrowserManager {
                     return null;
                 }
             },
-            captureTabScreenshot: (tab, params) => captureTabScreenshotWithoutAgentCursor(tab, params ?? {}, (target) => this.getWebContents(target)),
+            captureTabScreenshot: (tab, params, signal) => captureTabScreenshotWithoutAgentCursor(tab, params ?? {}, (target) => this.getWebContents(target), signal),
             isBrowserReadV2Enabled: options.isBrowserReadV2Enabled ?? (() => false),
         });
     }
@@ -605,24 +617,47 @@ export class EmbeddedBrowserManager {
     }
     /** Closing a window closes its page; the application's backend keeps running. */
     requestMiniAppWindowClose(tab) {
-        if (this.tabs.get(tab.tabId) !== tab || !tab.sessionId || !tab.miniApp)
+        const window = tab.detachedWindow;
+        if (!window || !tab.sessionId || !tab.miniApp)
             return;
         const target = { sessionId: tab.sessionId, pluginId: tab.miniApp.miniApp.pluginId };
-        // Serialize with a reopen so a late preview can never close the new page.
+        let destroying = false;
+        const isCurrent = () => this.tabs.get(tab.tabId) === tab && (tab.detachedWindow === window || destroying);
+        const close = (revokeMiniAppOperation) => {
+            if (!isCurrent() || !tab.sessionId || !tab.miniApp)
+                return;
+            const { sessionId, tabId } = tab;
+            const { pluginId } = tab.miniApp.miniApp;
+            // Teardown can throw after disposing the window. Allow the fallback to finish that tab.
+            destroying = true;
+            this.destroyTab(tab, 'explicit', { revokeMiniAppOperation });
+            this.notifyMiniAppWindowClosed({ sessionId, pluginId, tabId });
+            this.registry.flush();
+        };
+        // A return to the panel can win the queue without replacing the tab.
         void this.runMiniAppTargetOperation(target, async () => {
-            if (this.tabs.get(tab.tabId) !== tab)
+            if (!isCurrent())
                 return;
             await withTimeout(() => this.publishMiniAppPreview(tab), 250, 'miniapp-close-preview').catch(() => undefined);
-            if (this.tabs.get(tab.tabId) !== tab)
-                return;
-            this.destroyTab(tab, 'explicit', { revokeMiniAppOperation: false });
-            this.registry.flush();
-        }).catch(() => {
-            if (this.tabs.get(tab.tabId) !== tab)
-                return;
-            this.destroyTab(tab, 'explicit');
-            this.registry.flush();
-        });
+            close(false);
+        }).catch(() => close(true));
+    }
+    notifyMiniAppWindowClosed(target) {
+        const { sessionId, tabId } = target;
+        if (this.tabs.has(tabId) || this.pagelessTabs.has(tabId))
+            return;
+        const hasOpenMiniApp = [...this.tabs.values()].some((tab) => tab.sessionId === sessionId && tab.miniApp && !this.isUncommittedMiniAppTab(tab)) || this.sleepingMiniAppRecords().some((record) => record.sessionId === sessionId);
+        try {
+            this.getHostRenderer()?.send(IPC_CHANNELS.MINIAPP_PRESENTATION_CHANGED, {
+                ...target,
+                closed: true,
+                sessionClosed: this.isBrowserSessionClosed(sessionId),
+                hasOpenMiniApp,
+            });
+        }
+        catch (error) {
+            logger.warn(`[EmbeddedBrowser] Mini App window close notification failed: ${safeError(error)}`);
+        }
     }
     /**
      * Cmd/Ctrl+R inside a Mini App page reloads it the same way as the Mini App
@@ -800,6 +835,20 @@ export class EmbeddedBrowserManager {
             anchorKey: browserWebviewAnchorKey(popout.tabId),
         };
     }
+    /** Suspends OS click-through on a pop-out window while its Host permission prompt is shown. */
+    setMiniAppPopoutChecklistOpen(sender, senderFrame, open) {
+        if (sender.isDestroyed() || !senderFrame || senderFrame !== sender.mainFrame)
+            return;
+        const popout = this.miniAppPopouts().find((candidate) => candidate.host === sender);
+        if (popout)
+            setMiniAppWindowChecklistOpen(popout.tab, open);
+    }
+    /** Clears checklist click-through suspension when the pop-out host crashes or reloads. */
+    clearMiniAppPopoutChecklistOpen(sender) {
+        const popout = this.miniAppPopouts().find((candidate) => candidate.host === sender);
+        if (popout)
+            setMiniAppWindowChecklistOpen(popout.tab, false);
+    }
     /** The host documents of pop-out windows showing a live page of `pluginId` (of any Mini App). */
     miniAppPopoutHosts(pluginId) {
         return this.miniAppPopouts()
@@ -821,7 +870,7 @@ export class EmbeddedBrowserManager {
             const host = window.webContents;
             if (host.isDestroyed())
                 continue;
-            popouts.push({ host, tabId: tab.tabId, miniApp });
+            popouts.push({ tab, host, tabId: tab.tabId, miniApp });
         }
         return popouts;
     }
@@ -1238,7 +1287,15 @@ export class EmbeddedBrowserManager {
             unbind: bindKeptDetachedWindow(kept.window, {
                 isAppQuitting: () => windowManager.isAppQuitting(),
                 onShown: () => this.reopenSleepingMiniAppWindow(record),
-                onClose: () => this.dropSleepingMiniAppTab(record),
+                onClose: () => {
+                    const { sessionId, pluginId, tabId } = record;
+                    if (record.detachedWindow !== sleepingWindow || this.pagelessTabs.get(tabId) !== record) {
+                        return;
+                    }
+                    // A restore can already own a pending creation and a live page under this same id.
+                    this.destroy({ sessionId, tabId });
+                    this.notifyMiniAppWindowClosed({ sessionId, pluginId, tabId });
+                },
                 onClosed: () => {
                     // Gone without the record closing it (app quit): only the bookkeeping follows.
                     if (record.detachedWindow === sleepingWindow)
@@ -1539,6 +1596,7 @@ export class EmbeddedBrowserManager {
                         beforeDocumentLoad,
                         onDocumentCommitted: () => {
                             documentCommitted = true;
+                            syncMiniAppWindowClickThrough(tab, { resetPagePatch: true });
                         },
                     });
                 }
@@ -2273,9 +2331,7 @@ export class EmbeddedBrowserManager {
             if (record)
                 this.destroyPagelessTab(record, 'explicit');
         }
-        const remainingTabs = [...this.tabs.values(), ...this.pagelessTabs.values()].filter((tab) => tab.sessionId === targetSessionId);
-        const hasPendingTabs = [...this.creatingTabs.values()].some((creation) => creation.sessionId === targetSessionId && !creation.cancelled);
-        const sessionClosed = targetSessionId !== undefined && remainingTabs.length === 0 && !hasPendingTabs;
+        const sessionClosed = this.isBrowserSessionClosed(targetSessionId);
         for (const targetId of [...targetIds, ...pagelessTargetIds]) {
             this.userClosingTabIds.delete(targetId);
         }
@@ -2301,6 +2357,11 @@ export class EmbeddedBrowserManager {
                 ? {}
                 : { state: this.getState({ sessionId: targetSessionId }) }),
         };
+    }
+    isBrowserSessionClosed(sessionId) {
+        return (sessionId !== undefined &&
+            ![...this.tabs.values(), ...this.pagelessTabs.values()].some((tab) => tab.sessionId === sessionId) &&
+            ![...this.creatingTabs.values()].some((creation) => creation.sessionId === sessionId && !creation.cancelled));
     }
     /** Closes a tab that has no live page, as closing its page would. */
     destroyPagelessTab(record, reason) {
@@ -2857,6 +2918,12 @@ export class EmbeddedBrowserManager {
             tab.commentStrings = options.strings;
         if (options?.locale)
             tab.commentLocale = options.locale;
+        if (options?.pageKind)
+            tab.commentPageKind = options.pageKind;
+        if (options?.quota)
+            tab.commentQuota = options.quota;
+        const hasHint = typeof options?.hint === 'string';
+        const hint = enabled && hasHint ? options.hint.trim().slice(0, 200) : '';
         if (typeof options?.propsExpanded === 'boolean' && !this.propsPanelPreferenceKnown) {
             this.propsPanelExpanded = options.propsExpanded;
         }
@@ -2877,6 +2944,15 @@ export class EmbeddedBrowserManager {
         await this.withTabOperation(tab, 'install-comment-bridge', () => this.installCommentBridge(tab));
         if (generation !== (tab.navigationGeneration ?? 0)) {
             return { success: false, error: 'Browser navigated before comment mode could be changed' };
+        }
+        if (!enabled && !options?.clearComments && tab.commentModeEnabled) {
+            // A comment the user already saved must finish delivering before the mode
+            // turns off: a mutation whose task starts after the flip is rejected, so
+            // a host toggle (shortcut, toolbar, menu, Escape) would silently drop it.
+            await this.drainCommentQueueBeforeDisable(tab);
+            if (generation !== (tab.navigationGeneration ?? 0)) {
+                return { success: false, error: 'Browser navigated before comment mode could be changed' };
+            }
         }
         if (options?.clearComments) {
             this.recordCommentClear(tab, selectiveKeys);
@@ -2937,6 +3013,9 @@ export class EmbeddedBrowserManager {
             ...(tab.commentPlaceholder ? { placeholder: tab.commentPlaceholder } : {}),
             ...(tab.commentStrings ? { strings: tab.commentStrings } : {}),
             ...(tab.commentLocale ? { locale: tab.commentLocale } : {}),
+            ...(hasHint || !enabled ? { hint } : {}),
+            ...(tab.commentPageKind ? { pageKind: tab.commentPageKind } : {}),
+            ...(tab.commentQuota ? { quota: tab.commentQuota } : {}),
             propsExpanded: this.propsPanelExpanded,
         }));
         return {
@@ -2945,6 +3024,36 @@ export class EmbeddedBrowserManager {
             annotationEnabled: enabled,
             propsExpanded: this.propsPanelExpanded,
         };
+    }
+    /** Chromium DevTools for this tab's page, in a window of its own. */
+    async openDevTools(target) {
+        let tab;
+        try {
+            tab = this.resolveBrowserTab(target, { allowLegacyActive: true });
+        }
+        catch (error) {
+            return { success: false, error: safeError(error) };
+        }
+        if (!tab)
+            return { success: false, error: 'No embedded tab is available' };
+        const contents = this.getWebContents(tab);
+        if (!contents || contents.isDestroyed()) {
+            return { success: false, error: 'The page is not available' };
+        }
+        contents.openDevTools({ mode: 'detach', activate: true });
+        return { success: true, tabId: tab.tabId };
+    }
+    /** Asks the host renderer to act on this tab's comment layer. */
+    sendCommentHostRequest(tab, action) {
+        const renderer = this.getHostRenderer();
+        if (!renderer)
+            return false;
+        renderer.send(IPC_CHANNELS.EMBEDDED_BROWSER_COMMENT_HOST_REQUEST, {
+            sessionId: tab.sessionId ?? null,
+            tabId: tab.tabId,
+            action,
+        });
+        return true;
     }
     /** Relays the app's ASR state/transcript into the page composer. */
     async updateCommentVoice(update, target) {
@@ -4946,19 +5055,32 @@ export class EmbeddedBrowserManager {
      * paths. A page in its own window keeps the app menu behavior.
      */
     bindPageReloadEvents(tab, wc) {
+        // Mini App pages wire `onRequestPageReload` in `bindMiniAppPageReload` so
+        // both plain and Shift reloads re-read the loopback credential once.
+        if (tab.miniApp)
+            return;
+        // Claim BrowserController's fallback reload slot so one keypress never
+        // runs both BrowserController's raw reload and the manager's tab operation.
+        tab.controller.setOnRequestPageReload?.(() => undefined);
         this.addTabListener(tab, wc, 'before-input-event', (event, input) => {
             if (tab.detachedWindow)
                 return;
-            if (!isEmbeddedBrowserReloadShortcut(input))
+            const overrides = this.getShortcutOverrides();
+            if (!claimsEmbeddedBrowserReloadShortcut(input, process.platform, overrides)) {
                 return;
+            }
             event.preventDefault();
+            if (!isEmbeddedBrowserReloadShortcut(input, process.platform, overrides))
+                return;
             // Keys typed into the Agent-controlled page are blocked, shortcuts included.
             if (this.blockPageShortcutOnControlledTab(tab))
                 return;
             tab.lastLoadError = null;
-            void this.withTabOperation(tab, 'reload', () => tab.controller.reload(), {
-                userNavigation: true,
-            }).catch(() => undefined);
+            runEmbeddedBrowserPageReload(input, wc, () => {
+                void this.withTabOperation(tab, 'reload', () => tab.controller.reload(), {
+                    userNavigation: true,
+                }).catch(() => undefined);
+            });
         });
     }
     /**
@@ -5170,6 +5292,10 @@ export class EmbeddedBrowserManager {
                         theme: tab.commentTheme ?? 'system',
                         ...(tab.commentThemePalette ? { palette: tab.commentThemePalette } : {}),
                         ...(tab.commentPlaceholder ? { placeholder: tab.commentPlaceholder } : {}),
+                        ...(tab.commentStrings ? { strings: tab.commentStrings } : {}),
+                        ...(tab.commentLocale ? { locale: tab.commentLocale } : {}),
+                        ...(tab.commentPageKind ? { pageKind: tab.commentPageKind } : {}),
+                        ...(tab.commentQuota ? { quota: tab.commentQuota } : {}),
                     });
                 })
                     .catch((error) => {
@@ -5704,6 +5830,14 @@ export class EmbeddedBrowserManager {
             }
             return {};
         }
+        if (message.type === 'host-request') {
+            // The page cannot reach the app's composer; it asks the host to focus it.
+            const action = asRecord(message.payload).action;
+            if (action !== 'compose')
+                return {};
+            this.sendCommentHostRequest(tab, action);
+            return {};
+        }
         if (message.type === 'comments-renumbered') {
             const payload = asRecord(message.payload);
             const comments = asCommentRenumberMap(payload.comments);
@@ -5762,8 +5896,9 @@ export class EmbeddedBrowserManager {
         const screenshotMs = nowMs() - screenshotStartedAt;
         if (generation !== tab.navigationGeneration)
             return { dropped: 'stale-navigation' };
-        if (!tab.commentModeEnabled)
-            return { dropped: 'comment-mode-disabled' };
+        // Leaving comment mode without clearing comments (host/page Cmd+E, toolbar
+        // button, or Escape) keeps saved comments; an already-admitted comment whose
+        // screenshot was in flight is dropped only on navigation or an explicit clear.
         if (clearEpoch !== (tab.commentClearEpoch ?? 0) ||
             this.isCommentRevisionCleared(tab, payload)) {
             return { dropped: 'comment-cleared' };
@@ -5789,20 +5924,79 @@ export class EmbeddedBrowserManager {
         return {};
     }
     /**
-     * A Ctrl/Cmd key the page itself left unhandled, reported by the page preload
-     * after dispatch. Page-first host shortcuts (browsing history) open in the host
-     * only then, so a site that uses the same key keeps it. Keys typed while the
-     * Agent controls the page never reach it, and a page in its own window has no
-     * host panel to open.
+     * Waits until the page transport has delivered every comment event it still
+     * holds, including one waiting out a retryable backpressure gap, so nothing
+     * the user already saved can be rejected for arriving after comment mode
+     * turned off. Best effort and bounded: a page without the transport, or one
+     * that never drains, still falls through to the flip.
+     */
+    async drainCommentQueueBeforeDisable(tab) {
+        let pageOutcome = 'unavailable';
+        try {
+            const result = await this.withTabOperation(tab, 'drain-comment-queue', () => tab.controller.evaluateInIsolatedWorld(EMBEDDED_COMMENT_WORLD_ID, `(() => {
+            const bridge = globalThis[${JSON.stringify(EMBEDDED_COMMENT_BRIDGE_API_KEY)}];
+            if (!bridge || typeof bridge.whenCommentQueueIdle !== 'function') return 'unavailable';
+            return Promise.race([
+              Promise.resolve(bridge.whenCommentQueueIdle()).then(() => 'idle'),
+              new Promise((resolve) => setTimeout(() => resolve('timeout'), ${COMMENT_QUEUE_DRAIN_TIMEOUT_MS})),
+            ]);
+          })()`));
+            pageOutcome =
+                result.success === false ? 'unavailable' : asString(result.result, 'unknown').slice(0, 32);
+        }
+        catch {
+            pageOutcome = 'unavailable';
+        }
+        logger.info({
+            msg: '[EmbeddedBrowserComment] comment-queue-drained',
+            tabId: tab.tabId,
+            sessionId: tab.sessionId,
+            pageOutcome,
+            pageHost: urlHost(tab.url),
+        });
+    }
+    /**
+     * A modified key the page itself left unhandled, reported by the page preload
+     * after dispatch. Page-first host shortcuts (page comments, browsing history)
+     * act in the host only then, so a site that uses the same key keeps it. Keys
+     * typed while the Agent controls the page never reach it, and a page in its
+     * own window has no host panel to target.
      */
     handlePageShortcutKey(sender, report) {
         const tab = Array.from(this.tabs.values()).find((candidate) => {
             const webContents = this.getWebContents(candidate);
             return Boolean(sender && webContents && webContents === sender);
         });
-        if (!tab || tab.miniApp || tab.detachedWindow || this.blocksUserInput(tab))
+        if (!tab || tab.detachedWindow || this.blocksUserInput(tab))
             return false;
-        return forwardEmbeddedBrowserPageShortcut(report, this.getHostRenderer(), this.getShortcutOverrides());
+        const overrides = this.getShortcutOverrides();
+        if (matchesEmbeddedBrowserPageShortcutAction(report, 'browser.toggleComment', overrides)) {
+            // If comment mode is turning off while a committed comment screenshot is
+            // still draining on this tab, wait for the task tail so the exit does not
+            // overtake the screenshot and drop the comment on comment-mode-disabled.
+            if (tab.commentModeEnabled &&
+                tab.commentTaskTail &&
+                tab.inFlightCommentMessages &&
+                tab.inFlightCommentMessages.size > 0) {
+                const expectedGeneration = tab.navigationGeneration;
+                const expectedModeId = tab.commentModeId;
+                void tab.commentTaskTail
+                    .catch(() => undefined)
+                    .then(() => {
+                    if (tab.navigationGeneration !== expectedGeneration ||
+                        !tab.commentModeEnabled ||
+                        tab.commentModeId !== expectedModeId) {
+                        return;
+                    }
+                    this.sendCommentHostRequest(tab, 'toggle');
+                });
+                return true;
+            }
+            return this.sendCommentHostRequest(tab, 'toggle');
+        }
+        if (tab.miniApp)
+            return false;
+        return forwardEmbeddedBrowserPageShortcut(report, this.getHostRenderer(), overrides);
     }
     async handleCommentBridgeEvent(sender, envelope) {
         const tab = Array.from(this.tabs.values()).find((candidate) => {
@@ -7116,9 +7310,7 @@ export class EmbeddedBrowserManager {
             };
         }
         const tab = this.tabs.get(released);
-        const browserHandoffId = turnId && tab && !tab.miniApp && !tab.detachedWindow
-            ? randomUUID()
-            : undefined;
+        const browserHandoffId = turnId && tab && !tab.miniApp && !tab.detachedWindow ? randomUUID() : undefined;
         if (browserHandoffId && turnId && tab) {
             this.questionnaireHandoffs.set(sessionId, { turnId, tab, id: browserHandoffId });
         }
@@ -7133,8 +7325,11 @@ export class EmbeddedBrowserManager {
     }
     updateQuestionnaireHandoff(sessionId, turnId, action, { handoffId, requestId }) {
         const handoff = this.questionnaireHandoffs.get(sessionId);
-        if (!handoff || handoff.turnId !== turnId || handoff.id !== handoffId ||
-            typeof requestId !== 'string' || !requestId)
+        if (!handoff ||
+            handoff.turnId !== turnId ||
+            handoff.id !== handoffId ||
+            typeof requestId !== 'string' ||
+            !requestId)
             return false;
         if (action === 'finish_handoff') {
             if (handoff.requestId !== requestId)

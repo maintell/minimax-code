@@ -1,12 +1,5 @@
 import { isExtensionErrorCode, createExtensionDiagnostic, } from '../sdk/diagnostics.js';
-/**
- * Keeps the ExtensionHost's per-session activations equal to the session's entry records: the
- * installed records every session sees, replaced by that session's preview of the same name.
- * A session is synced when its records are first listed and again whenever they change. Host
- * activations are keyed by the full `ActivationIdentity`: identical content switching between
- * installed and preview retires the old activation, since the tier decides which store and MCP
- * servers its calls reach.
- */
+import { activationExecutionKey } from './activations.js';
 export class HostActivationSync {
     host;
     activations;
@@ -69,7 +62,11 @@ export class HostActivationSync {
                 continue;
             const ready = this.lifecycle.starting(sessionId, record);
             this.host.activate(toActivationInput(sessionId, record), ready);
-            current.set(record.pluginId, { ...identityOf(record), epoch: ++this.nextEpoch });
+            current.set(record.pluginId, {
+                ...identityOf(record),
+                executionKey: activationExecutionKey(record),
+                epoch: ++this.nextEpoch,
+            });
         }
         this.synced.set(sessionId, current);
         this.noteWithdrawn(sessionId, records);
@@ -89,7 +86,10 @@ export class HostActivationSync {
             const record = next.get(pluginId);
             if (record && sameActivation(identity, record))
                 continue;
-            this.host.deactivate(sessionId, pluginId);
+            if (record?.compiled)
+                this.host.deactivate(sessionId, pluginId, true);
+            else
+                this.host.deactivate(sessionId, pluginId);
             this.lifecycle.dispose(sessionId, identity);
             current.delete(pluginId);
         }
@@ -99,11 +99,16 @@ function identityOf(record) {
     const { pluginId, tier, source, artifactDigest } = record;
     return { pluginId, tier, source, artifactDigest };
 }
-function sameActivation(left, right) {
-    return (left.pluginId === right.pluginId &&
-        left.tier === right.tier &&
-        left.source === right.source &&
-        left.artifactDigest === right.artifactDigest);
+/**
+ * The same activation: identity and compiled revision. A record recompiled from the same source
+ * (another compiler or surface runtime) is a new activation, so its realm and Islands rotate.
+ */
+function sameActivation(live, record) {
+    return (live.pluginId === record.pluginId &&
+        live.tier === record.tier &&
+        live.source === record.source &&
+        live.artifactDigest === record.artifactDigest &&
+        live.executionKey === activationExecutionKey(record));
 }
 function toActivationInput(sessionId, record) {
     return {
@@ -113,7 +118,9 @@ function toActivationInput(sessionId, record) {
         tier: record.tier,
         artifact: {
             digest: record.artifactDigest,
+            executionKey: activationExecutionKey(record),
             code: record.compiled?.code ?? '',
+            ...(record.surfaceBundle ? { surfaceBundle: record.surfaceBundle } : {}),
             hooks: record.scan.hooks.map((hook) => ({
                 slot: hook.slot,
                 ...(hook.matcher ? { matcher: hook.matcher } : {}),

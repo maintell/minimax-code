@@ -23,10 +23,9 @@
  * synchronous-ish decision function from their POV (modulo the cloud gateway
  * await for `auto` mode).
  */
-import path from 'node:path';
 import { homedir } from 'node:os';
 import { statSync } from 'node:fs';
-import { PermissionEngine, registerDefaultCheckers, HttpCloudGatewayClient, modeToAskPolicy, renderConversationContext, formatDecisionReason, formatAutoClassifierReason, createToolPermissionContext, createPermissionExecutionPlan, shouldUseCloudClassify, detectMessagesLocale, } from '@mavis/permission';
+import { PermissionEngine, registerDefaultCheckers, HttpCloudGatewayClient, modeToAskPolicy, formatDecisionReason, formatAutoClassifierReason, createToolPermissionContext, createPermissionExecutionPlan, shouldUseCloudClassify, detectMessagesLocale, } from '@mavis/permission';
 import { LocalPermissionStoreUnhealthyError, } from '../rules/rules.js';
 import { logger } from '../../../infra/logging/logger.js';
 import { readLocalPermissionMode } from '../request-contracts.js';
@@ -36,8 +35,8 @@ import { evaluateLocalPermissionCheck } from './checkers.js';
 import { expandMavisWholeToolRules } from './mavis-rule-expansion.js';
 import { registerMavisSplitToolCheckers } from './mavis-split-tool-checker.js';
 import { CLASSIFIER_SOURCES, classifierSkipReason, decisionSourceOf, emitDecisionMetrics, engineDecisionSource, fastAllowKind, permissionReasonLogFields, tagDecision, } from './decision-attribution.js';
-import { createSessionShellMemory, evaluateNativeDeleteSafety, evaluatePosixTrashSafety, evaluateWindowsHardSafety, needsDeleteRewrite, runtimeCheckerShell, } from './runtime-safety.js';
-import { bashCommandLogFields, classifyDenySource, createWebFetchPolicyGuard, formatTimeoutSuffixSeconds, isOrdinaryFallbackAsk, mapClassifierRecommendation, normalizeEngineMode, readPermissionPolicyOwner, resolveBoundaryDenial, resolveLocalPolicyVerdict, serializeToolInput, } from './verdict-mapping.js';
+import { createSessionShellMemory, evaluateNativeDeleteSafety, evaluatePosixTrashSafety, evaluateRuntimeProtectedRootSafety, evaluateWindowsHardSafety, needsDeleteRewrite, runtimeCheckerShell, } from './runtime-safety.js';
+import { bashCommandLogFields, classifyDenySource, createWebFetchPolicyGuard, formatTimeoutSuffixSeconds, isOrdinaryFallbackAsk, mapClassifierRecommendation, normalizeEngineMode, readPermissionPolicyOwner, resolveBoundaryDenial, resolveLocalPolicyVerdict, buildPermissionConversationContext, resolveExplicitPermissionWorkspaceDirectory, resolvePermissionSandboxAllowPaths, resolvePermissionWorkingDirectory, seedAcceptEditsAliasRules, serializeToolInput, } from './verdict-mapping.js';
 /** A Hook recheck keeps its validated plan's setting; otherwise read the current opt-in. */
 function readNativeDelete(params, config) {
     return params.nativeDeleteSnapshot ?? config.permission?.nativeDelete === true;
@@ -273,6 +272,9 @@ export class LocalPermissionFacade {
             if (runtimeSafety.denial)
                 return tagDecision(runtimeSafety.denial, 'boundary_deny');
         }
+        const protectedRootDenial = await evaluateRuntimeProtectedRootSafety(deps, params, runtimeSafety.workingDirectory, Boolean(runtimeSafety.recoverableNativeDelete));
+        if (protectedRootDenial)
+            return tagDecision(protectedRootDenial, 'boundary_deny');
         // Off mode skips permission review, but recoverable deletion still needs the engine rewrite.
         if (rawMode === 'off' && !needsDeleteRewrite(request)) {
             return tagDecision({
@@ -637,48 +639,11 @@ export class LocalPermissionFacade {
                     formatTimeoutSuffixSeconds(this.cloudGatewayTimeoutMs), localeHint), policyOwner);
         }
     }
-    /**
-     * acceptEdits alias seeder.
-     *
-     * Seeds `edit/write/apply_patch=allow` rules at startup AND on every
-     * setMode('acceptEdits'): callers invoke this both at startup
-     * (createLocalPermissionService) and after
-     * `PUT /config { permissionMode: 'acceptEdits' }` so a runtime mode
-     * switch does not have to wait for a daemon restart to take effect.
-     *
-     * Idempotent: each global rule is only added when missing.
-     */
     async syncAcceptEditsSeed() {
         return this.runStartupAliasSeed();
     }
-    /**
-     * Startup-only entrypoint kept for backwards compatibility with
-     * createLocalPermissionService; aliased to `syncAcceptEditsSeed`.
-     */
     async runStartupAliasSeed() {
-        const cfg = this.deps.configGetter();
-        const mode = readLocalPermissionMode(cfg.permissionMode);
-        if (mode !== 'acceptEdits')
-            return;
-        const existing = await this.deps.ruleStore.listRules({});
-        const targets = [
-            { toolName: 'edit' },
-            { toolName: 'write' },
-            { toolName: 'apply_patch' },
-        ];
-        const missing = targets.filter((t) => !existing.some((r) => r.source === 'global' &&
-            r.ruleBehavior === 'allow' &&
-            r.ruleValue.toolName === t.toolName &&
-            !r.ruleValue.ruleContent));
-        if (missing.length === 0)
-            return;
-        await this.deps.ruleStore.applyUpdate({
-            type: 'addRules',
-            source: 'global',
-            destination: 'global',
-            behavior: 'allow',
-            rules: missing,
-        });
+        await seedAcceptEditsAliasRules(this.deps);
     }
     async applyPluginHookPermissionUpdates(input) {
         const store = this.deps.pluginHookPermissionStore;
@@ -707,37 +672,8 @@ export class LocalPermissionFacade {
             cwd,
         });
     }
-    /** Built-in skill assets may be read without granting access to private runtime state. */
     resolveSandboxAllowPaths(toolName, workingDirectory, agentName) {
-        // Read-only tool set parity with `READ_ONLY_TOOLS`
-        // (`packages/agent-modules/permission/src/tools/fs-permission.ts`).
-        // We don't import it directly to avoid coupling facade construction
-        // to engine module load order; if the set changes upstream, the
-        // sandbox helper here needs to stay in sync.
-        const READ_ONLY_TOOLS = new Set(['read', 'glob', 'grep', 'list']);
-        if (!READ_ONLY_TOOLS.has(toolName))
-            return [];
-        const candidates = [];
-        const dataDir = this.deps.configGetter().dataDir;
-        for (const root of [dataDir, path.join(homedir(), '.minimax')]) {
-            if (!root)
-                continue;
-            candidates.push(path.resolve(root, 'skills'), path.resolve(root, '.builtin-skills'), 
-            // Saved run_code scripts, matching the read grant in fs-permission.
-            path.resolve(root, 'ptc'));
-            if (agentName)
-                candidates.push(path.resolve(root, 'agents', agentName, 'skills'));
-        }
-        // De-duplicate (dataDir may already equal <dataDir> on a default install).
-        const unique = Array.from(new Set(candidates));
-        if (!workingDirectory)
-            return unique;
-        const resolvedWorkspace = path.resolve(workingDirectory);
-        return unique.filter((candidate) => {
-            // Drop candidates that would shadow the workspace boundary check.
-            const withSep = candidate.endsWith(path.sep) ? candidate : candidate + path.sep;
-            return !resolvedWorkspace.startsWith(withSep) && resolvedWorkspace !== candidate;
-        });
+        return resolvePermissionSandboxAllowPaths(this.deps.configGetter().dataDir, toolName, workingDirectory, agentName);
     }
     async classifyViaCloud(input) {
         return this.cloudGateway.classify({
@@ -753,49 +689,11 @@ export class LocalPermissionFacade {
         });
     }
     async resolveWorkingDirectory(sessionId, agentName) {
-        let resolvedAgent = agentName;
-        if (sessionId) {
-            const session = await this.deps.getSessionById(sessionId);
-            if (session?.workspaceDir)
-                return session.workspaceDir;
-            resolvedAgent = resolvedAgent ?? session?.agentName;
-        }
-        if (resolvedAgent) {
-            const agent = await this.deps.getLocalAgent(resolvedAgent);
-            if (agent?.defaultWorkspaceDir)
-                return agent.defaultWorkspaceDir;
-            return path.join(this.deps.configGetter().dataDir, 'agents', resolvedAgent, 'workspace');
-        }
-        return homedir();
+        return resolvePermissionWorkingDirectory(this.deps, sessionId, agentName);
     }
-    /**
-     * Resolves only an actual session or agent workspace. In particular, it
-     * never returns the general permission-context fallback (home/dataDir),
-     * because that fallback must not become a write/delete safety boundary.
-     */
     async resolveExplicitWorkspaceDirectory(sessionId, agentName) {
-        let resolvedAgent = agentName;
-        if (sessionId) {
-            const session = await this.deps.getSessionById(sessionId);
-            if (session?.workspaceDir)
-                return session.workspaceDir;
-            resolvedAgent = resolvedAgent ?? session?.agentName;
-        }
-        if (!resolvedAgent)
-            return undefined;
-        return (await this.deps.getLocalAgent(resolvedAgent))?.defaultWorkspaceDir;
+        return resolveExplicitPermissionWorkspaceDirectory(this.deps, sessionId, agentName);
     }
-    /**
-     * Coarse user-locale hint from inline messages.
-     *
-     * Inline-only by design, to avoid burning a store round-trip on the deny /
-     * allow fast paths. The cloud-classifier path below already pulls recent
-     * messages from the store via `buildConversationContext`; in practice an
-     * inline hint is supplied by the daemon's HTTP route (it forwards
-     * `recent_user_messages`), so the inline path covers the live wire. The
-     * fallback returns `'unknown'`, which the formatter renders as the English
-     * template for messageless sessions.
-     */
     resolveInlineLocaleHint(params) {
         const inline = params.latestUserMessages ?? params.recentMessages;
         if (!inline || inline.length === 0)
@@ -803,31 +701,7 @@ export class LocalPermissionFacade {
         return detectMessagesLocale(inline);
     }
     async buildConversationContext(sessionId, inlineLatest, inlineRecent) {
-        if (inlineLatest !== undefined || inlineRecent !== undefined) {
-            return renderConversationContext({
-                latestUserMessages: inlineLatest,
-                recentMessages: inlineRecent,
-            });
-        }
-        if (!sessionId || !this.deps.messageStore)
-            return '';
-        try {
-            const [latest, recent] = await Promise.all([
-                this.deps.messageStore.listRecentDisplayMessages(sessionId, {
-                    limit: 3,
-                    role: 'user',
-                    excludePermissionResponses: true,
-                }),
-                this.deps.messageStore.listRecentDisplayMessages(sessionId, { limit: 5 }),
-            ]);
-            return renderConversationContext({
-                latestUserMessages: latest,
-                recentMessages: recent,
-            });
-        }
-        catch {
-            return '';
-        }
+        return buildPermissionConversationContext(this.deps.messageStore, sessionId, inlineLatest, inlineRecent);
     }
 }
 // `statSync` is used by the `isFile` probe above; this reference is a no-op

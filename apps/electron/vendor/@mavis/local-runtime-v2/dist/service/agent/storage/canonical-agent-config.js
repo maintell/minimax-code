@@ -8,6 +8,7 @@ import { logger } from '../../../infra/logging/index.js';
 // Leaf import on purpose: the ModelSystem barrel pulls in provider/OAuth
 // runtimes, and this parser is also loaded by the UI Agent config tests.
 import { parseSourceQualifiedModelKey } from '../../model-system/resolution/model-key.js';
+import { isAgentModelMode, modelTierFrontmatter, namesBothModelTiers, } from './agent-model-mode.js';
 import { AGENT_SURFACE_SWITCH_FIELDS, parseAgentSurfaceSwitches, serializeAgentSurfaceSwitches, } from './agent-surface-switches.js';
 export function contentTypeForAvatarExtension(extension) {
     switch (extension) {
@@ -65,6 +66,7 @@ const KNOWN_FIELDS = new Set([
     'description',
     'model',
     'effort',
+    'modelMode',
     'tools',
     'disallowedTools',
     'mcpServers',
@@ -151,44 +153,6 @@ export function parseBuiltinCanonicalAgentMarkdown(raw, routeName, options = {})
     const config = canonicalConfigFromSource(source.frontmatter, routeName, source.body, BUILTIN_KNOWN_FIELDS);
     return { config, ...(features ? { features } : {}) };
 }
-/**
- * The model group an unusable Builtin source still holds. Undefined when the
- * bytes are not UTF-8 or the frontmatter does not parse as a YAML mapping;
- * otherwise each of the four values that passes the same check as the full
- * read, and none that fails it.
- */
-export function parseBuiltinModelGroup(raw) {
-    let source;
-    try {
-        source = parseCanonicalAgentMarkdownSource(decodeCanonicalUtf8(raw)).frontmatter;
-    }
-    catch (error) {
-        if (error instanceof AgentConfigError)
-            return undefined;
-        throw error;
-    }
-    const mavis = asPlainObject(source['x-mavis']) ?? {};
-    const model = validOrUndefined(() => optionalModel(source));
-    const effort = validOrUndefined(() => optionalText(source, 'effort'));
-    const contextWindow = validOrUndefined(() => optionalPositiveInteger(mavis, 'contextWindow'));
-    const maxOutputTokens = validOrUndefined(() => optionalPositiveInteger(mavis, 'maxOutputTokens'));
-    return {
-        ...(model ? { model } : {}),
-        ...(effort ? { effort } : {}),
-        ...(contextWindow === undefined ? {} : { contextWindow }),
-        ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
-    };
-}
-function validOrUndefined(read) {
-    try {
-        return read();
-    }
-    catch (error) {
-        if (error instanceof AgentConfigError)
-            return undefined;
-        throw error;
-    }
-}
 function parseFrontmatterSource(frontmatter) {
     const document = parseFrontmatterDocument(frontmatter);
     if (document)
@@ -261,6 +225,8 @@ function canonicalConfigFromSource(source, routeName, systemPrompt, knownFields 
     const name = requiredText(source, 'name');
     const description = requiredText(source, 'description');
     const model = optionalModel(source);
+    const modelMode = optionalModelMode(source);
+    assertSingleModelTier(model, modelMode);
     const effort = optionalText(source, 'effort');
     const tools = optionalTextArray(source, 'tools');
     const disallowedTools = optionalTextArray(source, 'disallowedTools');
@@ -272,6 +238,7 @@ function canonicalConfigFromSource(source, routeName, systemPrompt, knownFields 
         description,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
+        ...(modelMode ? { modelMode } : {}),
         ...(tools === undefined ? {} : { tools }),
         ...(disallowedTools === undefined ? {} : { disallowedTools }),
         ...(mcpServers === undefined ? {} : { mcpServers }),
@@ -306,14 +273,12 @@ export function serializeBuiltinCanonicalAgentConfig(input) {
     return serializeAgentConfig(input.config, requiredBuiltinFeaturePolicy({ features: input.config.features }));
 }
 function serializeAgentConfig(config, features) {
+    assertSingleModelTier(config.model, config.modelMode);
     const frontmatter = {
         name: config.name,
         description: config.description,
+        ...modelTierFrontmatter(config),
     };
-    if (config.model)
-        frontmatter.model = config.model;
-    if (config.effort)
-        frontmatter.effort = config.effort;
     if (config.tools !== undefined)
         frontmatter.tools = [...config.tools];
     if (config.disallowedTools !== undefined)
@@ -380,7 +345,7 @@ async function readStableRegularFile(filePath) {
  * lossy conversion would make a GET document impossible to round-trip via
  * PUT. Reject it instead of silently presenting altered source to an editor.
  */
-function decodeCanonicalUtf8(bytes) {
+export function decodeCanonicalUtf8(bytes) {
     try {
         // Preserve a leading UTF-8 BOM as U+FEFF too: the Config API hashes exact
         // bytes, and silently stripping it would break a GET → PUT round trip.
@@ -830,7 +795,7 @@ function requiredText(source, field) {
         throw invalid(field, `${field} is required.`);
     return value;
 }
-function optionalText(source, field, options = {}) {
+export function optionalText(source, field, options = {}) {
     const value = source[field];
     if (value === undefined)
         return undefined;
@@ -840,7 +805,20 @@ function optionalText(source, field, options = {}) {
         throw invalid(field, `${field} cannot be blank.`);
     return value;
 }
-function optionalModel(source) {
+export function optionalModelMode(source) {
+    const value = source['modelMode'];
+    if (value === undefined)
+        return undefined;
+    if (!isAgentModelMode(value))
+        throw invalid('modelMode', 'modelMode must be "follow".');
+    return value;
+}
+function assertSingleModelTier(model, modelMode) {
+    if (namesBothModelTiers(model, modelMode)) {
+        throw invalid('modelMode', 'model and modelMode cannot both be set.');
+    }
+}
+export function optionalModel(source) {
     const model = optionalText(source, 'model');
     // Split like ModelSystem: the provider ends at the first `/` and the model
     // id may itself contain `/` (for example `openrouter/qwen/qwen3`).
@@ -859,7 +837,7 @@ function optionalTextArray(source, field) {
     }
     return Object.freeze([...value]);
 }
-function optionalPositiveInteger(source, field) {
+export function optionalPositiveInteger(source, field) {
     const value = source[field];
     if (value === undefined)
         return undefined;
@@ -868,7 +846,7 @@ function optionalPositiveInteger(source, field) {
     }
     return value;
 }
-function asPlainObject(value) {
+export function asPlainObject(value) {
     return value && typeof value === 'object' && !Array.isArray(value)
         ? value
         : undefined;

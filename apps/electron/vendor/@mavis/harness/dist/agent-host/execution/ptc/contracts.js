@@ -204,6 +204,91 @@ export function serializePtcValue(value, maximumBytes) {
     }
     return json;
 }
+/**
+ * A `run_code` `inputs` payload the host refused before any program ran.
+ * Separate from {@link PtcSerializationError} because the rule differs: the
+ * bridge's own rule rejects `__proto__`, `constructor` and `prototype` as
+ * property names, while `inputs` is model-authored JSON data that legitimately
+ * carries JSON Schemas, ASTs or frontend configs with those keys.
+ */
+export class PtcInputsSerializationError extends Error {
+    code;
+    bytes;
+    constructor(code, message, 
+    /** UTF-8 size of the serialized payload; set for bridge_limit_exceeded. */
+    bytes) {
+        super(message);
+        this.code = code;
+        this.bytes = bytes;
+        this.name = 'PtcInputsSerializationError';
+    }
+}
+/**
+ * Validates and serializes the `inputs` object of one `run_code` call.
+ *
+ * An absent or empty object costs nothing and crosses no bridge: both return
+ * `{ keysCount: 0, bytes: 0 }`, and the Worker binds an empty frozen `{}`.
+ * Everything else must be plain JSON at most 100 levels deep; `__proto__`,
+ * `constructor` and `prototype` are allowed as own data keys, because the
+ * guest parses the text with the native `JSON.parse` (CreateDataProperty, no
+ * prototype setter). Over `maximumBytes` the call is refused before it can
+ * exhaust the guest heap.
+ */
+export function serializePtcInputs(inputs, maximumBytes = PTC_LIMITS.maxBridgeMessageBytes) {
+    if (inputs === undefined)
+        return { keysCount: 0, bytes: 0 };
+    if (!isPlainRecord(inputs)) {
+        throw new PtcInputsSerializationError('invalid_inputs', 'run_code inputs must be a JSON object.');
+    }
+    const keysCount = Object.keys(inputs).length;
+    if (keysCount === 0)
+        return { keysCount: 0, bytes: 0 };
+    assertPtcInputsValue(inputs);
+    const json = JSON.stringify(inputs);
+    const bytes = utf8ByteLength(json);
+    if (bytes > maximumBytes) {
+        throw new PtcInputsSerializationError('bridge_limit_exceeded', `Serialized run_code inputs exceed the ${maximumBytes}-byte PTC transport limit.`, bytes);
+    }
+    return { inputsJson: json, keysCount, bytes };
+}
+function invalidPtcInputs() {
+    return new PtcInputsSerializationError('invalid_inputs', 'run_code inputs must be JSON-serializable up to 100 levels deep.');
+}
+/**
+ * The values one `inputs` node carries, or none when the node is a JSON leaf.
+ * Throws when the node is not JSON at all.
+ */
+function ptcInputsChildren(value) {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean')
+        return [];
+    if (typeof value === 'number') {
+        if (Number.isFinite(value))
+            return [];
+        throw invalidPtcInputs();
+    }
+    if (Array.isArray(value))
+        return Array.from(value);
+    if (!isPlainRecord(value))
+        throw invalidPtcInputs();
+    // Descriptors, not `value[key]`: a getter is never invoked, and a
+    // `__proto__` own data property is read as data.
+    return Object.keys(value).map((key) => Object.getOwnPropertyDescriptor(value, key)?.value);
+}
+/**
+ * Walks every nested value of an `inputs` object. Iterative on purpose: a deep
+ * payload must not overflow the host's stack, and the 100-level limit below
+ * already bounds a cyclic one, so no seen-set is needed.
+ */
+function assertPtcInputsValue(root) {
+    const stack = [{ value: root, depth: 0 }];
+    while (stack.length > 0) {
+        const { value, depth } = stack.pop();
+        if (depth > 100)
+            throw invalidPtcInputs();
+        for (const child of ptcInputsChildren(value))
+            stack.push({ value: child, depth: depth + 1 });
+    }
+}
 export class PtcSerializationError extends Error {
     code;
     bytes;

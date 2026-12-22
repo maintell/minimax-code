@@ -73,5 +73,8 @@
     !ifmacrodef customOldUninstallFunctions
       !insertmacro customOldUninstallFunctions
     !endif
+    !ifmacrodef customDataDirInstallerFunctions
+      !insertmacro customDataDirInstallerFunctions
+    !endif
   !endif
 !macroend

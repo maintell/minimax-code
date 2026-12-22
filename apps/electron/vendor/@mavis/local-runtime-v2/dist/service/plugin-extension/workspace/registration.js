@@ -1,4 +1,4 @@
-import { ABOVE_PROMPT_RENDER_OPTION_FIELDS, ABOVE_PROMPT_SITE, commandNameKey, isHostOnlySite, isUiRenderSite, UI_RENDER_EVENT, UI_RENDER_MATCHER_FIELDS, } from '@mavis/shared/plugin-extension';
+import { ABOVE_PROMPT_RENDER_OPTION_FIELDS, ABOVE_PROMPT_SITE, commandNameKey, isHostOnlySite, isRowSite, isUiRenderSite, SPINNER_MODES, SPINNER_SITE, UI_RENDER_EVENT, UI_RENDER_MATCHER_FIELDS, } from '@mavis/shared/plugin-extension';
 import { createExtensionDiagnostic, } from '../sdk/diagnostics.js';
 import { isObserveEventName, observeEventSpec, } from '../sdk/contracts/events.js';
 import { diagnosticAt, isFunctionWithBody, isInlineFunction, literalBoolean, literalString, propertyNameText, unwrapExpression, } from './syntax.js';
@@ -148,14 +148,14 @@ class RegistrationReader {
         // `next` it hides no other plugin, so it is not.
         const role = hook && this.hookRoles.get(hook);
         if (role)
-            this.hookRoles.set(hook, { ...role, layered: site.slot !== ABOVE_PROMPT_SITE });
+            this.hookRoles.set(hook, { ...role, layered: !isRowSite(site.slot) });
         this.hooks.push({
             slot: UI_RENDER_EVENT,
             matcher,
             label: formatHook(UI_RENDER_EVENT, matcher),
         });
-        // A band layer lists one entry per plugin; a pane lists none until the plugin opens it.
-        if (site.matcherFields.length === 0) {
+        // Only singleton bands list a session entry; plugin-owned panes and host-owned sites list none.
+        if ((site.ownerKind ?? 'singleton') === 'singleton') {
             this.entries.push({
                 slot: site.slot,
                 id: site.slot,
@@ -198,20 +198,22 @@ class RegistrationReader {
         return this.fitsSiteMatcher(site, matcher, node) ? { site, matcher } : undefined;
     }
     /**
-     * One `ui.render` per site, and per `id` (or none) on a site whose instances have one, within this
-     * package; another plugin may register the same drawing and joins the chain.
+     * One `ui.render` per distinct `(site, ...matcherFields)` literal signature within this package;
+     * another plugin may register the same drawing and joins the chain.
      */
     claimDrawing(site, matcher, node) {
-        const keyed = site.matcherFields.some((field) => field.name === 'id');
-        // `\u0001` stands for "no id": a drawing of every pane, apart from any literal id.
-        const drawing = keyed ? `${site.slot}\0${matcher.id ?? '\u0001'}` : site.slot;
+        const drawing = `${site.slot}\0${JSON.stringify(site.matcherFields.map((field) => matcher[field.name] ?? null))}`;
         if (!this.drawnSites.has(drawing)) {
             this.drawnSites.add(drawing);
             return true;
         }
+        const named = site.matcherFields
+            .filter((field) => matcher[field.name] !== undefined)
+            .map((field) => `${field.name} "${matcher[field.name]}"`);
         let target = site.slot;
-        if (keyed)
-            target = matcher.id === undefined ? `every ${site.slot}` : `${site.slot} id "${matcher.id}"`;
+        if (site.matcherFields.length > 0) {
+            target = named.length === 0 ? `every ${site.slot}` : `${site.slot} ${named.join(', ')}`;
+        }
         this.report('EXTENSION_DUPLICATE_ENTRY', node, `second ${UI_RENDER_EVENT} for ${target}`);
         return false;
     }
@@ -229,12 +231,19 @@ class RegistrationReader {
         const missing = site.matcherFields
             .filter((field) => field.required && matcher[field.name] === undefined)
             .map((field) => field.name);
-        if (unexpected.length === 0 && missing.length === 0)
-            return true;
-        this.report('EXTENSION_MATCHER_INVALID', node, missing.length > 0
-            ? `${site.slot} needs ${missing.join(', ')}; expected ${uiRenderMatcherText(site)}`
-            : `${site.slot} takes no ${unexpected.join(', ')}; expected ${uiRenderMatcherText(site)}`);
-        return false;
+        if (unexpected.length > 0 || missing.length > 0) {
+            this.report('EXTENSION_MATCHER_INVALID', node, missing.length > 0
+                ? `${site.slot} needs ${missing.join(', ')}; expected ${uiRenderMatcherText(site)}`
+                : `${site.slot} takes no ${unexpected.join(', ')}; expected ${uiRenderMatcherText(site)}`);
+            return false;
+        }
+        if (site.slot === SPINNER_SITE &&
+            matcher.mode !== undefined &&
+            !SPINNER_MODES.includes(matcher.mode)) {
+            this.report('EXTENSION_MATCHER_INVALID', node, `${site.slot} mode must be one of ${SPINNER_MODES.join(', ')}`);
+            return false;
+        }
+        return true;
     }
     reportArity(call, expected) {
         if (call.arguments.length === 2) {

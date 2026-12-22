@@ -59,6 +59,11 @@ const WEBSITE_MANAGEMENT_CODES = [
         errorCode: 'ENTITLEMENT_LIMIT_EXCEEDED',
         message: "You've reached the website deployment limit for your current plan.",
     },
+    {
+        code: 20,
+        errorCode: 'DOMAIN_LIMIT_EXCEEDED',
+        message: 'This website already has the maximum number of domains.',
+    },
 ];
 const WEBSITE_MANAGEMENT_CODE_BY_CODE = new Map(WEBSITE_MANAGEMENT_CODES.map((entry) => [entry.code, entry]));
 const ALIAS_FAIL_CLOSED_CODE = 16;
@@ -161,7 +166,76 @@ export function sanitizeAliasResponse(response) {
     if (code !== 0)
         return canonicalAliasFailure(code);
     const baseResp = sanitizeSuccessfulAliasBaseResp(response);
-    return { code: 0, ...(baseResp ? { base_resp: baseResp } : {}) };
+    // The updated site state travels with a successful unbind, so the caller can
+    // refresh without a second round trip. An unrecognized state is dropped
+    // rather than passed through: the response still succeeds, and the caller
+    // falls back to re-reading the site.
+    const state = sanitizeWebsiteManagementState(response.state);
+    return {
+        code: 0,
+        ...(baseResp ? { base_resp: baseResp } : {}),
+        ...(state ? { state } : {}),
+    };
+}
+/** The state fields a client may read; anything else is dropped. */
+const WEBSITE_STATE_KEYS = new Set([
+    'node_id',
+    'default_url',
+    'watermark_enabled',
+    'watermark_mutable',
+    'alias',
+    'alias_url',
+    'alias_mutable',
+    'updated_at',
+    'deployment_status',
+    'republish_supported',
+    'screenshot_url',
+    'is_legacy_deployment',
+    'display_name',
+    'is_custom_domain',
+    'domains',
+    'domain_limit',
+]);
+/** The domain entry fields a client may read. */
+const WEBSITE_DOMAIN_ENTRY_KEYS = new Set(['domain', 'url', 'created_at']);
+function sanitizeWebsiteManagementState(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return undefined;
+    const state = value;
+    if (Object.keys(state).some((key) => !WEBSITE_STATE_KEYS.has(key)))
+        return undefined;
+    if (!isNonEmptyString(state.node_id) || !isNonEmptyString(state.default_url))
+        return undefined;
+    const sanitized = {};
+    for (const [key, field] of Object.entries(state)) {
+        if (key === 'domains') {
+            const domains = sanitizeWebsiteDomainEntries(field);
+            if (domains)
+                sanitized.domains = domains;
+            continue;
+        }
+        sanitized[key] = field;
+    }
+    return sanitized;
+}
+/** The site's domains, or undefined when the list is not a well-formed list. */
+function sanitizeWebsiteDomainEntries(value) {
+    if (value === undefined)
+        return undefined;
+    if (!Array.isArray(value))
+        return undefined;
+    const entries = [];
+    for (const raw of value) {
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+            return undefined;
+        const entry = raw;
+        if (Object.keys(entry).some((key) => !WEBSITE_DOMAIN_ENTRY_KEYS.has(key)))
+            return undefined;
+        if (!isNonEmptyString(entry.domain) || !isNonEmptyString(entry.url))
+            return undefined;
+        entries.push({ ...entry });
+    }
+    return entries;
 }
 function hasFailedBaseResp(response) {
     const baseResp = response.base_resp;

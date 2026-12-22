@@ -1,7 +1,8 @@
 import { rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, posix, resolve, sep } from 'node:path';
-import { isGitRepo, parsePorcelainStatus } from './changes.js';
+import { configuredRemotes, isGitRepo, parsePorcelainStatus, REMOTE_GIT_ENV } from './changes.js';
 import { git } from './git-process.js';
+import { listWorkspaceGitWorktrees } from './worktrees.js';
 import { isPathInside, resolveWorkspaceWritePath } from './filesystem/workspace-path.js';
 export async function saveWorkspaceFile(manager, workspace, filePath, content) {
     await manager.runMutation(workspace, 'workspace', async () => {
@@ -12,10 +13,85 @@ export async function saveWorkspaceFile(manager, workspace, filePath, content) {
     });
 }
 export async function checkoutBranch(manager, workspace, branch) {
+    if (branch.startsWith('refs/remotes/')) {
+        return manager.runMutation(workspace, 'repository', () => checkoutRemoteBranch(workspace, branch));
+    }
     const invalid = await validateGitBranch(workspace, branch);
     if (invalid)
         return { success: false, error: invalid };
-    return runGitMutation(manager, workspace, ['checkout', branch]);
+    return runGitMutation(manager, workspace, ['switch', '--no-guess', branch]);
+}
+function excludesBranch(mapping, source) {
+    if (!mapping.startsWith('^'))
+        return false;
+    const [prefix = '', suffix] = mapping.slice(1).split('*');
+    if (suffix === undefined)
+        return source === prefix;
+    return (source.startsWith(prefix) &&
+        source.endsWith(suffix) &&
+        source.length >= prefix.length + suffix.length);
+}
+// A single-branch clone needs the selected branch in its fetch list for @{upstream}
+// and future fetches. Leave custom mappings, wildcards and exclusions untouched.
+async function trackInNarrowClone(workspace, remote, branch, mappings) {
+    if (!mappings.length)
+        return false;
+    const upstream = await git(['rev-parse', '--verify', '--symbolic-full-name', '@{u}'], workspace);
+    if (upstream.code === 0)
+        return upstream.stdout.trim() === `refs/remotes/${remote}/${branch}`;
+    for (const mapping of mappings) {
+        const [source, destination] = mapping.split(':');
+        const name = /^\+?refs\/heads\/([^*]+)$/u.exec(source ?? '')?.[1];
+        if (!name || name === branch || destination !== `refs/remotes/${remote}/${name}`)
+            return false;
+    }
+    const result = await git(['remote', 'set-branches', '--add', remote, branch], workspace);
+    return result.code === 0;
+}
+async function checkoutTrackingBranch(workspace, remote, branch, ref) {
+    const refspec = `+refs/heads/${branch}:${ref}`;
+    const fetch = await git(['fetch', '--no-tags', '--no-recurse-submodules', '--refmap=', '--', remote, refspec], workspace, { env: REMOTE_GIT_ENV, timeoutMs: 60_000 });
+    if (fetch.code !== 0)
+        return { success: false, error: 'REMOTE_BRANCH_FETCH_FAILED' };
+    // Git may resolve @{u} via a positive refspec even when a negative one prevents updates.
+    const config = await git(['config', '--get-all', `remote.${remote}.fetch`], workspace);
+    const mappings = config.stdout.split(/\r?\n/u).filter(Boolean);
+    const excluded = mappings.some((mapping) => excludesBranch(mapping, `refs/heads/${branch}`));
+    const args = excluded
+        ? ['checkout', '--no-track', '-b', branch, ref]
+        : ['-c', `remote.${remote}.fetch=${refspec}`, 'checkout', '--track', '-b', branch, ref];
+    const checkout = await git(args, workspace);
+    if (checkout.code !== 0)
+        return toMutationResult(checkout);
+    const tracked = !excluded && (await trackInNarrowClone(workspace, remote, branch, mappings));
+    return {
+        success: true,
+        output: checkout.stdout,
+        ...(!tracked ? { error: 'REMOTE_BRANCH_TRACKING_INCOMPLETE' } : {}),
+    };
+}
+async function checkoutRemoteBranch(workspace, ref) {
+    const remotes = await configuredRemotes(workspace);
+    const remote = remotes?.find((name) => ref.startsWith(`refs/remotes/${name}/`));
+    if (!remote || /^-|=/u.test(remote)) {
+        return { success: false, error: 'Remote not found' };
+    }
+    const branch = ref.slice(`refs/remotes/${remote}/`.length);
+    const invalid = await validateGitBranch(workspace, branch);
+    if (invalid || branch === 'HEAD')
+        return { success: false, error: 'Invalid remote branch' };
+    const local = await git(['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], workspace);
+    if (local.code === 1)
+        return checkoutTrackingBranch(workspace, remote, branch, ref);
+    if (local.code !== 0)
+        return toMutationResult(local);
+    const result = await listWorkspaceGitWorktrees(workspace);
+    if (!result.success || !result.worktrees)
+        return { success: false, error: result.error };
+    if (result.worktrees.some((tree) => tree.branch === branch && !tree.isMain)) {
+        return { success: false, error: 'BRANCH_IN_WORKTREE', output: branch };
+    }
+    return toMutationResult(await git(['switch', '--no-guess', branch], workspace));
 }
 export async function createBranch(manager, workspace, branch) {
     const invalid = await validateGitBranch(workspace, branch);

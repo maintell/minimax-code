@@ -2,7 +2,7 @@ import path from 'node:path';
 import { BUNNY_AGENT_NAME } from '../../bunny/index.js';
 import { stoppedByUser } from '../../session-system/index.js';
 import { renderWakeLine } from '../../turn-system/index.js';
-import { escapeAssignmentData, mcodeStateBlock, panelViewLine, recentProjectLine, resolveStaleStateLine, resolveStateNone, resolveTaskStoppedByUserDetail, resolveTaskStoppedDetail, spaceOverviewLine, STATE_SECTIONS, stateTimeLine, taskRow, taskTakenOverDetail, } from '../../coordinator-text/index.js';
+import { escapeAssignmentData, mcodeStateBlock, panelViewLine, recentProjectLine, resolveStaleStateLine, resolveStateNone, resolveTaskStoppedByUserDetail, resolveTaskStoppedDetail, spaceOverviewLine, STATE_SECTIONS, stateTimeLine, taskRow, taskTakenOverDetail, userMessageLanguageLine, } from '../../coordinator-text/index.js';
 import { renderTaskDelta } from '../state/task-delta.js';
 import { renderContextDelta } from '../state/context-delta.js';
 import { OptionalReads, owedParts, settleOwed, } from '../state/unreadable-items.js';
@@ -29,7 +29,10 @@ export class AssignmentSnapshotService {
         const sources = await this.readSources(context, reads);
         const now = this.shown(this.options.nowMs());
         const tasks = this.tasks(context, sources, baseline, owed);
-        const ledger = this.ledger(baseline, owed, reads);
+        const fullLedgerBudgetTokens = full || owed.has('ledger')
+            ? await this.resolveFullLedgerBudget(context.sessionId)
+            : undefined;
+        const ledger = this.ledger(baseline, owed, reads, fullLedgerBudgetTokens);
         const spaceReadStartedAt = performance.now();
         const contexts = this.contexts(sources.spaceList, baseline, reads);
         const spaceReadMs = Math.round(performance.now() - spaceReadStartedAt);
@@ -39,9 +42,10 @@ export class AssignmentSnapshotService {
             tasks,
             ledger,
             contexts,
-            ui: this.ui(baseline, sources.names, now, reads),
+            ui: this.ui(baseline, sources, now, reads),
             precheck: this.precheck(context, reads),
             overview: await this.overview(sources, full || owed.has('overview'), now, reads),
+            userLanguageLine: userMessageLanguageLine(context.userText),
         };
         const mode = full ? 'full' : 'delta';
         return {
@@ -52,7 +56,7 @@ export class AssignmentSnapshotService {
             mode,
             updates: blockUpdates(parts, reads.skip),
             ...partCounts(parts),
-            ...viewFacts(sources.view),
+            ...viewFacts(sources.view, sources.deleted.isDeletedTask),
             spaceReadMs,
             ...precheckTrace(parts.precheck),
             owed,
@@ -73,12 +77,14 @@ export class AssignmentSnapshotService {
             reads.read('space_list', () => this.options.worklines.list()),
         ]);
         const spaceList = spaces.ok ? spaces.value : [];
+        const deleted = createSnapshotDeletedFilter(view.ok ? view.value.tasks : undefined, this.options.worklines);
         return {
             view,
             previousStart: previous.ok ? previous.value : undefined,
             spaces,
             spaceList,
             names: new Map(spaceList.map((item) => [item.id, item.name])),
+            deleted,
         };
     }
     /** The task section; undefined when the task view could not be read. */
@@ -87,6 +93,7 @@ export class AssignmentSnapshotService {
             return undefined;
         const view = sources.view.value;
         const explained = explainedTasks(context.origin);
+        const isDeletedTask = sources.deleted.isDeletedTask;
         return renderTaskDelta({
             tasks: view.tasks,
             // Tasks a full block could not list are listed as a full block would (spec 7.2).
@@ -98,6 +105,7 @@ export class AssignmentSnapshotService {
             ...(sources.previousStart === undefined
                 ? {}
                 : { previousTurnStartedAt: sources.previousStart }),
+            ...(isDeletedTask ? { isDeletedSpaceTask: isDeletedTask } : {}),
             render: (task, label) => renderTask(task, label, sources.names),
         });
     }
@@ -113,14 +121,25 @@ export class AssignmentSnapshotService {
         }
         return delta;
     }
+    async resolveFullLedgerBudget(sessionId) {
+        try {
+            const resolved = await this.options.resolveFullLedgerBudgetTokens?.(sessionId);
+            return typeof resolved === 'number' && Number.isFinite(resolved) && resolved > 0
+                ? resolved
+                : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
     /** The ledger's lines and baseline entries; undefined when it could not be read. */
-    ledger(baseline, owed, reads) {
+    ledger(baseline, owed, reads, fullBudgetTokens) {
         const render = this.options.ledger;
         if (!render)
             return { lines: [], updates: new Map() };
         // A ledger a full block could not carry is carried whole (spec 7.2).
         const delivered = baseline && !owed.has('ledger') ? ledgerDelivered(baseline) : undefined;
-        const result = reads.readSync('ledger', () => render(delivered));
+        const result = reads.readSync('ledger', () => render(delivered, delivered === undefined && fullBudgetTokens !== undefined ? { fullBudgetTokens } : undefined));
         if (!result.ok)
             return undefined;
         const updates = new Map();
@@ -129,16 +148,21 @@ export class AssignmentSnapshotService {
         return { lines: result.value.lines, updates };
     }
     /** Full state, or only a change of the space the panel shows (spec 9.2). */
-    ui(baseline, names, now, reads) {
+    ui(baseline, sources, now, reads) {
         const read = reads.readSync('ui_view', () => this.options.viewState?.());
         if (!read.ok)
             return { lines: reads.lines('ui_view'), updates: new Map() };
-        const view = read.value;
+        const rawView = read.value;
+        const view = rawView?.spaceId && sources.deleted.isDeletedSpace?.(rawView.spaceId) === true
+            ? { panelOpen: rawView.panelOpen, reportedAtMs: rawView.reportedAtMs }
+            : rawView;
         const space = view?.panelOpen ? (view.spaceId ?? 'all') : 'closed';
         const changed = baseline === undefined || baseline.get(UI_SPACE_KEY) !== space;
         return {
             lines: changed
-                ? [renderView(view && { ...view, reportedAtMs: this.shown(view.reportedAtMs) }, names, now)]
+                ? [
+                    renderView(view && { ...view, reportedAtMs: this.shown(view.reportedAtMs) }, sources.names, now),
+                ]
                 : [],
             updates: new Map([[UI_SPACE_KEY, space]]),
         };
@@ -192,7 +216,9 @@ function spaceLines(spaces, tasks) {
                 projects: (item.projects ?? []).map((project) => safe(path.basename(project))),
                 ...(tasks
                     ? {
-                        openTasks: tasks.filter((task) => task.worklineId === item.id && !task.assignment?.completion).length,
+                        openTasks: tasks.filter((task) => task.worklineId === item.id &&
+                            !task.assignment?.completion &&
+                            task.state !== 'stopped').length,
                     }
                     : {}),
             }))
@@ -206,6 +232,7 @@ function bodyLines(parts, sources, now, reads) {
     const allTasks = parts.full || parts.owed.has('tasks');
     return [
         stateTimeLine(now, sources.previousStart),
+        ...(parts.userLanguageLine ? [parts.userLanguageLine] : []),
         ...reads.lines('previous_turn_start'),
         ...parts.ui.lines,
         ...reads.lines('space_list'),
@@ -249,11 +276,13 @@ function partCounts(parts) {
     };
 }
 /** What the block says about the task view; a view that could not be read says nothing. */
-function viewFacts(view) {
+function viewFacts(view, isDeletedSpaceTask) {
     if (!view.ok)
         return { openTaskCount: 0, stale: false, asOfMs: 0 };
     return {
-        openTaskCount: view.value.tasks.filter((item) => !item.assignment?.completion).length,
+        openTaskCount: view.value.tasks.filter((item) => !item.assignment?.completion &&
+            item.state !== 'stopped' &&
+            isDeletedSpaceTask?.(item.session.sessionId) !== true).length,
         stale: view.value.stale,
         asOfMs: view.value.asOfMs,
     };
@@ -309,20 +338,59 @@ function renderView(view, names, now) {
 function safe(value) {
     return escapeAssignmentData(value).replace(/[\r\n]+/g, ' ');
 }
-/**
- * The task lines of a handoff header's state snapshot (spec 12.9): the full
- * state a block without a baseline lists, ordered and capped as 9.3, the rest
- * counted. A stale view says so.
- */
-export function renderTaskSnapshot(view, spaceNames) {
+export function renderTaskSnapshot(view, spaceNames, worklines) {
+    const { isDeletedTask } = createSnapshotDeletedFilter(view.tasks, worklines);
     const tasks = renderTaskDelta({
         tasks: view.tasks,
         baseline: undefined,
         sessionId: '',
         explained: new Set(),
+        ...(isDeletedTask ? { isDeletedSpaceTask: isDeletedTask } : {}),
         render: (task, label) => renderTask(task, label, spaceNames),
     });
     return [...tasks.lines, ...(view.stale ? [resolveStaleStateLine()] : [])];
+}
+function memoizePredicate(fn) {
+    if (!fn)
+        return undefined;
+    const cache = new Map();
+    return (id) => {
+        const hit = cache.get(id);
+        if (hit !== undefined)
+            return hit;
+        const val = fn(id) === true;
+        cache.set(id, val);
+        return val;
+    };
+}
+function buildWorklineBySessionMap(tasks, enabled) {
+    if (!enabled || !tasks)
+        return undefined;
+    return new Map(tasks
+        .filter((task) => Boolean(task?.session?.sessionId && task.worklineId))
+        .map((task) => [task.session.sessionId, task.worklineId]));
+}
+function createSnapshotDeletedFilter(tasks, worklines) {
+    if (!worklines)
+        return {};
+    const deletedSpaces = worklines.deletedSpaceIds?.();
+    const deletedTasks = worklines.deletedSpaceTaskIds?.(deletedSpaces);
+    const fallbackSpace = deletedSpaces ? undefined : memoizePredicate(worklines.isDeletedSpace);
+    const fallbackTask = deletedTasks ? undefined : memoizePredicate(worklines.isDeletedSpaceTask);
+    const isDeletedSpace = deletedSpaces
+        ? (spaceId) => deletedSpaces.has(spaceId)
+        : fallbackSpace;
+    if (!deletedTasks && !fallbackTask && !isDeletedSpace) {
+        return isDeletedSpace ? { isDeletedSpace } : {};
+    }
+    const worklineBySessionId = buildWorklineBySessionMap(tasks, Boolean(isDeletedSpace));
+    const isDeletedTask = (sessionId) => {
+        if (deletedTasks?.has(sessionId) === true || fallbackTask?.(sessionId) === true)
+            return true;
+        const worklineId = worklineBySessionId?.get(sessionId);
+        return Boolean(worklineId && isDeletedSpace?.(worklineId) === true);
+    };
+    return { ...(isDeletedSpace ? { isDeletedSpace } : {}), isDeletedTask };
 }
 function renderTask(item, label, names) {
     const detail = taskDetail(item);

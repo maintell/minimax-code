@@ -21,6 +21,7 @@ const NEW_DATABASE_PRAGMAS = 'PRAGMA auto_vacuum = INCREMENTAL;';
 const CONNECTION_PRAGMAS = `
   PRAGMA busy_timeout = 5000;
   PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -32768;
 `;
 /**
  * Connection PRAGMAs shared by the v2 client and the v1 compatibility connection.

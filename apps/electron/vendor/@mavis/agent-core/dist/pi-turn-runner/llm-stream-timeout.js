@@ -12,16 +12,19 @@ export const LLM_RESUME_STALL_MESSAGE_PREFIX = 'LLM network connection lost afte
 export const LLM_RESUME_STALL_MS = 20_000;
 /**
  * Resolve effective timeouts. Precedence: explicit host config, then the
- * environment override, then the built-in default. Invalid values (negative,
- * non-integer, non-numeric) fall through to the next source.
+ * environment override, then caller fallback defaults, then the built-in
+ * default. Invalid values (negative, non-integer, non-numeric) fall through to
+ * the next source.
  */
-export function resolveLLMStreamTimeouts(config = {}, env = readProcessEnv()) {
+export function resolveLLMStreamTimeouts(config = {}, env = readProcessEnv(), defaults = {}) {
     return {
         firstEventTimeoutMs: validTimeout(config.firstEventTimeoutMs) ??
             parseTimeout(env[LLM_FIRST_EVENT_TIMEOUT_ENV]) ??
+            validTimeout(defaults.firstEventTimeoutMs) ??
             LLM_FIRST_EVENT_TIMEOUT_MS,
         idleTimeoutMs: validTimeout(config.streamIdleTimeoutMs) ??
             parseTimeout(env[LLM_STREAM_IDLE_TIMEOUT_ENV]) ??
+            validTimeout(defaults.idleTimeoutMs) ??
             LLM_STREAM_IDLE_TIMEOUT_MS,
     };
 }

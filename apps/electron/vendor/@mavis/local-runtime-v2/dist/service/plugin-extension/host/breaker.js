@@ -1,3 +1,18 @@
+import { isAbovePromptRenderOptionField } from '@mavis/shared/plugin-extension';
+export function inspectHealth(ledger, traces, diagnostics, filter) {
+    const { pluginId, sessionId } = filter;
+    const health = ledger.snapshot();
+    return {
+        traces: traces.list((trace) => (sessionId === undefined || trace.sessionId === sessionId) &&
+            (pluginId === undefined || trace.layers.some((layer) => layer.plugin === pluginId))),
+        diagnostics: diagnostics.list((entry) => (sessionId === undefined ||
+            entry.sessionId === undefined ||
+            entry.sessionId === sessionId) &&
+            (pluginId === undefined || entry.pluginId === pluginId)),
+        disabledHooks: disabledHooksOf(health.disabledHooks, filter),
+        disabledPlugins: health.disabledRealms.filter((key) => pluginId === undefined || key.startsWith(`${pluginId}@`)),
+    };
+}
 export function breakerKeyOf(parts) {
     return `${parts.pluginId}|${parts.slot}:${parts.entry}|${parts.tier}|${parts.artifactDigest}|${parts.sessionId}`;
 }
@@ -39,8 +54,20 @@ export function entryLabel(matcher) {
         return '*';
     if (matcher.id !== undefined)
         return matcher.id;
-    if (matcher.site !== undefined)
-        return matcher.site;
+    if (matcher.site !== undefined) {
+        const extras = Object.keys(matcher)
+            .filter((key) => key !== 'site' &&
+            key !== 'id' &&
+            !isAbovePromptRenderOptionField(key) &&
+            matcher[key] !== undefined)
+            .sort();
+        if (extras.length === 0)
+            return matcher.site;
+        const encoded = extras
+            .map((key) => `${JSON.stringify(key)}:${JSON.stringify(matcher[key])}`)
+            .join(',');
+        return `${matcher.site}(${encoded})`;
+    }
     if (matcher.server !== undefined) {
         return matcher.tool === undefined ? matcher.server : `${matcher.server}/${matcher.tool}`;
     }
@@ -112,6 +139,15 @@ export class HealthLedger {
         this.unattributed = [];
         return { disabled: [], switchIsolation: true };
     }
+    /** Scoped retry: resets only the given hook breaker and any explicitly disabled realms. */
+    resetHook(breakerKey, realmKeys) {
+        this.failures.delete(breakerKey);
+        this.disabledHooks.delete(breakerKey);
+        for (const realmKey of realmKeys) {
+            this.disabledRealms.delete(realmKey);
+            this.suspects.delete(realmKey);
+        }
+    }
     /**
      * 「重试」: clears the hook breakers `pluginId` has in `sessionId`, and the crash disable and
      * suspicion of the given revisions (the plugin's live revisions in that session).
@@ -179,7 +215,7 @@ export class Ring {
     }
 }
 /** Tripped hook breakers as `inspect` lists them, narrowed to the filter. */
-export function disabledHooksOf(keys, filter) {
+function disabledHooksOf(keys, filter) {
     const hooks = [];
     for (const key of keys) {
         const parts = breakerKeyParts(key);

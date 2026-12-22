@@ -2,9 +2,11 @@
  * Pure mappings from engine, checker and classifier outcomes to the facade's
  * public decision shape. They hold no facade state.
  */
+import { homedir } from 'node:os';
 import path from 'node:path';
-import { formatDecisionReason, reducePermissionClassifierDecision, } from '@mavis/permission';
+import { formatDecisionReason, reducePermissionClassifierDecision, renderConversationContext, } from '@mavis/permission';
 import { createLearnedIntranetHostProbe, IntranetGuard, } from '../../web-fetch/index.js';
+import { readLocalPermissionMode } from '../request-contracts.js';
 import { selectMatchingRule } from '../rules/rule-match.js';
 /** `web_fetch` only reads; a call naming any other method cannot be cleared without a card. */
 const WEB_FETCH_READ_METHODS = new Set(['GET', 'HEAD']);
@@ -224,5 +226,115 @@ export function serializeToolInput(toolName, input) {
 export function formatTimeoutSuffixSeconds(timeoutMs) {
     const secs = Math.round(timeoutMs / 1000);
     return ` (>${secs}s)`;
+}
+const SANDBOX_READ_ONLY_TOOLS = new Set(['read', 'glob', 'grep', 'list']);
+/**
+ * Seeds `edit/write/apply_patch=allow` global rules when `permissionMode === 'acceptEdits'`.
+ * Idempotent: each global rule is only added when missing.
+ */
+export async function seedAcceptEditsAliasRules(deps) {
+    const mode = readLocalPermissionMode(deps.configGetter().permissionMode);
+    if (mode !== 'acceptEdits')
+        return;
+    const existing = await deps.ruleStore.listRules({});
+    const targets = [
+        { toolName: 'edit' },
+        { toolName: 'write' },
+        { toolName: 'apply_patch' },
+    ];
+    const missing = targets.filter((target) => !existing.some((rule) => rule.source === 'global' &&
+        rule.ruleBehavior === 'allow' &&
+        rule.ruleValue.toolName === target.toolName &&
+        !rule.ruleValue.ruleContent));
+    if (missing.length === 0)
+        return;
+    await deps.ruleStore.applyUpdate({
+        type: 'addRules',
+        source: 'global',
+        destination: 'global',
+        behavior: 'allow',
+        rules: missing,
+    });
+}
+/** Built-in skill assets may be read without granting access to private runtime state. */
+export function resolvePermissionSandboxAllowPaths(dataDir, toolName, workingDirectory, agentName) {
+    if (!SANDBOX_READ_ONLY_TOOLS.has(toolName))
+        return [];
+    const candidates = [];
+    for (const root of [dataDir, path.join(homedir(), '.minimax')]) {
+        if (!root)
+            continue;
+        candidates.push(path.resolve(root, 'skills'), path.resolve(root, '.builtin-skills'), path.resolve(root, 'ptc'));
+        if (agentName)
+            candidates.push(path.resolve(root, 'agents', agentName, 'skills'));
+    }
+    const unique = Array.from(new Set(candidates));
+    if (!workingDirectory)
+        return unique;
+    const resolvedWorkspace = path.resolve(workingDirectory);
+    return unique.filter((candidate) => {
+        const withSep = candidate.endsWith(path.sep) ? candidate : candidate + path.sep;
+        return !resolvedWorkspace.startsWith(withSep) && resolvedWorkspace !== candidate;
+    });
+}
+export async function resolvePermissionWorkingDirectory(deps, sessionId, agentName) {
+    let resolvedAgent = agentName;
+    if (sessionId) {
+        const session = await deps.getSessionById(sessionId);
+        if (session?.workspaceDir)
+            return session.workspaceDir;
+        resolvedAgent = resolvedAgent ?? session?.agentName;
+    }
+    if (resolvedAgent) {
+        const agent = await deps.getLocalAgent(resolvedAgent);
+        if (agent?.defaultWorkspaceDir)
+            return agent.defaultWorkspaceDir;
+        return path.join(deps.configGetter().dataDir, 'agents', resolvedAgent, 'workspace');
+    }
+    return homedir();
+}
+/**
+ * Resolves only an actual session or agent workspace. Never returns the general
+ * permission-context fallback (`homeDir`/`dataDir`), because that fallback must
+ * not become a write/delete safety boundary.
+ */
+export async function resolveExplicitPermissionWorkspaceDirectory(deps, sessionId, agentName) {
+    let resolvedAgent = agentName;
+    if (sessionId) {
+        const session = await deps.getSessionById(sessionId);
+        if (session?.workspaceDir)
+            return session.workspaceDir;
+        resolvedAgent = resolvedAgent ?? session?.agentName;
+    }
+    if (!resolvedAgent)
+        return undefined;
+    return (await deps.getLocalAgent(resolvedAgent))?.defaultWorkspaceDir;
+}
+export async function buildPermissionConversationContext(messageStore, sessionId, inlineLatest, inlineRecent) {
+    if (inlineLatest !== undefined || inlineRecent !== undefined) {
+        return renderConversationContext({
+            latestUserMessages: inlineLatest,
+            recentMessages: inlineRecent,
+        });
+    }
+    if (!sessionId || !messageStore)
+        return '';
+    try {
+        const [latest, recent] = await Promise.all([
+            messageStore.listRecentDisplayMessages(sessionId, {
+                limit: 3,
+                role: 'user',
+                excludePermissionResponses: true,
+            }),
+            messageStore.listRecentDisplayMessages(sessionId, { limit: 5 }),
+        ]);
+        return renderConversationContext({
+            latestUserMessages: latest,
+            recentMessages: recent,
+        });
+    }
+    catch {
+        return '';
+    }
 }
 //# sourceMappingURL=verdict-mapping.js.map

@@ -118,6 +118,7 @@ let CloudReadTool = (() => {
                     toolName: ReadToolDef.name,
                     absolutePath: abs,
                     pages: input.pages,
+                    pdfOffset: input.pdf_offset,
                     signal,
                 });
             }
@@ -132,10 +133,11 @@ let CloudReadTool = (() => {
             // pi `AgentTool.execute(toolCallId, params, signal?, onUpdate?)` 接受
             // signal 参数;FS 操作本身基本是同步的,这里把 signal 透下去主要为了
             // 对齐合约和让 read 大文件分块时也能 cooperative cancel。
-            // `pages` 被剥掉:pi 的 read schema 不认识它,模型偶尔会对非 PDF 文件
-            // 误传 pages。
-            const { pages: _pages, ...piInput } = input;
-            const res = await this.tool.execute('', { ...piInput, path: abs }, signal);
+            // pi 不接受 PDF 的页码和页内游标。
+            const piInput = { ...input, path: abs };
+            delete piInput.pages;
+            delete piInput.pdf_offset;
+            const res = await this.tool.execute('', piInput, signal);
             return piReadResultToToolResult(ReadToolDef.name, res, {
                 offset: input.offset,
             });

@@ -367,6 +367,30 @@ export async function readApiLog(call, source) {
     const raw = response?.body ?? result.stdout;
     return { ...(source.full ? fullLog(raw) : tailLog(raw)), webUrl: source.webUrl };
 }
+/** Files larger than this are not decoded for diff context expansion. */
+export const MAX_MR_FILE_CONTENT_BYTES = 2 * 1024 * 1024;
+const BINARY_SNIFF_BYTES = 8 * 1024;
+export function decodeFileContentBytes(bytes) {
+    if (bytes.byteLength > MAX_MR_FILE_CONTENT_BYTES)
+        return { tooLarge: true, binary: false };
+    const sample = bytes.subarray(0, Math.min(bytes.byteLength, BINARY_SNIFF_BYTES));
+    if (sample.includes(0))
+        return { tooLarge: false, binary: true };
+    return {
+        content: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'),
+        tooLarge: false,
+        binary: false,
+    };
+}
+/** Reads raw file bytes at a commit through the CLI's api command. */
+export async function readRawFileContent(call, source) {
+    const headerArgs = (source.headers ?? []).flatMap((header) => ['-H', header]);
+    const { result, response } = await call(['api', '--include', '--hostname', source.host, ...headerArgs, source.apiPath], { include: true, binary: true });
+    const bytes = response?.bodyBytes ??
+        result.stdoutBytes ??
+        new Uint8Array(Buffer.from(response?.body ?? result.stdout, 'utf8'));
+    return decodeFileContentBytes(bytes);
+}
 /** A file's unified diff from the first hunk on, and the lines it adds and removes. */
 export function readPatch(diff) {
     const start = diff.startsWith('@@') ? 0 : diff.indexOf('\n@@') + 1;

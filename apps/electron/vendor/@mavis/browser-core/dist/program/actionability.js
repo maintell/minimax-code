@@ -4,7 +4,7 @@ import { delay, isRecord } from '../browser-state.js';
 import { isBrowserOperationInterruption } from '../operation-timeout.js';
 import { BrowserProgramError, locatorAmbiguous, locatorNotFound, notActionable, programCandidateFromSelector, } from './errors.js';
 import { callAtLocator, callProgramPage } from './locator-resolver.js';
-import { describeProgramLocator } from './types.js';
+import { describeProgramLocator, formatProgramLocatorExpression, } from './types.js';
 const NARROWING_STEPS = new Set(['css', 'nth', 'filter']);
 const MAX_BLOCKER_TAG_CHARS = 24;
 const MAX_BLOCKER_TEXT_CHARS = 60;
@@ -112,7 +112,44 @@ export async function retryUntilOk(state, locator, request, timeoutMs, selectMut
         throw locatorNotFound(target, timeoutMs, candidates?.map(programCandidateFromSelector));
     }
     const reason = last.reason;
-    throw notActionable(target, reason, timeoutMs, await withBlockerControls(state, notActionableFacts(last), reason, (explain) => callAtLocator(state, locator, explain)));
+    const facts = await withBlockerControls(state, notActionableFacts(last), reason, (explain) => callAtLocator(state, locator, explain));
+    const visible = reason === 'hidden' ? await visibleAlternatives(state, locator) : undefined;
+    throw notActionable(target, reason, timeoutMs, {
+        ...facts,
+        ...(visible ? { visibleMatches: visible.count } : {}),
+        ...(visible?.locator ? { visibleLocator: visible.locator } : {}),
+    });
+}
+/**
+ * For a hidden target picked with nth(), first() or last(): how many of the
+ * elements it was picked from are visible, and when exactly one is, the
+ * locator that names it alone. Pages keep hidden copies of what they show
+ * (Magento's sticky grid header repeats every column header and checkbox),
+ * and the first match is often the hidden one (bench: 68 of 110
+ * NOT_ACTIONABLE were "inside a collapsed container"). The pick is never
+ * redirected: nth() keeps its meaning, the error only names the alternative.
+ * Best effort: undefined when unknown or none is visible.
+ */
+async function visibleAlternatives(state, locator) {
+    if (locator.chain[locator.chain.length - 1]?.by !== 'nth')
+        return undefined;
+    const visible = {
+        ...locator,
+        chain: [...locator.chain.slice(0, -1), { by: 'filter', visible: true }],
+    };
+    try {
+        const response = await callAtLocator(state, visible, { kind: 'count' });
+        const count = typeof response.count === 'number' ? response.count : 0;
+        if (count === 0)
+            return undefined;
+        const executable = count === 1 ? formatProgramLocatorExpression(visible) : undefined;
+        return executable ? { count, locator: executable } : { count };
+    }
+    catch (error) {
+        if (isBrowserOperationInterruption(error))
+            throw error;
+        return undefined;
+    }
 }
 /**
  * Adds to a blocked target's facts what its page offers: the toggle of a

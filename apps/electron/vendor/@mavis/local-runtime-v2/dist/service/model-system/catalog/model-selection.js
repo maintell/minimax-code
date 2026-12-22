@@ -4,6 +4,7 @@ import { ThinkingLevel } from '@mavis/protocol';
 import { isThinkingEffortDisabled, modelRefForModel, normalizeModelThinkingEffort, normalizeModelThinkingEffortOptions, withMinimumModelThinking, } from '../resolution/model-ref.js';
 import { DEFAULT_MODEL_PRESETS, deliveredDefaultModelId, getRuntimePresetKey, isLegacyManagedMinimaxProvider, listRouteModelIds, readProviderDefaultFlashModel, resolveModelCallRoute, resolveModelReplacement, } from '@mavis/config';
 import { LocalModelProviderError, } from '../contracts.js';
+import { MIN_MODEL_CONTEXT_WINDOW } from '../connectivity/context-window-floor.js';
 import { parseProviderId, parseSourceQualifiedModelKey } from '../resolution/model-key.js';
 import { modelConfigForRef } from './list-models.js';
 export { isThinkingEffortDisabled };
@@ -155,7 +156,7 @@ function sanitizeStoredThinking(modelConfig, managed, thinking) {
 function isPositiveContextWindow(value) {
     return (value !== undefined &&
         Number.isSafeInteger(value) &&
-        value > 0 &&
+        value >= MIN_MODEL_CONTEXT_WINDOW &&
         value <= MAX_SAFE_CONTEXT_LIMIT);
 }
 function isAcceptedManagedContextLimit(modelConfig, contextLimit) {

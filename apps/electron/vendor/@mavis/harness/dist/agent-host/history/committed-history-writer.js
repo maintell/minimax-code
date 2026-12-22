@@ -1,4 +1,4 @@
-import { observeCompactionBestEffort, readCompactionAttemptId, readCompactionLifecycleMetadata, withCompactedComputerUseHistory, } from '../compaction/context-compaction.js';
+import { compactionFailureCode, observeCompactionBestEffort, readCompactionAttemptId, readCompactionLifecycleMetadata, withCompactedComputerUseHistory, } from '../compaction/context-compaction.js';
 import { hasComputerUseHistory } from '../runner/eval-reporter.js';
 import { takeCompactionModelRole } from '../compaction/token-usage.js';
 import { endToolSearchWindow, forgetToolSearchAnnouncements } from '../tools/tool-search.js';
@@ -385,6 +385,7 @@ export class AgentHostCommittedHistoryWriter {
                 context,
                 attemptId: metadata.attemptId,
                 status: 'failed',
+                errorCode: compactionFailureCode(error),
                 compactionId: metadata.compactionId,
                 ...(metadata.tokenUsage === undefined ? {} : { tokenUsage: metadata.tokenUsage }),
                 ...(modelRole === undefined ? {} : { modelRole }),
@@ -416,6 +417,7 @@ export class AgentHostCommittedHistoryWriter {
             context,
             attemptId,
             status: 'failed',
+            errorCode: compactionFailureCode(error),
             ...(metadata ? { compactionId: metadata.compactionId } : {}),
             ...(metadata?.tokenUsage === undefined ? {} : { tokenUsage: metadata.tokenUsage }),
             ...(modelRole === undefined ? {} : { modelRole }),

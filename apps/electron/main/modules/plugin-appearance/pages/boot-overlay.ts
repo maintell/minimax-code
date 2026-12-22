@@ -11,42 +11,6 @@ export function shouldCreateBootOverlay(kind, alreadyAttempted) {
  * translucent, the main window shows through as it is at that moment.
  */
 export let BOOT_OVERLAY_BACKGROUND = '#00000000';
-export let BOOT_TITLEBAR_SAMPLE_INTERVAL_MS = 500;
-function startTitlebarSampling(options) {
-    let handle = null;
-    let disposed = false;
-    const schedule = () => {
-        if (disposed || handle !== null || options.contents.isDestroyed())
-            return;
-        handle = options.setTimeout(() => void tick(), options.intervalMs);
-    };
-    const tick = async () => {
-        handle = null;
-        if (disposed || options.contents.isDestroyed())
-            return;
-        let frame = null;
-        try {
-            frame = await options.capture(options.contents);
-        }
-        catch {
-            frame = null;
-        }
-        if (disposed || options.contents.isDestroyed())
-            return;
-        if (frame)
-            options.titlebar.updateFromFrame(frame);
-        schedule();
-    };
-    return {
-        schedule,
-        dispose() {
-            disposed = true;
-            if (handle !== null)
-                options.clearTimeout(handle);
-            handle = null;
-        },
-    };
-}
 function isEscape(input) {
     return input.type === 'keyDown' && input.key === 'Escape';
 }
@@ -113,29 +77,7 @@ export class BootOverlayController {
         const contents = view.webContents;
         view.setBackgroundColor(BOOT_OVERLAY_BACKGROUND);
         window.contentView.addChildView(view);
-        const layout = () => {
-            if (window.isDestroyed())
-                return;
-            const [width = 0, height = 0] = window.getContentSize();
-            view.setBounds({ x: 0, y: 0, width, height });
-        };
-        layout();
         const cleanup = [];
-        const titlebar = this.deps.holdTitlebar?.(window) ?? null;
-        const titlebarSampler = titlebar
-            ? startTitlebarSampling({
-                titlebar,
-                contents,
-                capture: (target) => this.deps.capture(target),
-                intervalMs: this.deps.titlebarSampleIntervalMs ?? BOOT_TITLEBAR_SAMPLE_INTERVAL_MS,
-                setTimeout: this.deps.setTimeout,
-                clearTimeout: this.deps.clearTimeout,
-            })
-            : null;
-        if (titlebarSampler)
-            cleanup.push(() => titlebarSampler.dispose());
-        if (titlebar)
-            cleanup.push(() => titlebar.release());
         const sequence = new BootSequence({
             setTimeout: this.deps.setTimeout,
             clearTimeout: this.deps.clearTimeout,
@@ -145,6 +87,27 @@ export class BootOverlayController {
             onReady: () => this.sendEvent('ready'),
             onEnd: (reason, detail) => this.remove(reason, detail),
         });
+        // Esc belongs to the host: handled before the page, host window controls, or main renderer sees it.
+        const onInput = (event, input) => {
+            if (!isEscape(input))
+                return;
+            event.preventDefault();
+            sequence.escape();
+        };
+        const windowControls = this.deps.createWindowControls?.(window, {
+            onBeforeInputEvent: onInput,
+            onFail: () => sequence.fail('crash'),
+        }) ?? null;
+        if (windowControls)
+            cleanup.push(() => windowControls.dispose());
+        const layout = () => {
+            if (window.isDestroyed())
+                return;
+            const [width = 0, height = 0] = window.getContentSize();
+            view.setBounds({ x: 0, y: 0, width, height });
+            windowControls?.layout();
+        };
+        layout();
         const active = { window, view, page, sequence, cleanup };
         this.active = active;
         this.deps.log(`[PluginBoot] shown plugin=${page.pluginKey} url=${page.url}`);
@@ -153,22 +116,13 @@ export class BootOverlayController {
         const onWindowClosed = () => this.remove('fallback', 'load-failed');
         window.on('closed', onWindowClosed);
         cleanup.push(() => window.removeListener('closed', onWindowClosed));
-        // Esc belongs to the host: handled before the page (or the renderer) sees it.
-        const onInput = (event, input) => {
-            if (!isEscape(input))
-                return;
-            event.preventDefault();
-            sequence.escape();
-        };
         contents.on('before-input-event', onInput);
         window.webContents.on('before-input-event', onInput);
         cleanup.push(() => window.webContents.removeListener('before-input-event', onInput));
         hardenPageContents(contents);
         const watch = createFirstFrameWatch({
             capture: () => this.deps.capture(contents),
-            onPainted: (frame) => {
-                titlebar?.updateFromFrame(frame);
-                titlebarSampler?.schedule();
+            onPainted: () => {
                 this.deps.log('[PluginBoot] first-frame');
             },
             onMissing: () => sequence.fail('no-first-frame'),

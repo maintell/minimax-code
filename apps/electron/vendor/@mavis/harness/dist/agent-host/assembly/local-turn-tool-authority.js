@@ -23,20 +23,25 @@ const COORDINATOR_ONLY_TOOL_NAMES = new Set([
 ]);
 /**
  * Tools a coordinator never needs, whatever its declaration says. Deploying a site,
- * authoring a model access extension and keeping an in-turn todo list are execution
- * work: the coordinator dispatches them like any other task instead of running them
- * itself, so the definitions only cost it context. Every other Agent keeps all three.
+ * authoring a model access extension, keeping an in-turn todo list and rendering
+ * inline GenUI cards are execution work: the coordinator dispatches them like any
+ * other task instead of running them itself, so the definitions only cost it context.
+ * Every other Agent keeps them.
  */
 const COORDINATOR_DROPPED_TOOL_NAMES = new Set([
     'website_deploy',
     'model_access_extension',
     'todowrite',
+    'show_widget',
 ]);
 const COORDINATOR_INLINE_CRON_TOOL_NAMES = new Set([
     'cron_create',
     'cron_read',
     'cron_update',
     'cron_delete',
+    // On demand for every other Agent, inline for a coordinator: its system
+    // prompt tells it to call self_reminder directly.
+    'self_reminder',
 ]);
 /**
  * Tools a coordinator never sees, read from the namespace registry's
@@ -50,7 +55,6 @@ const COORDINATOR_INLINE_CRON_TOOL_NAMES = new Set([
 const COORDINATOR_HIDDEN_TOOL_NAMES = new Set(coordinatorHiddenToolNames());
 const COORDINATOR_CLI_KEPT_TOOL_NAMES = new Set([
     ...BUNNY_SPACE_TOOL_NAMES,
-    'self_reminder',
     ...COORDINATOR_INLINE_CRON_TOOL_NAMES,
 ]);
 export const DELEGATION_TOOL_NAMES = new Set(['task', 'task_append']);
@@ -184,7 +188,7 @@ function coordinatorHelperTaskDescription(helperAgents) {
     const roleLines = normalized.map((role) => isCanonicalSubagentRole(role) ? `- ${role} — ${SUBAGENT_ROLES[role].whenToUse}` : `- ${role}`);
     const allowedList = normalized.map((role) => `\`${role}\``).join(', ');
     return [
-        'Launch a read-only verification child Agent in the foreground of the current turn.',
+        'Launch a read-only verification child Agent in the background to audit a deliverable without blocking this turn.',
         '',
         '## When to use',
         `Use only to audit or verify an existing task deliverable against acceptance criteria when direct read-only inspection is not enough. Allowed agent_name: ${allowedList}. Never use task for investigation, evidence collection, or production work; dispatch a visible task with assignment_create instead.`,
@@ -194,14 +198,15 @@ function coordinatorHelperTaskDescription(helperAgents) {
         '',
         '## Context and execution',
         '- The child has no parent conversation history. Provide a self-contained prompt with the deliverable, acceptance criteria, and files or artifacts to check. Never say "continue the work above".',
-        '- The child always runs in the foreground of this turn (run_in_background is forced to false) and cannot modify project files.',
+        '- The child cannot modify project files. When native task_output is available, it starts in the background by default and returns a task_id immediately; end the turn to wait for the automatic background_task wake-up, then read its findings with task_output (do not set run_in_background=false to block the main conversation).',
         `- ${COORDINATOR_TASK_REACH_SESSION_SENTENCE}`,
     ].join('\n');
 }
 /**
  * A coordinator's sub-agents are its declared helpers; anything else becomes delegated work.
- * A helper runs in the foreground, so its result lands in the same turn: a review turn never
- * closes a task while a helper it started is still checking (spec 3.8).
+ * Helpers run asynchronously in the background by default so verification does not block the
+ * main conversation; AssignmentReportService keeps reviewed tasks open until the background
+ * helper finishes and its completion notification is delivered.
  */
 function restrictTaskToHelperAgents(tool, helperAgents) {
     const allowed = new Set(helperAgents.map((name) => name.trim().toLowerCase()));
@@ -223,8 +228,7 @@ function restrictTaskToHelperAgents(tool, helperAgents) {
                         isError: true,
                     });
                 }
-                const foreground = { ...input, run_in_background: false };
-                return tool.impl.execute(ctx, foreground, signal, onUpdate);
+                return tool.impl.execute(ctx, input, signal, onUpdate);
             },
         },
     };

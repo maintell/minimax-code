@@ -92,6 +92,104 @@ export function isFunctionWithBody(typescript, node) {
 export function isInlineFunction(typescript, node) {
     return typescript.isArrowFunction(node) || typescript.isFunctionExpression(node);
 }
+export function isTypeOnlyNode(t, node) {
+    return (t.isTypeNode(node) ||
+        t.isInterfaceDeclaration(node) ||
+        t.isTypeAliasDeclaration(node) ||
+        t.isTypeParameterDeclaration(node) ||
+        t.isHeritageClause(node) ||
+        (t.isImportDeclaration(node) && node.importClause?.isTypeOnly === true));
+}
+let referenceKinds;
+function getReferenceKinds(t) {
+    const kind = t.SyntaxKind;
+    referenceKinds ??= {
+        never: new Set([
+            kind.QualifiedName,
+            kind.MetaProperty,
+            kind.JsxAttribute,
+            kind.JsxClosingElement,
+            kind.ImportSpecifier,
+            kind.ExportSpecifier,
+            kind.ImportClause,
+            kind.NamespaceImport,
+            kind.ImportEqualsDeclaration,
+            kind.LabeledStatement,
+            kind.BreakStatement,
+            kind.ContinueStatement,
+        ]),
+        named: new Set([
+            kind.PropertyAssignment,
+            kind.PropertyDeclaration,
+            kind.MethodDeclaration,
+            kind.GetAccessor,
+            kind.SetAccessor,
+            kind.EnumMember,
+            kind.VariableDeclaration,
+            kind.Parameter,
+            kind.FunctionDeclaration,
+            kind.FunctionExpression,
+            kind.ClassDeclaration,
+            kind.ClassExpression,
+            kind.EnumDeclaration,
+            kind.ModuleDeclaration,
+        ]),
+    };
+    return referenceKinds;
+}
+export function isValueReference(t, id) {
+    const parent = id.parent;
+    if (t.isPropertyAccessExpression(parent))
+        return parent.expression === id;
+    if (t.isBindingElement(parent))
+        return parent.initializer === id;
+    const kinds = getReferenceKinds(t);
+    if (kinds.never.has(parent.kind))
+        return false;
+    if (kinds.named.has(parent.kind))
+        return parent.name !== id;
+    return true;
+}
+/** Bind one AST in memory. Extension imports are virtual, so no dependency types are needed. */
+export function sourceValueSymbols(t, source) {
+    const readSource = (file) => (file === source.fileName ? source : undefined);
+    const program = t.createProgram([source.fileName], { allowJs: true, noResolve: true, noLib: true, types: [], jsx: t.JsxEmit.Preserve }, {
+        getSourceFile: readSource,
+        getDefaultLibFileName: () => '',
+        writeFile: () => { },
+        getCurrentDirectory: () => '',
+        getCanonicalFileName: (file) => file,
+        useCaseSensitiveFileNames: () => true,
+        getNewLine: () => '\n',
+        fileExists: (file) => readSource(file) !== undefined,
+        readFile: (file) => readSource(file)?.text,
+    });
+    const checker = program.getTypeChecker();
+    return (id) => {
+        const symbol = t.isShorthandPropertyAssignment(id.parent)
+            ? checker.getShorthandAssignmentValueSymbol(id.parent)
+            : checker.getSymbolAtLocation(id);
+        return resolveParameterReference(t, checker, id, symbol);
+    };
+}
+/** A default parameter does not see declarations hoisted within the function body. */
+function resolveParameterReference(t, checker, id, initial) {
+    let symbol = initial;
+    let child = id;
+    for (let owner = child.parent; symbol?.valueDeclaration && owner; owner = owner.parent) {
+        if (t.isParameter(child) && isFunctionWithBody(t, owner) && owner.body) {
+            const declaration = symbol.valueDeclaration;
+            if (declaration.pos >= owner.body.pos && declaration.end <= owner.body.end) {
+                symbol =
+                    t.isFunctionExpression(owner) && owner.name?.text === id.text
+                        ? checker.getSymbolAtLocation(owner.name)
+                        : checker.resolveName(id.text, owner.parent, t.SymbolFlags.Value | t.SymbolFlags.Alias, false);
+            }
+        }
+        child = owner;
+    }
+    return symbol;
+}
 const PRAGMA = /@jsx(ImportSource|Runtime|Frag)?(?![\w-])[ \t]*(\S*)/gu;
 const HOST_PRAGMA_VALUES = {
     ImportSource: EXTENSION_JSX_IMPORT_SOURCE,

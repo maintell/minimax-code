@@ -65,6 +65,40 @@ function decodeAgentModel(params) {
         throw new HostConnectorProtocolError('Host Connector request is invalid');
     return { model: selection };
 }
+/** `session.run` runs on the session's own model and agent, so neither may be passed. */
+export function encodeAgentSessionRunParams(input) {
+    if (!isRecord(input) ||
+        typeof input.text !== 'string' ||
+        !isBoundedIdentifier(input.sessionId) ||
+        input.model !== undefined ||
+        input.agent !== undefined ||
+        !absentOr(input.whenBusy, isMiniAppAgentWhenBusy)) {
+        throw agentClientError('INVALID_ARGUMENTS');
+    }
+    return {
+        sessionId: input.sessionId,
+        text: input.text,
+        ...(input.whenBusy === undefined ? {} : { whenBusy: input.whenBusy }),
+    };
+}
+function decodeAgentSessionRunParams(params) {
+    if (!params ||
+        !hasOptionalKeys(params, ['sessionId', 'text'], ['whenBusy', 'observe']) ||
+        !isBoundedIdentifier(params.sessionId) ||
+        typeof params.text !== 'string' ||
+        !isOptional(params, 'whenBusy', isMiniAppAgentWhenBusy) ||
+        !isOptional(params, 'observe', isBoolean)) {
+        throw new HostConnectorProtocolError('Host Connector request is invalid');
+    }
+    return {
+        params: {
+            sessionId: params.sessionId,
+            text: params.text,
+            ...(isMiniAppAgentWhenBusy(params.whenBusy) ? { whenBusy: params.whenBusy } : {}),
+        },
+        observe: params.observe === true,
+    };
+}
 export function encodeAgentCreateParams(input) {
     if (input === undefined)
         return {};
@@ -231,6 +265,10 @@ const AGENT_RESULT_DECODERS = {
         : undefined,
     'agent.run': decodeAgentTurnResult,
     'agent.answer': decodeAgentTurnResult,
+    // The user's session keeps its questionnaires; a result naming one is not this contract.
+    'agent.sessionRun': (value) => isRecord(value) && value.pendingQuestion === undefined
+        ? decodeAgentTurnResult(value)
+        : undefined,
     'agent.observe': (value) => (value === null ? { value: undefined } : undefined),
     'agent.sessions': (value) => {
         const sessions = readSessionList(value);
@@ -301,6 +339,7 @@ function decodeNoParams(params) {
 const AGENT_REQUEST_DECODERS = {
     'agent.run': decodeAgentRunParams,
     'agent.answer': decodeAgentAnswerParams,
+    'agent.sessionRun': decodeAgentSessionRunParams,
     'agent.reply': (params) => ({ params: decodeAgentReplyParams(params) }),
     'agent.create': (params) => ({ params: decodeAgentCreateParams(params) }),
     'agent.models': decodeNoParams,

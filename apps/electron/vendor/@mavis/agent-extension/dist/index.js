@@ -20,4 +20,5 @@ export { PLAN_MODE_GUIDANCE, planModeExtension, renderPlanModeReminder, } from '
 export { MiniAppLifecycleError, createMiniAppControlExtension, MINIAPP_TOOL_DEFINITION, } from './miniapp.js';
 export { PluginExtensionAuthoringError, createPluginExtensionAuthoringExtension, } from './plugin-extension.js';
 export { createPptPreviewExtension, } from './ppt-preview.js';
+export { buildConnectorWorkspaceScopeKey, buildProposedPermissionRules, evaluateComputeEnvToolPermission, inferComputeEnvHomeDir, inferComputeEnvPlatform, isComputeEnvPermissionEnabled, normalizeComputeEnvPermissionMode, parsePersistedConnectorRules, } from './connector-permission.js';
 //# sourceMappingURL=index.js.map

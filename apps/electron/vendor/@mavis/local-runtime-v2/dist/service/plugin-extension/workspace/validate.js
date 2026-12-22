@@ -4,13 +4,15 @@ import { readExtensionCandidatePackage } from '../../plugin-system/index.js';
 import { readSdkPackageVersion } from '../authoring/editor-types.js';
 import { createExtensionCandidate } from './candidate.js';
 import { compileExtensionModule, extensionCompilerFingerprint } from './compile.js';
+import { compileSurfaceBundle } from './island/bundle.js';
 import { scanExtensionSources, scanJsxPragmas, sortDiagnostics } from './scan.js';
 import { isExtensionSourceFile } from './syntax.js';
 const MANIFEST = '.minimax-plugin/plugin.json';
 /**
  * preview ①②: candidate snapshot + digest → the plugin system reads the package once (manifest,
- * declared MCP servers, `hooks.json#modules`) → JSX pragma check → esbuild → syntax scan of the
- * bundled modules. A `ValidatedArtifact` exists only when no error-level diagnostic was raised.
+ * declared MCP servers, `hooks.json#modules`) → JSX pragma check → esbuild (rewriting the
+ * `<Island module>` literals) → syntax scan of the bundled modules → the surface bundle of the
+ * modules the Islands name. A `ValidatedArtifact` exists only when no error-level diagnostic was raised.
  * Type checking is not part of this step (one.md §6: it runs after activation).
  */
 export async function validateExtensionSource(input) {
@@ -37,11 +39,13 @@ export async function validateExtensionSource(input) {
         stateFiles: sourceFiles,
         siteTable: input.siteTable ?? createSiteTable(),
     });
+    const surface = await compileSurfaces(candidate.root, compiled);
     const result = split([
         ...read.diagnostics,
         ...pragmaDiagnostics,
         ...(compiled.ok ? [] : compiled.diagnostics),
         ...scan.diagnostics,
+        ...surface.diagnostics,
     ]);
     if (!compiled.ok || result.errors.length > 0)
         return result;
@@ -64,11 +68,21 @@ export async function validateExtensionSource(input) {
                 state: scan.state,
             },
             compiled: compiled.compiled,
+            ...surface.artifact,
             compilerFingerprint: await extensionCompilerFingerprint(sdkVersion),
             sdkVersion,
             diagnostics: result.warnings,
         },
     };
+}
+/** The surface bundle of the modules the hooks' Islands name, as artifact fields or diagnostics. */
+async function compileSurfaces(root, compiled) {
+    if (!compiled.ok || compiled.modulePaths.length === 0)
+        return { diagnostics: [], artifact: {} };
+    const surface = await compileSurfaceBundle({ root, modulePaths: compiled.modulePaths });
+    return surface.ok
+        ? { diagnostics: [], artifact: { surfaceBundle: surface.bundle } }
+        : { diagnostics: surface.diagnostics, artifact: {} };
 }
 /**
  * The package as install and the session overlay will see it: the manifest must name this

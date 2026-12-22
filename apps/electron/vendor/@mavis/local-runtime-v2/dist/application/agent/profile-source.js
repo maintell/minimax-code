@@ -28,8 +28,7 @@ export function createV2AgentProfileSource(agentService, configGetter, runtimeOw
                 promptProfile: runtimeOwnerKind === 'tui' ? 'tui' : 'desktop',
                 appMode: session.appMode ?? 'coding',
                 capabilities,
-                memoryEnabled: !isCommandLineRuntimeOwner(runtimeOwnerKind) &&
-                    isLegacyMemoryRecallEnabled(config.memory, agent.agentName),
+                memoryEnabled: isLegacyPromptMemoryEnabled(config, session, agent.agentName, runtimeOwnerKind),
                 cronEnabled: !isCommandLineRuntimeOwner(runtimeOwnerKind),
                 ...bunnyPromptSwitches(config),
                 ...(supportsInlineActions(session, runtimeOwnerKind) ? { inlineActions: true } : {}),
@@ -54,6 +53,7 @@ function bunnyPromptSwitches(config) {
         ...(switches.bunnyHelperAgents ? { bunnyHelperAgents: true } : {}),
         ...(switches.bunnyMemory ? { bunnyMemory: true } : {}),
         ...(switches.bunnyVerdictGate ? { bunnyVerdictGate: true } : {}),
+        ...(switches.bunnyNonZhLocale ? { bunnyNonZhLocale: true } : {}),
     };
 }
 /** Facts that belong to this one Turn, never to the Agent definition. */
@@ -116,6 +116,15 @@ function supportsInlineActions(session, runtimeOwnerKind) {
     return (runtimeOwnerKind === 'electron' &&
         !NO_INLINE_ACTION_SESSION_KINDS.has(session.sessionKind) &&
         !isPeekSession(session));
+}
+function isLegacyPromptMemoryEnabled(config, session, agentName, runtimeOwnerKind) {
+    if (isCommandLineRuntimeOwner(runtimeOwnerKind) || isTaskSession(session))
+        return false;
+    if (session.memoryPolicy?.recallEnabled === false &&
+        session.memoryPolicy?.writeEnabled === false) {
+        return false;
+    }
+    return isLegacyMemoryRecallEnabled(config.memory, agentName);
 }
 export function isCommandLineRuntimeOwner(runtimeOwnerKind) {
     return runtimeOwnerKind === 'cli' || runtimeOwnerKind === 'tui';

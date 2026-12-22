@@ -1,4 +1,4 @@
-import { isMiniAppAgentPermissionDecision, MINIAPP_AGENT_MAX_TEXT_LENGTH, } from '@mavis/shared/miniapp-surface';
+import { HOME_PANEL_OWNER, isMiniAppAgentPermissionDecision, MINIAPP_AGENT_MAX_TEXT_LENGTH, } from '@mavis/shared/miniapp-surface';
 import { isMiniAppAgentWhenBusy, } from './contracts.js';
 import { readMiniAppAgentModelSelection } from './model-selection.js';
 /** Shape checks of untrusted Agent API arguments; availability is checked where it is used. */
@@ -61,5 +61,33 @@ export function invalidReply(input) {
 }
 export function isId(value) {
     return typeof value === 'string' && value.length > 0 && value.length <= MAX_REQUEST_ID_LENGTH;
+}
+/**
+ * The shape of a `sessionRun` and the session it targets. A page outside a chat (no host chat, or
+ * the home panel) must name one; the Node path always must.
+ */
+export function readSessionRunTarget(caller, input) {
+    const invalid = invalidText(input.text) ?? invalidSessionRunOptions(input);
+    if (invalid !== undefined)
+        return { invalid };
+    const sessionId = input.sessionId ?? (caller.source === 'page' ? caller.hostSessionId : undefined);
+    if (!isId(sessionId) || sessionId === HOME_PANEL_OWNER) {
+        return {
+            invalid: input.sessionId === undefined
+                ? 'Mini App session.run needs a sessionId outside a chat'
+                : 'Mini App session.run needs a valid sessionId',
+        };
+    }
+    return { sessionId, ...(input.whenBusy ? { whenBusy: input.whenBusy } : {}) };
+}
+/** `session.run` runs on the session's own model and agent; it may only choose `whenBusy`. */
+function invalidSessionRunOptions(input) {
+    if (('model' in input && input.model !== undefined) ||
+        ('agent' in input && input.agent !== undefined)) {
+        return "Mini App session.run runs on the session's own model and agent";
+    }
+    return input.whenBusy === undefined || isMiniAppAgentWhenBusy(input.whenBusy)
+        ? undefined
+        : 'Mini App Agent whenBusy must be queue or steer';
 }
 //# sourceMappingURL=gateway-input.js.map

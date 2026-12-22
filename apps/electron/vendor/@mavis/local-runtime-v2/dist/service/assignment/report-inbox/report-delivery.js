@@ -5,8 +5,43 @@
  */
 import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
 import { stoppedByRestart, } from '../../session-system/index.js';
-import { sameOrigin } from '../state/origin-routing.js';
-import { canReport, holdOf, newestPerTask, readReportPayload, sameAssignment, } from './report-events.js';
+import { assignmentReportOrigin, checkedByBunny, sameOrigin } from '../state/origin-routing.js';
+import { renderTaskReport } from '../text-review/report-reply.js';
+import { markReviewSummaryChecked } from '../text-review/task-text.js';
+import { MAX_REVIEW_RETRIES } from '../verdict/review-give-up.js';
+import { isVerdictGated } from '../verdict/verdict-gate.js';
+import { canReport, holdOf, newestPerTask, readReportPayload, reportRound, sameAssignment, } from './report-events.js';
+export async function acknowledgeDeliveredReport(pending, target, turnId, deps) {
+    deps.reported.add(pending.key);
+    if (deps.reported.size > 1000) {
+        const oldest = deps.reported.values().next().value;
+        if (oldest)
+            deps.reported.delete(oldest);
+    }
+    const checked = checkedByBunny(pending);
+    // A verdict-gated task is checked by its own review task, not by Bunny's turn: writing
+    // assignment.review here would hand the automatic conclusion path a task the gate owns.
+    const gated = isVerdictGated(pending.assignment);
+    // Only the round this report was made for records it; a newer send keeps its own state.
+    await deps.tasks.recordReport(pending.item.sessionId, pending.assignment, {
+        reportKey: pending.key,
+        ...reportRound(pending),
+        // Only Bunny's own round is reviewed; the user's round is not an approval to check.
+        ...(checked && !gated && pending.item.state === 'completed'
+            ? {
+                review: markReviewSummaryChecked({
+                    sessionId: target,
+                    turnId,
+                    reportKey: pending.key,
+                    summary: pending.summary,
+                }),
+            }
+            : {}),
+    });
+    if (checked && pending.item.state === 'failed')
+        deps.handling.set(pending.item.sessionId, { coordinatorId: target, turnId });
+    deps.onDelivered?.(pending.item.sessionId);
+}
 /** Reports collect this long before they go out (2.12). */
 const REPORT_BEAT_MS = 2000;
 /** A coordinator gets at most this many report Turns within {@link REPORT_RATE_WINDOW_MS}. */
@@ -21,6 +56,80 @@ const REPORT_RATE_WINDOW_MS = 60_000;
  */
 const MAX_HANDED = 256;
 const HANDED_TTL_MS = 120_000;
+export function buildReportBatchMessage(items) {
+    const reports = items.map(renderTaskReport);
+    return {
+        content: reports.map((report) => report.content).join('\n\n'),
+        displayContent: reports.map((report) => report.displayContent).join('\n\n'),
+        attachments: [],
+        origin: assignmentReportOrigin(items, MAX_REVIEW_RETRIES),
+    };
+}
+export async function processInboxReportBatch(events, ports) {
+    if (!ports.writeReviewEnabled) {
+        return ports.deliverReady(events);
+    }
+    const outcomes = new Map();
+    const unpins = [];
+    try {
+        const ready = await collectReadyReports(events, { outcomes, unpins }, ports);
+        if (ready.length > 0) {
+            const readyOutcomes = await ports.deliverReady(ready);
+            ready.forEach((event, index) => {
+                outcomes.set(event.seq, readyOutcomes[index] ?? { kind: 'wait' });
+            });
+        }
+        return events.map((event) => outcomes.get(event.seq) ?? { kind: 'wait' });
+    }
+    finally {
+        for (const unpin of unpins)
+            unpin();
+    }
+}
+/**
+ * Selects inbox report events whose off-chain reply review is ready (pinning cached entries across
+ * delivery) and warms off-chain reviews for still-current uncached entries.
+ */
+async function collectReadyReports(events, state, ports) {
+    const ready = [];
+    const newest = ports.newestSeqs(events);
+    const pendingWarm = [];
+    const parsed = events.map((rawEvent) => {
+        if (!newest.has(rawEvent.seq))
+            return undefined;
+        const event = ports.currentEvent(rawEvent);
+        const sessionId = event.taskSessionId;
+        const payload = sessionId ? ports.readPayload(event.payload) : undefined;
+        if (sessionId && !payload)
+            ports.warnUnreadable(event.seq, sessionId);
+        if (!sessionId || !payload)
+            return undefined;
+        const unpin = ports.pinIfCached(payload.key);
+        if (unpin)
+            state.unpins.push(unpin);
+        return { event, sessionId, payload };
+    });
+    const targets = await Promise.all(parsed.map((item) => item ? ports.currentTarget(item.sessionId, item.event.targetSessionId) : undefined));
+    events.forEach((rawEvent, index) => {
+        const item = parsed[index];
+        const currentTarget = targets[index];
+        if (!item || ports.hasReviewedForTarget(item.payload.key, currentTarget)) {
+            ready.push(rawEvent);
+            return;
+        }
+        pendingWarm.push(async () => {
+            const failed = ports.takeFailure(item.payload.key);
+            if (failed.found)
+                return void state.outcomes.set(rawEvent.seq, { kind: 'failed', error: failed.error });
+            if (!(await ports.stillCurrent(item.sessionId, item.payload)))
+                return void ready.push(rawEvent);
+            ports.warmReplyReview(item.sessionId, item.payload, item.event, currentTarget);
+            state.outcomes.set(rawEvent.seq, { kind: 'later', atMs: ports.retryAtMs() });
+        });
+    });
+    await Promise.all(pendingWarm.map((run) => run()));
+    return ready;
+}
 export class ReportBatchDelivery {
     deps;
     /**
@@ -404,5 +513,20 @@ export class ReportBatchDelivery {
             // Best-effort history audit; never block report delivery on event write.
         }
     }
+}
+export function reportTargetSession({ agents }, assigner) {
+    if (assigner.sessionType === 'root' || assigner.origin === 'root-repair') {
+        return agents.currentRoot(assigner.agentName);
+    }
+    return Promise.resolve(assigner.sessionId);
+}
+/** Where a report goes: the assigner, or the current root when it was the root. */
+export async function resolveReportTarget(options, assignment) {
+    const assigner = await options.sessions.get(assignment.assignerSessionId);
+    if (!assigner)
+        return undefined;
+    return assignment.assignerWasRoot
+        ? options.agents.currentRoot(assignment.assignerAgentName)
+        : reportTargetSession(options, assigner);
 }
 //# sourceMappingURL=report-delivery.js.map

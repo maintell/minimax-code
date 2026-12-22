@@ -236,7 +236,7 @@ function hostedToolMemoryOptions(host, restrictions, input) {
     return { memoryEnabled, memoryReadEnabled, memoryWriteEnabled };
 }
 /**
- * The three namespace Skill gates for one Turn, decided by the same adapters
+ * The four namespace Skill gates for one Turn, decided by the same adapters
  * and the same memory predicate `buildOwnerTurnToolSources` uses. The prompt's
  * Skill catalog is rendered before the Turn's tools exist, so it asks here
  * instead of recomputing availability per call site — which is how the catalog
@@ -251,6 +251,7 @@ function hostedSkillToolGates(host, restrictions, input) {
     return namespacedToolGates({
         desktopToolsAvailable: availability.desktopToolsAvailable,
         cronToolsAvailable: !restrictions.disableCron && availability.cronToolsAvailable,
+        genUiToolsAvailable: availability.genUiToolsAvailable === true,
         memoryToolsAvailable: memoryToolsRegistered({
             memoryFacade: host.memoryFacade,
             memoryEnabled: memory.memoryEnabled,
@@ -261,6 +262,10 @@ function hostedSkillToolGates(host, restrictions, input) {
             memoryReadEnabled: memory.memoryReadEnabled,
             memoryWriteEnabled: memory.memoryWriteEnabled,
         }),
+        // The website adapters are built unconditionally for every Turn with native
+        // tools and need no host adapter, exactly as `namespacedToolAvailability`
+        // answers on the owner path; there is no host fact to ask for.
+        websiteToolsAvailable: true,
     });
 }
 /** Mirrors `buildLocalTurnToolSourcesForHost`: a task child has no Agent memory scope. */

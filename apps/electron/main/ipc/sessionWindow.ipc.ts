@@ -10,9 +10,10 @@
  */
 import { BrowserWindow, ipcMain } from "electron";
 import { IPC_CHANNELS } from "../config/constants";
+import { beginBunnyShortcutWindow, finishBunnyOpenRequest } from "../modules/deeplink/bunny-open";
 import { windowManager } from "../windows/manager";
 import { getUserInfo, onUserInfoChanged, getDesktopConfig } from "./storage.ipc";
-import { closeAllSessionWindows, isSessionWindow, parseSessionWindowTarget, openSessionWindow, listSessionWindowPresence } from "../windows/sessionWindows";
+import { closeAllSessionWindows, parseSessionWindowTarget, openSessionWindow, isSessionWindow, listSessionWindowPresence } from "../windows/sessionWindows";
 function senderWindow(event) {
     if (event.senderFrame !== event.sender.mainFrame)
         return null;
@@ -61,14 +62,8 @@ export function parseSettingsOpenRequest(value) {
 }
 export function setupSessionWindowIPC(options) {
     closeSessionWindowsOnAccountSwitch();
-    ipcMain.handle(IPC_CHANNELS.SESSION_WINDOW_OPEN, async (event, value) => {
-        const sender = senderWindow(event);
-        if (!isMainProductWindow(sender) && !isSessionWindow(sender)) {
-            return { success: false, error: 'unauthorized_sender' };
-        }
-        // Protocol transport keeps one upstream stream per URL path for the whole
-        // app, so a second window would tear down the first window's streams.
-        // Only the per-window MessagePort (direct) transport supports this.
+    const openLocalSession = async (value) => {
+        // Protocol transport shares a stream across every window.
         if (options.runtimeTransportMode !== 'direct') {
             return { success: false, error: 'unsupported_runtime_transport' };
         }
@@ -76,6 +71,33 @@ export function setupSessionWindowIPC(options) {
         if (!target)
             return { success: false, error: 'invalid_session_target' };
         return openSessionWindow(target, getDesktopConfig().sessionWindowLimit);
+    };
+    ipcMain.handle(IPC_CHANNELS.SESSION_WINDOW_OPEN, async (event, value) => {
+        const sender = senderWindow(event);
+        if (!isMainProductWindow(sender) && !isSessionWindow(sender)) {
+            return { success: false, error: 'unauthorized_sender' };
+        }
+        return openLocalSession(value);
+    });
+    ipcMain.handle(IPC_CHANNELS.DEEPLINK_COMPLETE_BUNNY_OPEN, async (event, requestId, sessionId) => {
+        if (!isMainProductWindow(senderWindow(event))) {
+            return { success: false, error: 'unauthorized_sender' };
+        }
+        if (!beginBunnyShortcutWindow(requestId)) {
+            return { success: false, error: 'expired_shortcut_request' };
+        }
+        let opened = false;
+        try {
+            // A missing ID lets the hidden main window recover and show the error.
+            if (!sessionId)
+                return { success: false, error: 'bunny_unavailable' };
+            const result = await openLocalSession({ source: 'local', sessionId, bunnyMain: true });
+            opened = result.success;
+            return result;
+        }
+        finally {
+            finishBunnyOpenRequest(requestId, opened);
+        }
     });
     ipcMain.handle(IPC_CHANNELS.SESSION_WINDOW_OPEN_IN_MAIN, async (event, value) => {
         if (!isSessionWindow(senderWindow(event))) {

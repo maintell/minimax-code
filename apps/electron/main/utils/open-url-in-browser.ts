@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, rmSync, readFileSync } from "node:fs";
+import { readFileSync, rmSync, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 const MAC_APPS = {
@@ -108,29 +108,51 @@ async function windowsExe(browser, deps) {
         .map((base) => path.win32.join(base, ...dir, exe))
         .find((candidate) => deps.exists(candidate));
 }
+function extractPrimaryRegSection(text) {
+    const clean = text.replace(/^\uFEFF/u, '');
+    const firstHeader = /^\[[^\r\n]+\]\r?$/mu.exec(clean);
+    if (!firstHeader)
+        return clean;
+    const bodyStart = firstHeader.index + firstHeader[0].length;
+    const rest = clean.slice(bodyStart);
+    const nextHeader = /^\[[^\r\n]+\]\r?$/mu.exec(rest);
+    return nextHeader ? rest.slice(0, nextHeader.index) : rest;
+}
+function escapeRegValuePattern(valueName) {
+    const regFileEscaped = valueName.replace(/\\/gu, '\\\\').replace(/"/gu, '\\"');
+    return `"${regFileEscaped.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}"`;
+}
 /**
  * `reg export` writes UTF-16LE, while `reg query` prints in the console code
  * page and garbles a non-ASCII path. Read the export file instead.
+ * Omit `valueName` to parse the default (`@`) entry, or pass a value name such as `InstallLocation`.
  */
-export function parseRegExportDefault(text) {
-    const clean = text.replace(/^\uFEFF/u, '');
-    const quoted = /^@="((?:[^"\\]|\\.)*)"\s*$/mu.exec(clean);
+export function parseRegExportValue(text, valueName) {
+    const section = extractPrimaryRegSection(text);
+    const keyPattern = valueName === undefined ? '@' : escapeRegValuePattern(valueName);
+    const quoted = new RegExp(`^${keyPattern}="((?:[^"\\\\]|\\\\.)*)"\\s*$`, 'imu').exec(section);
     if (quoted)
         return quoted[1].replace(/\\(.)/gu, '$1');
-    return parseRegExportHex(clean);
+    return parseRegExportHex(section, keyPattern);
+}
+export function parseRegExportDefault(text) {
+    return parseRegExportValue(text);
 }
 /**
- * A REG_EXPAND_SZ default is exported as `hex(2)`: UTF-16LE bytes that reg.exe wraps over
+ * A REG_EXPAND_SZ value is exported as `hex(2)`: UTF-16LE bytes that reg.exe wraps over
  * several lines, every continuation ending with a backslash. Decode them back to the value.
  */
-function parseRegExportHex(text) {
-    const joined = text.replace(/\\\r?\n[ \t]*/gu, '');
-    const match = /^@=hex\(2\):([0-9a-f,]*)$/imu.exec(joined);
+function parseRegExportHex(section, keyPattern) {
+    const joined = section.replace(/\\\r?\n[ \t]*/gu, '');
+    const match = new RegExp(`^${keyPattern}=hex\\(2\\):([0-9a-f,\\s]*)$`, 'imu').exec(joined);
     if (!match)
         return undefined;
     const bytes = [];
-    for (const part of match[1].split(',')) {
-        const byte = Number.parseInt(part.trim(), 16);
+    for (const raw of match[1].split(',')) {
+        const trimmed = raw.trim();
+        if (!trimmed)
+            continue;
+        const byte = Number.parseInt(trimmed, 16);
         if (!Number.isInteger(byte) || byte < 0 || byte > 0xff)
             return undefined;
         bytes.push(byte);
@@ -141,8 +163,54 @@ function parseRegExportHex(text) {
         .replace(/\u0000+$/u, '');
 }
 /** `REG_EXPAND_SZ` values keep `%ProgramFiles%`; expand them before probing. */
-function expandEnvVars(value, env) {
+export function expandEnvVars(value, env = process.env) {
     return value.replace(/%([^%]+)%/gu, (whole, name) => env[name] ?? whole);
+}
+function tryRemoveTempRegFile(filePath, removeFn) {
+    try {
+        removeFn(filePath);
+    }
+    catch {
+        // Best-effort cleanup: antivirus may briefly hold the exported .reg file.
+    }
+}
+export function readWindowsRegistryValue(key, valueName, io = {}) {
+    const systemRoot = process.env.SystemRoot;
+    const regCommand = systemRoot && path.win32.isAbsolute(systemRoot)
+        ? path.win32.join(systemRoot, 'System32', 'reg.exe')
+        : 'reg';
+    const execReg = io.execReg ??
+        ((command, args, callback) => {
+            execFile(command, [...args], { windowsHide: true, timeout: PROCESS_TIMEOUT_MS }, (error) => {
+                callback(error);
+            });
+        });
+    const readUtf16File = io.readUtf16File ?? ((filePath) => readFileSync(filePath, 'utf16le'));
+    const removeTempFile = io.removeTempFile ?? ((filePath) => rmSync(filePath, { force: true }));
+    return new Promise((resolve) => {
+        const file = path.join(os.tmpdir(), `mavis-reg-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.reg`);
+        try {
+            execReg(regCommand, ['export', key, file, '/y'], (error) => {
+                let value;
+                try {
+                    if (!error) {
+                        value = parseRegExportValue(readUtf16File(file), valueName);
+                    }
+                }
+                catch {
+                    value = undefined;
+                }
+                finally {
+                    tryRemoveTempRegFile(file, removeTempFile);
+                    resolve(value);
+                }
+            });
+        }
+        catch {
+            tryRemoveTempRegFile(file, removeTempFile);
+            resolve(undefined);
+        }
+    });
 }
 function defaultDeps() {
     return {
@@ -150,25 +218,7 @@ function defaultDeps() {
         env: process.env,
         homedir: os.homedir(),
         exists: (filePath) => existsSync(filePath),
-        readRegistryDefault: (key) => new Promise((resolve) => {
-            const file = path.join(os.tmpdir(), `mavis-reg-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.reg`);
-            execFile('reg', ['export', key, file, '/y'], { windowsHide: true, timeout: PROCESS_TIMEOUT_MS }, (error) => {
-                if (error) {
-                    rmSync(file, { force: true });
-                    resolve(undefined);
-                    return;
-                }
-                let value;
-                try {
-                    value = parseRegExportDefault(readFileSync(file, 'utf16le'));
-                }
-                catch {
-                    value = undefined;
-                }
-                rmSync(file, { force: true });
-                resolve(value);
-            });
-        }),
+        readRegistryDefault: (key) => readWindowsRegistryValue(key),
         run: (command, args) => new Promise((resolve, reject) => {
             execFile(command, [...args], { windowsHide: true, timeout: PROCESS_TIMEOUT_MS }, (error) => error ? reject(error) : resolve());
         }),

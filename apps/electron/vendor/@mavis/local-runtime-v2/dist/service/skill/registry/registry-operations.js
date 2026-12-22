@@ -6,16 +6,18 @@ import {} from '@mavis/thrift-gen/generated/desktop-service/types';
 import { resolveDataDirVariables } from '@mavis/shared/data-dir-variables';
 import { getBuiltinAgentsDirCandidates } from '../assets/builtin.js';
 import { normalizeLimit, normalizeOptionalNumber, parseCursor, toSkillInfo, } from './registry-views.js';
-import { ambiguousLegacyLocations, ambiguousLegacySkillNames, ambiguousSkillNameError, filterInjectableRegistrySkills, filterSkillsVisibleToAgent, getManagementEntries, isSkillAllowedByBetaFlags, isVisibleLocalSkill, LocalSkillResolutionError, readShippedBuiltinSkillNames, } from './registry-family.js';
+import { ambiguousLegacyLocations, ambiguousLegacySkillNames, ambiguousSkillNameError, filterInjectableRegistrySkills, filterSkillsVisibleToAgent, getManagementEntries, isBlockedBuiltinOverrideEntry, isInjectableBuiltinSkillEntry, isSkillAllowedByBetaFlags, isVisibleLocalSkill, LocalSkillResolutionError, normalizeSkillSelectorName, readShippedBuiltinSkillNames, } from './registry-family.js';
 export function listRegistrySkillSummaries(registry, options) {
     const offset = parseCursor(options.cursor);
     const limit = normalizeLimit(options.limit);
     const scope = normalizeOptionalNumber(options.scope);
     const sourceType = normalizeOptionalNumber(options.sourceType);
     const keyword = options.keyword?.trim().toLowerCase();
+    const builtinSkillNames = readShippedBuiltinSkillNames(registry);
     const filtered = getManagementEntries(registry, options)
         .filter((entry) => isVisibleLocalSkill(entry))
         .filter((entry) => isSkillAllowedByBetaFlags(entry, options.betaFlags))
+        .filter((entry) => isInjectableBuiltinSkillEntry(entry, builtinSkillNames, options.injectableBuiltinSkillNames))
         .filter((entry) => !options.excludeBuiltin || entry.rootKind !== 'builtin')
         .map((entry) => toSkillInfo(entry, options.installedHubMetadataByLocationUri?.get(entry.locationUri), !options.disabledLocationUris?.has(entry.locationUri)))
         .filter((skill) => scope === undefined || skill.scope === scope)
@@ -120,7 +122,7 @@ export function listRegistryCatalogEntries(registry, options = {}) {
 }
 export function readRegistrySkillByName(registry, name, options = {}) {
     const ambiguous = ambiguousLegacySkillNames(registry, options);
-    const entry = filterInjectableRegistrySkills(registry.getAvailableSkills(), {
+    const injectable = filterInjectableRegistrySkills(registry.getAvailableSkills(), {
         agentName: options.agentName,
         compatibleAgentNames: options.compatibleAgentNames,
         builtinSkillNames: readShippedBuiltinSkillNames(registry),
@@ -129,11 +131,20 @@ export function readRegistrySkillByName(registry, name, options = {}) {
         allowedSkillNames: options.allowedSkillNames,
         allowedExtensionSkillNames: options.allowedExtensionSkillNames,
         mcpServerNames: options.mcpServerNames,
-    }).find((candidate) => candidate.name === name);
-    if (!entry || options.disabledLocationUris?.has(entry.locationUri))
+    });
+    const normalizedTarget = normalizeSkillSelectorName(name);
+    const entry = injectable.find((candidate) => candidate.name === name) ??
+        injectable.find((candidate) => normalizeSkillSelectorName(candidate.name) === normalizedTarget);
+    if (!entry || options.disabledLocationUris?.has(entry.locationUri)) {
+        const ambiguousMatch = [...ambiguous].find((candidate) => candidate === name || normalizeSkillSelectorName(candidate) === normalizedTarget);
+        if (ambiguousMatch) {
+            throw ambiguousSkillNameError(name, ambiguousLegacyLocations(registry, ambiguousMatch, options), options.resourceAmbiguityTelemetry);
+        }
         return undefined;
-    if (ambiguous.has(name)) {
-        throw ambiguousSkillNameError(name, ambiguousLegacyLocations(registry, name, options), options.resourceAmbiguityTelemetry);
+    }
+    if (ambiguous.has(name) || ambiguous.has(entry.name)) {
+        const resolvedAmbiguousName = ambiguous.has(entry.name) ? entry.name : name;
+        throw ambiguousSkillNameError(name, ambiguousLegacyLocations(registry, resolvedAmbiguousName, options), options.resourceAmbiguityTelemetry);
     }
     return { content: entry.content, locationUri: entry.locationUri, sourceKind: entry.rootKind };
 }
@@ -174,24 +185,43 @@ function findSkillEntry(registry, input) {
             return undefined;
         }
     }
-    const options = {
+    const scopeOptions = {
         agentName: input.agentName,
         compatibleAgentNames: input.compatibleAgentNames,
         resourceAmbiguityTelemetry: input.resourceAmbiguityTelemetry,
     };
-    const ambiguous = ambiguousLegacySkillNames(registry, options);
+    const ambiguous = ambiguousLegacySkillNames(registry, scopeOptions);
     if (ambiguous.has(input.skillName)) {
-        throw ambiguousSkillNameError(input.skillName, ambiguousLegacyLocations(registry, input.skillName, options), input.resourceAmbiguityTelemetry);
+        throw ambiguousSkillNameError(input.skillName, ambiguousLegacyLocations(registry, input.skillName, scopeOptions), input.resourceAmbiguityTelemetry);
     }
-    return filterSkillsVisibleToAgent(registry.getAvailableSkills(), options).find((entry) => entry.name === input.skillName);
+    const visible = filterSkillsVisibleToAgent(registry.getAvailableSkills(), scopeOptions);
+    const normalizedTarget = normalizeSkillSelectorName(input.skillName);
+    return (visible.find((entry) => entry.name === input.skillName) ??
+        visible.find((entry) => normalizeSkillSelectorName(entry.name) === normalizedTarget));
 }
 function findMatchingSkillEntry(registry, input) {
     if (!input.locationUri) {
-        const matches = filterSkillsVisibleToAgent(registry.getSnapshot()?.entries ?? [], {
+        const builtinSkillNames = readShippedBuiltinSkillNames(registry);
+        const eligible = filterSkillsVisibleToAgent(registry.getSnapshot()?.entries ?? [], {
             agentName: input.agentName,
             compatibleAgentNames: input.compatibleAgentNames,
-        }).filter((entry) => entry.name === input.skillName);
-        return matches.length === 1 ? matches[0] : undefined;
+        }).filter((entry) => !isBlockedBuiltinOverrideEntry(entry, builtinSkillNames));
+        const normalizedTarget = normalizeSkillSelectorName(input.skillName);
+        const normalizedMatches = eligible.filter((entry) => normalizeSkillSelectorName(entry.name) === normalizedTarget);
+        if (normalizedMatches.length === 0)
+            return undefined;
+        if (normalizedMatches.length === 1)
+            return normalizedMatches[0];
+        if (normalizedMatches.every((candidate) => candidate.rootKind === 'builtin')) {
+            return findSkillEntry(registry, input);
+        }
+        // If no builtin participates in this normalized group, non-builtin skills remain
+        // distinct by exact case-sensitive name unless two non-builtins share the exact name.
+        if (!normalizedMatches.some((candidate) => candidate.rootKind === 'builtin')) {
+            const exactMatches = normalizedMatches.filter((entry) => entry.name === input.skillName);
+            return exactMatches.length === 1 ? exactMatches[0] : undefined;
+        }
+        return undefined;
     }
     const entry = findSkillEntry(registry, input);
     return entry?.name === input.skillName ? entry : undefined;

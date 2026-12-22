@@ -73,7 +73,9 @@ export async function createBackgroundRuntime(options) {
         maintenancePromise ??= runDeferredMaintenance();
     };
     async function runDeferredMaintenance() {
-        await deferMaintenance();
+        const delayed = await deferMaintenance(options.maintenanceDelayMs, maintenanceStop.signal);
+        if (delayed && maintenanceStop.signal.aborted)
+            return;
         await runMaintenanceTasks();
     }
     async function runMaintenanceTasks() {
@@ -207,7 +209,27 @@ function createRetentionRunner(options) {
     }
     return retention;
 }
-function deferMaintenance() {
-    return new Promise((resolve) => setImmediate(resolve));
+/** Returns true when a positive delay timer was used; false for immediate next-tick scheduling. */
+function deferMaintenance(delayMs, signal) {
+    const normalizedDelay = typeof delayMs === 'number' && Number.isFinite(delayMs) && delayMs > 0
+        ? Math.floor(delayMs)
+        : 0;
+    if (normalizedDelay === 0) {
+        return new Promise((resolve) => setImmediate(() => resolve(false)));
+    }
+    if (signal.aborted)
+        return Promise.resolve(true);
+    return new Promise((resolve) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve(true);
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(true);
+        }, normalizedDelay);
+        timer.unref?.();
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
 }
 //# sourceMappingURL=background-runtime.js.map

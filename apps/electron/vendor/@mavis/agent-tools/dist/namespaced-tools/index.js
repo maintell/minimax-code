@@ -8,9 +8,9 @@
  * test/shared/neutral-subpaths keeps it that way. The files stay under
  * desktop/ because Desktop tools import them by relative path.
  */
-export { BUILTIN_NAMESPACED_TOOL_NAMES, coordinatorHiddenToolNames, coordinatorPreloadSkillNames, enabledUnlockingNamespacesForTool, isBuiltinSkillDisabled, isNamespacedOnDemandToolDisabledBySkills, isPtcTopLevelNamespacedToolName, namespaceForSkill, namespaceMetricLabel, namespacesUnlockingToolName, PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES, sharedReadsForNamespace, skillForNamespace, } from '../shared/builtin-tool-namespaces.js';
+export { allNamespaceUnlockSkillNames, BUILTIN_NAMESPACED_TOOL_NAMES, coordinatorHiddenToolNames, coordinatorPreloadSkillNames, enabledUnlockingNamespacesForTool, isBuiltinSkillDisabled, isNamespacedOnDemandToolDisabledBySkills, isPtcTopLevelNamespacedToolName, namespaceForSkill, namespaceMetricLabel, namespacesForSkill, namespacesUnlockingToolName, PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES, sharedReadsForNamespace, skillForNamespace, skillsForNamespace, } from '../shared/builtin-tool-namespaces.js';
 export { isMavisBackedTool, mavisBackedToolForCommand, mavisCoordinatorRefusal, mavisExecutorOnlyTools, mavisHookMatcherAliases, mavisToolMovedMessage, mavisToolMovedRefusalTool, MAVIS_BACKED_TOOL_COMMANDS, MAVIS_BACKED_TOOL_NAMES, readMavisBackedTarget, resolveMavisChildCall, } from '../desktop/local-mavis-namespaced-tools.js';
-export { BUNNY_SPACE_TOOL_NAMES } from '../desktop/local-bunny-space-tools.js';
+export { BUNNY_SPACE_TOOL_NAMES, nonCoordinatorBunnyToolRefusal, } from '../desktop/local-bunny-space-tools.js';
 export { coordinatorHiddenToolRefusal } from '../desktop/local-coordinator-tool-refusal.js';
 export { namesSessionCreateScope, readSessionCreateScope, } from '../desktop/session-create-scope.js';
 export { ASSIGNMENT_RULE_TOOL_NAMES, ASSIGNMENT_TOOL_COMMANDS, assignmentApprovalCommand, isProjectApprovedAssignmentTool, needsAssignmentProjectApproval, } from '../desktop/assignment-project-approval.js';

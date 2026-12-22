@@ -1,3 +1,4 @@
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { getBucketDigit } from '@mavis/shared/rollout-bucket';
 import { currentBetaResolutionContext, getRuntimeBuildEnv } from './config.js';
 const defaultWarn = (message) => console.warn(`[bunny-policy] ${message}`);
@@ -291,13 +292,13 @@ export function isBunnyEnabledInConfig(config) {
     return config?.bunny?.enabled !== false;
 }
 /**
- * Whether Bunny's own memory runs: its idle timer, capture, daily lint, prompt block and
- * `remember` tool. Only an explicit `bunny.memory.enabled: true` turns it on, so a config written
- * before the switch existed, or one that never mentions it, reads as off — the same default first
- * install writes. Files already on disk stay; nothing is deleted when this is off.
+ * Bunny's standalone file memory pipeline (`bunny/memory`, `remember`, `<bunny-memory>`, idle/daily
+ * memory timers) is retired in favor of global Memory V2 (`memories/scopes/global/`). Always returns
+ * `false` even when legacy `config.yaml` still contains `bunny.memory.enabled: true`; existing files
+ * and `local_runtime_bunny_memory_cursors` rows stay untouched on disk.
  */
-export function isBunnyMemoryEnabledInConfig(config) {
-    return isBunnyEnabledInConfig(config) && config?.bunny?.memory?.enabled === true;
+export function isBunnyMemoryEnabledInConfig(_config) {
+    return false;
 }
 /**
  * Whether Bunny's main conversation gets the read-only verification helper sub-agent (`verifier`
@@ -337,6 +338,7 @@ export function bunnyPromptSwitchesInConfig(config) {
         bunnyHelperAgents: isBunnyHelperAgentsEnabledInConfig(config),
         bunnyMemory: isBunnyMemoryEnabledInConfig(config),
         bunnyVerdictGate: isBunnyVerdictGateEnabledInConfig(config),
+        bunnyNonZhLocale: isBunnyEnglishLocale(),
     };
 }
 //# sourceMappingURL=bunny-config.js.map

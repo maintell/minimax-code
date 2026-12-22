@@ -6,7 +6,7 @@ import { preForkConclusions, shadowShownTime } from '../../service/bunny-shadow/
 import { resolveBuiltinPromptAssetsDir } from '../../service/prompt-config/index.js';
 import { BUNNY_AGENT_NAME, BunnyTraceStore, FIRST_MESSAGE_SECTIONS, firstUseSections, readPendingBunnyFirstUses, renderOnboarding, readBunnyWorklines, renderPrecheckPointers, } from '../../service/bunny/index.js';
 import { readGlobalConstraintExcerpt, } from '../../service/working-state/index.js';
-import { emergencyPayload, createEmergencyArtifacts, emergencyRebuildInEffect, FrozenTurnPrefixes, traceEmergency, } from '../../service/turn-system/index.js';
+import { emergencyPayload, createEmergencyArtifacts, emergencyRebuildInEffect, FrozenTurnPrefixes, hasPriorityUserQueueItem, traceEmergency, } from '../../service/turn-system/index.js';
 import { AssignmentSnapshotService, createAssignmentExecutionReminderExtension, createAssignmentStateDelivery, DeliveryBaselineRepository, } from '../../service/assignment/index.js';
 /** Bunny's current main conversation: its unarchived root conversation that the root points to. */
 export async function isBunnyMainConversation(sessionSystem, sessionId) {
@@ -20,16 +20,19 @@ export async function isBunnyMainConversation(sessionSystem, sessionId) {
     return root.sessionId === sessionId;
 }
 /** The execution reminder of Bunny-dispatched task sessions (spec 13.8). */
-export function createRuntimeAssignmentExecutionExtension(input) {
+export function createRuntimeAssignmentExecutionExtension(input, turnInspection) {
     return createAssignmentExecutionReminderExtension({
         sessions: input.sessionSystem.repositories.sessions,
         tasks: input.sessionSystem.repositories.assignmentTasks,
+        ...(input.externalAssignmentTasks ? { externalTasks: input.externalAssignmentTasks } : {}),
         worklines: {
             list: () => readBunnyWorklines(input.options.bunnyDb),
             sessionSpace: (id) => input.sessionSystem.artifactCatalog.library.sessionSpace(id),
             directory: (id) => input.sessionSystem.artifactCatalog.library.directory(id),
         },
-        globalConstraints: () => readGlobalConstraintExcerpt(input.options.bunnyDb, input.nowMs()),
+        globalConstraints: (spaceId) => readGlobalConstraintExcerpt(input.options.bunnyDb, input.nowMs(), spaceId),
+        hasPendingUserInput: async (sessionId) => (turnInspection?.()?.hasPendingUserSteering?.(sessionId) ?? false) ||
+            hasPriorityUserQueueItem(await input.sessionSystem.queue.committed.list(sessionId)),
     });
 }
 /** Bunny's onboarding reminders, shipped with the application. */
@@ -107,6 +110,10 @@ export function composeBunnyStateDelivery(input) {
             sessionSpace: (id) => input.sessionSystem.artifactCatalog.library.sessionSpace(id),
             directory: (id) => input.sessionSystem.artifactCatalog.library.directory(id),
             readContext: (id) => input.sessionSystem.artifactCatalog.library.readContext(id),
+            deletedSpaceIds: () => input.sessionSystem.artifactCatalog.library.deletedSpaceIds(),
+            deletedSpaceTaskIds: (deletedSpaces) => new Set(input.sessionSystem.artifactCatalog.library.deletedAssignedSessionIds(deletedSpaces)),
+            isDeletedSpace: (id) => input.sessionSystem.artifactCatalog.library.deletedSpaceIds().has(id),
+            isDeletedSpaceTask: (id) => input.sessionSystem.artifactCatalog.library.isDeletedAssignedSession(id),
         },
         previousTurnStartedAt: (sessionId, turnId) => {
             const read = input.inspection?.previousTurnStartedAt;
@@ -120,7 +127,12 @@ export function composeBunnyStateDelivery(input) {
         viewState: input.viewState,
         bunnyDir: resolveBunnyHomeDir(input.dataDir),
         ...(input.workingState
-            ? { ledger: (delivered) => input.workingState.renderDelta(delivered) }
+            ? {
+                ledger: (delivered, options) => input.workingState.renderDelta(delivered, options),
+            }
+            : {}),
+        ...(input.resolveFullLedgerBudgetTokens
+            ? { resolveFullLedgerBudgetTokens: input.resolveFullLedgerBudgetTokens }
             : {}),
         ...(precheck ? { precheck } : {}),
     });

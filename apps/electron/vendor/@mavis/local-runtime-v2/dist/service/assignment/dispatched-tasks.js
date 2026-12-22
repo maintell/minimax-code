@@ -1,4 +1,6 @@
 import { AssignmentCursorError, } from './contracts.js';
+import { isRemoteAssignment, } from '../session-system/index.js';
+import { requireRemoteCoordinator } from './remote/remote-assignment-helpers.js';
 /**
  * Reading back the work a coordinator Session dispatched.
  *
@@ -24,7 +26,8 @@ export async function listDispatchedTasks(stores, assignerSessionIds, limit = 20
     if (ids.length === 0 || limit === 0)
         return [];
     const assigned = sortTasksByDispatchOrder(await stores.tasks.list({ assignerSessionId: ids })).slice(0, limit);
-    const sessions = await Promise.all(assigned.map(({ sessionId }) => stores.sessions.get(sessionId)));
+    const sessions = await Promise.all(assigned.map(async ({ sessionId, assignment }) => (await stores.sessions.get(sessionId)) ??
+        (await stores.remote?.facts.getSessionView(sessionId, assignment))));
     return assigned.flatMap(({ sessionId, assignment }, index) => {
         const session = sessions[index];
         const completionState = toCompletionState(assignment.completion);
@@ -137,12 +140,122 @@ function assignmentPage(tasks, links, agent, input) {
 export async function listAssignmentPage(options, agent, input, status) {
     const { selected, ...page } = assignmentPage(await options.tasks.list({ archived: false, assignerAgentName: agent }), options.worklines.sessionSpaces(), agent, input);
     const statuses = await Promise.all(selected.map(async ({ sessionId, assignment }) => {
-        const session = await options.sessions.get(sessionId);
+        const session = (await options.sessions.get(sessionId)) ??
+            (await options.remote?.facts.getSessionView(sessionId, assignment));
         return session && !session.archived ? status(session, assignment) : undefined;
     }));
     return {
         ...page,
         assignments: statuses.filter((item) => item !== undefined),
     };
+}
+async function stopTaskRoundWithTimeout(stopRound, sessionId, initiator, timeoutMs) {
+    let timer;
+    const runStop = async () => {
+        try {
+            await stopRound(sessionId, initiator);
+        }
+        catch {
+            /* round already stopped or absent */
+        }
+    };
+    try {
+        await Promise.race([
+            runStop(),
+            new Promise((resolve) => {
+                timer = setTimeout(resolve, timeoutMs);
+                timer.unref?.();
+            }),
+        ]);
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
+    }
+}
+async function tryDropQueued(dropQueued, sessionId) {
+    try {
+        await dropQueued(sessionId);
+    }
+    catch {
+        /* queue already empty or session inactive */
+    }
+}
+function belongsToSpace({ options, spaceId }, sessionId) {
+    const { worklines } = options;
+    return (worklines.rawSessionSpace?.(sessionId) ?? worklines.sessionSpace(sessionId)) === spaceId;
+}
+async function closeSpaceTask(input, sessionId) {
+    const closed = await input.options.tasks.close(sessionId, {
+        state: 'cancelled',
+        by: input.closedBy,
+        at: input.options.nowMs(),
+        reason: 'cancelled',
+    });
+    if (!closed)
+        return false;
+    input.onTaskClosed(sessionId);
+    return true;
+}
+async function cancelSpaceTask(input, sessionId) {
+    // 排队转首派也使用这把锁。只在锁内判定是否无需远端确认，网络调用留在锁外。
+    const target = await input.serialize(async () => {
+        const current = await input.options.tasks.get(sessionId);
+        if (!current || current.completion || !belongsToSpace(input, sessionId))
+            return false;
+        if (isRemoteAssignment(current) &&
+            (current.pendingStart || current.dispatchState === 'dispatch_failed')) {
+            return closeSpaceTask(input, sessionId);
+        }
+        return current;
+    });
+    if (typeof target === 'boolean')
+        return target;
+    if (isRemoteAssignment(target)) {
+        await requireRemoteCoordinator(input.options.remote).closeRemoteBeforeLedger(sessionId, target, 'cancelled');
+    }
+    else {
+        await tryDropQueued(input.dropQueued, sessionId);
+        if (!target.pendingStart) {
+            await stopTaskRoundWithTimeout(input.stopRound, sessionId, 'space_soft_delete', input.abortTimeoutMs);
+            await tryDropQueued(input.dropQueued, sessionId);
+        }
+    }
+    return input.serialize(async () => {
+        const latest = await input.options.tasks.get(sessionId);
+        if (!latest || latest.completion)
+            return false;
+        if (latest.assignedAt !== target.assignedAt ||
+            latest.executorRuntimeId !== target.executorRuntimeId) {
+            throw new Error('Task changed while cancelling the space. Retry archiving.');
+        }
+        return closeSpaceTask(input, sessionId);
+    });
+}
+async function cancelSpaceTaskBatch(input, cancelledIds) {
+    const attempted = new Set();
+    for (let pass = 0; pass < 8; pass += 1) {
+        const all = await input.options.tasks.list({ includeDeletedSpaces: true });
+        const targets = all.filter(({ sessionId, assignment }) => !assignment.completion && !attempted.has(sessionId) && belongsToSpace(input, sessionId));
+        if (targets.length === 0)
+            break;
+        for (const { sessionId } of targets) {
+            attempted.add(sessionId);
+            if (await cancelSpaceTask(input, sessionId))
+                cancelledIds.push(sessionId);
+        }
+    }
+}
+export async function cancelSpaceTasksBeforeSoftDelete(input) {
+    const cancelledIds = [];
+    try {
+        await cancelSpaceTaskBatch(input, cancelledIds);
+        return cancelledIds;
+    }
+    finally {
+        // 后一台开发机离线时，前面已取消的任务仍需释放槽位。
+        if (cancelledIds.length > 0)
+            await input.serialize(() => input.startPendingQueue());
+    }
 }
 //# sourceMappingURL=dispatched-tasks.js.map

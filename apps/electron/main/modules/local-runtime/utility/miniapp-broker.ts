@@ -1,11 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { MINIAPP_AGENT_FAILURE_CODES, readMiniAppAgentObservedEvent, readMiniAppAgentRunEvent, readMiniAppAgentRunResult, toMiniAppAgentFailureCode, isMiniAppAgentBusyReason, parseMiniAppPermissionId, settableMiniAppPermissionStates, parseMiniAppPermissionSubmitRequest, readMiniAppAgentModelSelection, MINIAPP_AGENT_MAX_TEXT_LENGTH, isMiniAppAgentWhenBusy, isMiniAppAgentPermissionDecision, readMiniAppAgentAnswers, readMiniAppAgentObserveTarget, readMiniAppAgentSessionList, readMiniAppAgentSessionDetail, readMiniAppAgentModels, readMiniAppAgentAgents, readMiniAppAgentCreateResponse, validateMiniAppFileHandlers, isMiniAppMemoryProtection, validateMiniAppSurfaceWindow, parseMiniAppPermissionList, parseMiniAppAutostartState } from "@mavis/shared/miniapp-surface";
+import { MINIAPP_AGENT_FAILURE_CODES, readMiniAppAgentRunEvent, readMiniAppSessionRunEvent, readMiniAppAgentObservedEvent, readMiniAppAgentRunResult, toMiniAppAgentFailureCode, isMiniAppAgentBusyReason, parseMiniAppPermissionId, settableMiniAppPermissionStates, parseMiniAppPermissionSubmitRequest, readMiniAppAgentModelSelection, MINIAPP_AGENT_MAX_TEXT_LENGTH, isMiniAppAgentWhenBusy, parseMiniAppSessionRunResult, isMiniAppAgentPermissionDecision, readMiniAppAgentAnswers, readMiniAppAgentObserveTarget, readMiniAppAgentSessionList, readMiniAppAgentSessionDetail, readMiniAppAgentModels, readMiniAppAgentAgents, readMiniAppAgentCreateResponse, validateMiniAppFileHandlers, isMiniAppMemoryProtection, validateMiniAppSurfaceWindow, parseMiniAppPermissionList, parseMiniAppAutostartState } from "@mavis/shared/miniapp-surface";
 import { MINIAPP_ATTENTION_MAX_TABS, MINIAPP_ATTENTION_MAX_OPENING } from "../../browser/miniapp-attention";
 import { parseMiniAppLoopbackOrigin } from "../../browser/miniapp-loopback-origin";
 import { isSafeBrokerRequestId, isSafeMiniAppPluginId } from "./control";
 const UTILITY_CONSOLE_LOGGER = {
     warn: (message, fields) => console.warn(`[LocalRuntimeUtility] ${message}`, fields),
 };
+function eventSink(read, onEvent) {
+    return {
+        deliver(value) {
+            const event = read(value);
+            if (event)
+                onEvent(event);
+        },
+    };
+}
 const MINIAPP_ERROR_MESSAGES = {
     invalid_request: 'Invalid Mini App request',
     runtime_unavailable: 'Mini App runtime is unavailable',
@@ -46,12 +55,13 @@ const MINIAPP_SURFACE_ERROR_CODE_SET = new Set([
 const REQUEST_TIMEOUT_MS = 60000;
 const REQUEST_SETTLEMENT_TIMEOUT_MS = 15000;
 function isAgentTurnMethod(method) {
-    return method === 'agent.run' || method === 'agent.answer';
+    return method === 'agent.run' || method === 'agent.answer' || method === 'agent.sessionRun';
 }
 /** The one place a method's settlement rules are decided; every settlement path reads it. */
 const AGENT_METHOD_TRAITS = {
     'agent.run': { stream: true, unknownOnLoss: true },
     'agent.answer': { stream: true, unknownOnLoss: true },
+    'agent.sessionRun': { stream: true, unknownOnLoss: true },
     'agent.observe': { stream: true, unknownOnLoss: false },
     'agent.reply': { stream: false, unknownOnLoss: true },
     'agent.open': { stream: false, unknownOnLoss: true },
@@ -154,6 +164,10 @@ const MINIAPP_STOP_ERROR_TYPES = [
 ];
 const MAX_STOP_FAILURE_DEPTH = 4;
 const brokerFailureDiagnostics = new WeakMap();
+function agentTurnOptions(options) {
+    const { signal, onEvent } = options;
+    return { signal, events: onEvent ? eventSink(readMiniAppAgentRunEvent, onEvent) : undefined };
+}
 export class MainMiniAppBrokerClient {
     constructor() {
         this.pending = new Map();
@@ -171,7 +185,7 @@ export class MainMiniAppBrokerClient {
         if (!isMiniAppBrokerRequestMessage(message)) {
             return Promise.reject(miniAppError('invalid_request'));
         }
-        return this.dispatch(target, message, signal);
+        return this.dispatch(target, message, { signal });
     }
     /** Short request; resolves with the stored permission list. */
     setPermission(target, input) {
@@ -251,7 +265,7 @@ export class MainMiniAppBrokerClient {
                 ...(input.whenBusy !== undefined ? { whenBusy: input.whenBusy } : {}),
                 observe: options.onEvent !== undefined,
             },
-        }, options);
+        }, agentTurnOptions(options));
     }
     /** The continuation turn is followed exactly like `runAgent`. */
     answerAgent(target, input, options = {}) {
@@ -267,7 +281,27 @@ export class MainMiniAppBrokerClient {
                 ...copyAgentModel(input.model),
                 observe: options.onEvent !== undefined,
             },
-        }, options);
+        }, agentTurnOptions(options));
+    }
+    /** A turn in one of the user's sessions, followed like `runAgent`; see the options for detach. */
+    sessionRunAgent(target, input, options = {}) {
+        const { signal, detachSignal, onEvent } = options;
+        return this.dispatchAgentTurn(target, {
+            type: 'miniapp-request',
+            requestId: randomUUID(),
+            method: 'agent.sessionRun',
+            payload: {
+                caller: copyAgentCaller(input.caller),
+                text: input.text,
+                ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+                ...(input.whenBusy !== undefined ? { whenBusy: input.whenBusy } : {}),
+                observe: onEvent !== undefined,
+            },
+        }, {
+            signal,
+            detachSignal,
+            events: onEvent ? eventSink(readMiniAppSessionRunEvent, onEvent) : undefined,
+        });
     }
     /** Short request under the ordinary request deadline. */
     async replyAgent(target, input) {
@@ -296,7 +330,9 @@ export class MainMiniAppBrokerClient {
         };
         if (!isMiniAppBrokerRequestMessage(message))
             throw miniAppError('invalid_request');
-        return (await this.dispatch(target, message, options.signal));
+        return (await this.dispatch(target, message, {
+            signal: options.signal,
+        }));
     }
     /** Short request under the ordinary request deadline; `caller` comes from the sending tab. */
     async modelsAgent(target, input) {
@@ -325,7 +361,7 @@ export class MainMiniAppBrokerClient {
         if (!isMiniAppBrokerRequestMessage(message)) {
             return Promise.reject(miniAppError('invalid_request'));
         }
-        return this.dispatch(target, message, signal);
+        return this.dispatch(target, message, { signal });
     }
     /** Host-reported side panel change; short request under the ordinary request deadline. */
     async reportAgentPanel(target, method, input) {
@@ -354,9 +390,9 @@ export class MainMiniAppBrokerClient {
         };
         if (!isMiniAppBrokerRequestMessage(message))
             throw miniAppError('invalid_request');
-        await this.dispatch(target, message, options.signal, {
-            observed: true,
-            onEvent: options.onEvent,
+        await this.dispatch(target, message, {
+            signal: options.signal,
+            events: eventSink(readMiniAppAgentObservedEvent, options.onEvent),
         });
     }
     /** Short request under the ordinary request deadline. */
@@ -369,7 +405,9 @@ export class MainMiniAppBrokerClient {
         };
         if (!isMiniAppBrokerRequestMessage(message))
             throw miniAppError('invalid_request');
-        return (await this.dispatch(target, message, options.signal));
+        return (await this.dispatch(target, message, {
+            signal: options.signal,
+        }));
     }
     /** Short request under the ordinary request deadline. */
     async getAgentSession(target, input, options = {}) {
@@ -384,19 +422,22 @@ export class MainMiniAppBrokerClient {
         };
         if (!isMiniAppBrokerRequestMessage(message))
             throw miniAppError('invalid_request');
-        return (await this.dispatch(target, message, options.signal)).session;
+        return (await this.dispatch(target, message, {
+            signal: options.signal,
+        })).session;
     }
     dispatchAgentTurn(target, message, options) {
-        const { signal, onEvent } = options;
-        if (signal?.aborted)
+        if (options.signal?.aborted || options.detachSignal?.aborted) {
             return Promise.reject(abortError());
+        }
         if (!isMiniAppBrokerRequestMessage(message)) {
             return Promise.reject(miniAppError('invalid_request'));
         }
-        return this.dispatch(target, message, signal, onEvent ? { observed: false, onEvent } : undefined);
+        return this.dispatch(target, message, options);
     }
-    dispatch(target, message, signal, events) {
+    dispatch(target, message, options = {}) {
         const { requestId, method } = message;
+        const { signal, detachSignal, events } = options;
         return new Promise((resolve, reject) => {
             const timeout = isAgentStreamMethod(method)
                 ? undefined
@@ -408,12 +449,17 @@ export class MainMiniAppBrokerClient {
                 reject,
                 ...(timeout ? { timeout } : {}),
                 ...(signal ? { signal } : {}),
+                ...(detachSignal ? { detachSignal } : {}),
                 ...(events ? { events } : {}),
                 requestPosted: false,
             };
             if (signal) {
                 pending.abortListener = () => this.abortRequest(requestId, target);
                 signal.addEventListener('abort', pending.abortListener, { once: true });
+            }
+            if (detachSignal) {
+                pending.detachListener = () => this.detachRequest(requestId, target);
+                detachSignal.addEventListener('abort', pending.detachListener, { once: true });
             }
             this.pending.set(requestId, pending);
             if (signal?.aborted) {
@@ -493,18 +539,8 @@ export class MainMiniAppBrokerClient {
         const pending = this.pending.get(value.requestId);
         if (!pending || pending.target !== target || !isAgentStreamMethod(pending.method))
             return;
-        const { events } = pending;
         try {
-            if (events?.observed) {
-                const event = readMiniAppAgentObservedEvent(value.event);
-                if (event)
-                    events.onEvent(event);
-            }
-            else if (events) {
-                const event = readMiniAppAgentRunEvent(value.event);
-                if (event)
-                    events.onEvent(event);
-            }
+            pending.events?.deliver(value.event);
         }
         catch {
             // Event delivery is best-effort and never settles the run.
@@ -540,6 +576,9 @@ export class MainMiniAppBrokerClient {
         if (pending.signal && pending.abortListener) {
             pending.signal.removeEventListener('abort', pending.abortListener);
         }
+        if (pending.detachSignal && pending.detachListener) {
+            pending.detachSignal.removeEventListener('abort', pending.detachListener);
+        }
         this.pending.delete(requestId);
         return pending;
     }
@@ -559,6 +598,18 @@ export class MainMiniAppBrokerClient {
             return;
         if (pending.requestPosted)
             this.postCancel(target, requestId);
+        pending.reject(abortError());
+    }
+    /**
+     * The page went away: nobody waits for the outcome, so the caller settles now, without the
+     * settlement watchdog, even if an explicit cancel was already waiting for one.
+     */
+    detachRequest(requestId, target) {
+        const pending = this.take(requestId, target);
+        if (!pending)
+            return;
+        if (pending.requestPosted)
+            this.postCancel(target, requestId, true);
         pending.reject(abortError());
     }
     cancelRequest(requestId, target, cancellation) {
@@ -599,11 +650,12 @@ export class MainMiniAppBrokerClient {
         }, REQUEST_SETTLEMENT_TIMEOUT_MS);
         pending.settlementWatchdog.unref?.();
     }
-    postCancel(target, requestId) {
+    postCancel(target, requestId, detach = false) {
         try {
             target.postMessage({
                 type: 'miniapp-cancel',
                 requestId,
+                ...(detach ? { detach } : {}),
             });
         }
         catch {
@@ -632,7 +684,7 @@ export class UtilityMiniAppBrokerServer {
         if (value.type === 'miniapp-cancel') {
             if (!isMiniAppBrokerCancelMessage(value))
                 return true;
-            this.cancelRequest(value.requestId);
+            this.cancelRequest(value.requestId, value.detach === true);
             return true;
         }
         if (value.type !== 'miniapp-request')
@@ -711,7 +763,12 @@ export class UtilityMiniAppBrokerServer {
             return;
         }
         const controller = new AbortController();
-        const pending = { controller, method: request.method };
+        const detach = request.method === 'agent.sessionRun' ? new AbortController() : undefined;
+        const pending = {
+            controller,
+            method: request.method,
+            ...(detach ? { detachController: detach } : {}),
+        };
         this.pending.set(requestId, pending);
         if (request.method === 'agent.reply') {
             void Promise.resolve()
@@ -783,10 +840,11 @@ export class UtilityMiniAppBrokerServer {
             });
             return;
         }
+        const sessionRun = request.method === 'agent.sessionRun';
         const onEvent = (value) => {
             if (this.pending.get(requestId) !== pending)
                 return;
-            this.postEvent(requestId, readMiniAppAgentRunEvent(value));
+            this.postEvent(requestId, sessionRun ? readMiniAppSessionRunEvent(value) : readMiniAppAgentRunEvent(value));
         };
         // Only a page that registered `onEvent` is a listener the runtime may wait on.
         const options = {
@@ -807,6 +865,17 @@ export class UtilityMiniAppBrokerServer {
                     ...options,
                 });
             }
+            if (request.method === 'agent.sessionRun') {
+                const { payload } = request;
+                return agent.sessionRun({
+                    caller: payload.caller,
+                    text: payload.text,
+                    ...(payload.sessionId !== undefined ? { sessionId: payload.sessionId } : {}),
+                    ...(payload.whenBusy !== undefined ? { whenBusy: payload.whenBusy } : {}),
+                    ...(detach ? { detachSignal: detach.signal } : {}),
+                    ...options,
+                });
+            }
             const { payload } = request;
             return agent.answer({
                 caller: payload.caller,
@@ -820,7 +889,9 @@ export class UtilityMiniAppBrokerServer {
             .then((value) => {
             if (!this.takePending(requestId, pending))
                 return;
-            const result = readMiniAppAgentRunResult(value);
+            const result = sessionRun
+                ? readSessionRunResult(value)
+                : readMiniAppAgentRunResult(value);
             if (!result) {
                 this.postError(requestId, 'result_unknown');
                 return;
@@ -945,9 +1016,17 @@ export class UtilityMiniAppBrokerServer {
             // Uncloneable frame data or a closing port drops this event only.
         }
     }
-    cancelRequest(requestId) {
+    cancelRequest(requestId, detach) {
         const pending = this.pending.get(requestId);
-        if (!pending || pending.controller.signal.aborted)
+        if (!pending)
+            return;
+        if (detach && pending.detachController) {
+            // Main settled its side already. The runtime ends the call promptly, or keeps it while a
+            // turn it started runs on in the user's session, so no watchdog invents an outcome.
+            pending.detachController.abort();
+            return;
+        }
+        if (pending.controller.signal.aborted)
             return;
         if (!isSurfaceOpenMethod(pending.method) &&
             pending.method !== 'stop' &&
@@ -1240,6 +1319,7 @@ function hasOnlyKeys(value, allowed) {
 }
 const AGENT_PAYLOAD_VALIDATORS = {
     'agent.run': isAgentRunPayload,
+    'agent.sessionRun': isAgentSessionRunPayload,
     'agent.models': isAgentCatalogPayload,
     'agent.agents': isAgentCatalogPayload,
     'agent.create': isAgentCreatePayload,
@@ -1418,6 +1498,21 @@ function isAgentRunPayload(value) {
         (value.whenBusy === undefined || isMiniAppAgentWhenBusy(value.whenBusy)) &&
         isOptionalBoolean(value.observe));
 }
+function isAgentSessionRunPayload(value) {
+    return (isRecord(value) &&
+        hasOnlyKeys(value, ['caller', 'text', 'sessionId', 'whenBusy', 'observe']) &&
+        isAgentCaller(value.caller) &&
+        typeof value.text === 'string' &&
+        value.text.length <= MINIAPP_AGENT_MAX_TEXT_LENGTH &&
+        isOptionalSafeLabel(value.sessionId) &&
+        (value.whenBusy === undefined || isMiniAppAgentWhenBusy(value.whenBusy)) &&
+        isOptionalBoolean(value.observe));
+}
+/** A turn result without a pending question: `session.run` leaves asks to the Host UI. */
+function readSessionRunResult(value) {
+    const response = parseMiniAppSessionRunResult({ ok: true, result: value });
+    return response.ok ? response.result : null;
+}
 function isAgentCatalogPayload(value) {
     return isRecord(value) && hasOnlyKeys(value, ['caller']) && isAgentCaller(value.caller);
 }
@@ -1529,8 +1624,9 @@ function isMiniAppBrokerWaitingMessage(value) {
 function isMiniAppBrokerCancelMessage(value) {
     return (isRecord(value) &&
         value.type === 'miniapp-cancel' &&
-        hasOnlyKeys(value, ['type', 'requestId']) &&
-        isSafeBrokerRequestId(value.requestId));
+        hasOnlyKeys(value, ['type', 'requestId', 'detach']) &&
+        isSafeBrokerRequestId(value.requestId) &&
+        isOptionalBoolean(value.detach));
 }
 function isMiniAppSurfaceSummary(value) {
     if (!isRecord(value))
@@ -1697,6 +1793,8 @@ function readBrokerResultMessage(value, method) {
         !isSafeBrokerRequestId(value.requestId)) {
         return undefined;
     }
+    if (method === 'agent.sessionRun')
+        return readSessionRunResult(value.result) ?? undefined;
     if (isAgentTurnMethod(method))
         return readMiniAppAgentRunResult(value.result) ?? undefined;
     if (method === 'agent.reply') {

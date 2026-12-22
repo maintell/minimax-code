@@ -30,7 +30,7 @@ const DEFAULT_LOCAL_MULTIMODAL_LIMITS = {
     max_image_bytes_inline: 10_485_760,
     max_video_bytes_inline: 52_428_800,
     max_request_body_bytes: 67_108_864,
-    max_attachments_count: 4,
+    max_attachments_count: 20,
 };
 /** Marks a ModelRef whose `max_request_body_bytes` is the default, not declared. */
 const DEFAULT_REQUEST_BODY_CAPABILITY = 'default_request_body_bytes';

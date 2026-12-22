@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { withRetry } from '../../../delivery/attachment-retry.js';
 import { isChannelEnglishLocale } from '../../../delivery/receipt-locale.js';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
+import { FEISHU_OPEN_API_BASE_URL, resolveFeishuApiBaseUrl, } from '../feishu-adapter-utils.js';
 import { getFeishuUserDisplayName } from '../feishu-user.js';
 import { fetchFeishuChatName } from './feishu-chat-info.js';
 import { resolveFeishuFileUploadSpec, resolveFeishuUploadFileName, resolveFeishuUploadMimeType, resolveFeishuUploadSpec, } from './feishu-upload-spec.js';
@@ -48,7 +49,7 @@ export { resolveFeishuFileUploadSpec, resolveFeishuUploadFileName, resolveFeishu
  * status + a stable code string.
  */
 /** @public exercised directly by the colocated unit suite (v1 twin). */
-export const FEISHU_API_BASE = 'https://open.feishu.cn/open-apis';
+export const FEISHU_API_BASE = FEISHU_OPEN_API_BASE_URL;
 function operationPhase(operation, event) {
     if (operation === 'upload')
         return `upload_${event}`;
@@ -77,6 +78,7 @@ export class FeishuSender {
     retry;
     nowMs;
     clientName;
+    apiBaseUrl;
     tokenSafetyWindowMs;
     cachedToken;
     userNameCache = new Map();
@@ -89,6 +91,7 @@ export class FeishuSender {
         this.retry = options.retry ?? {};
         this.nowMs = options.nowMs ?? (() => Date.now());
         this.clientName = options.clientName?.trim() || null;
+        this.apiBaseUrl = resolveFeishuApiBaseUrl(options);
         this.tokenSafetyWindowMs = options.tokenSafetyWindowMs ?? 60_000;
     }
     /**
@@ -177,7 +180,7 @@ export class FeishuSender {
                 form.set(spec.endpoint === 'images' ? 'image' : 'file', 
                 // Normalize Buffer<ArrayBufferLike> for Node 22's DOM BlobPart type.
                 new Blob([new Uint8Array(buffer)], { type: uploadMimeType }), uploadFileName);
-                const response = await this.fetcher(`${FEISHU_API_BASE}/im/v1/${spec.endpoint}`, {
+                const response = await this.fetcher(`${this.apiBaseUrl}/im/v1/${spec.endpoint}`, {
                     method: 'POST',
                     headers: { Authorization: `Bearer ${token}` },
                     body: form,
@@ -222,7 +225,7 @@ export class FeishuSender {
             return undefined;
         return withRetry(async () => {
             const token = await this.ensureToken();
-            const response = await this.fetcher(`${FEISHU_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
+            const response = await this.fetcher(`${this.apiBaseUrl}/im/v1/messages/${encodeURIComponent(messageId)}/reactions`, {
                 method: 'POST',
                 headers: {
                     Authorization: `Bearer ${token}`,
@@ -247,7 +250,7 @@ export class FeishuSender {
             return;
         await withRetry(async () => {
             const token = await this.ensureToken();
-            const response = await this.fetcher(`${FEISHU_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reactionId)}`, {
+            const response = await this.fetcher(`${this.apiBaseUrl}/im/v1/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reactionId)}`, {
                 method: 'DELETE',
                 headers: { Authorization: `Bearer ${token}` },
             });
@@ -264,7 +267,7 @@ export class FeishuSender {
             return;
         await withRetry(async () => {
             const token = await this.ensureToken();
-            const response = await this.fetcher(`${FEISHU_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}`, {
+            const response = await this.fetcher(`${this.apiBaseUrl}/im/v1/messages/${encodeURIComponent(messageId)}`, {
                 method: 'PATCH',
                 headers: {
                     Authorization: `Bearer ${token}`,
@@ -310,7 +313,7 @@ export class FeishuSender {
         return withRetry(async () => {
             const token = await this.ensureToken();
             const resourceType = type === 'image' ? 'image' : 'file';
-            const url = new URL(`${FEISHU_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}`);
+            const url = new URL(`${this.apiBaseUrl}/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}`);
             url.searchParams.set('type', resourceType);
             const response = await this.fetcher(url.toString(), {
                 method: 'GET',
@@ -341,7 +344,7 @@ export class FeishuSender {
             return undefined;
         return withRetry(async () => {
             const token = await this.ensureToken();
-            const response = await this.fetcher(`${FEISHU_API_BASE}/im/v1/messages/${encodeURIComponent(id)}`, {
+            const response = await this.fetcher(`${this.apiBaseUrl}/im/v1/messages/${encodeURIComponent(id)}`, {
                 method: 'GET',
                 headers: { Authorization: `Bearer ${token}` },
             });
@@ -361,7 +364,7 @@ export class FeishuSender {
             return undefined;
         return withRetry(async () => {
             const token = await this.ensureToken();
-            const url = new URL(`${FEISHU_API_BASE}/im/v1/messages`);
+            const url = new URL(`${this.apiBaseUrl}/im/v1/messages`);
             url.searchParams.set('container_id_type', 'thread');
             url.searchParams.set('container_id', id);
             url.searchParams.set('sort_type', 'ByCreateTimeAsc');
@@ -381,6 +384,7 @@ export class FeishuSender {
             ensureToken: () => this.ensureToken(),
             assertOkAndParse: (response, method) => this.assertOkAndParse(response, method),
             cache: this.userNameCache,
+            apiBaseUrl: this.apiBaseUrl,
         });
     }
     /**
@@ -391,7 +395,7 @@ export class FeishuSender {
      */
     /** Best-effort group display name; see {@link fetchFeishuChatName}. */
     getChatName(chatId) {
-        return fetchFeishuChatName(this.fetcher, FEISHU_API_BASE, () => this.ensureToken(), chatId);
+        return fetchFeishuChatName(this.fetcher, this.apiBaseUrl, () => this.ensureToken(), chatId);
     }
     async getBotName() {
         return (await this.getBotIdentity())?.name;
@@ -403,7 +407,7 @@ export class FeishuSender {
         let feishuCode = null;
         try {
             const token = await this.ensureToken();
-            const response = await this.fetcher(`${FEISHU_API_BASE}/bot/v3/info`, {
+            const response = await this.fetcher(`${this.apiBaseUrl}/bot/v3/info`, {
                 method: 'GET',
                 headers: { Authorization: `Bearer ${token}` },
             });
@@ -512,11 +516,11 @@ export class FeishuSender {
             let url;
             let body;
             if (mode === 'reply' && thread) {
-                url = `${FEISHU_API_BASE}/im/v1/messages/${encodeURIComponent(thread.replyToMessageId)}/reply`;
+                url = `${this.apiBaseUrl}/im/v1/messages/${encodeURIComponent(thread.replyToMessageId)}/reply`;
                 body = JSON.stringify({ msg_type: msgType, content, reply_in_thread: thread.inThread });
             }
             else {
-                const messageUrl = new URL(`${FEISHU_API_BASE}/im/v1/messages`);
+                const messageUrl = new URL(`${this.apiBaseUrl}/im/v1/messages`);
                 messageUrl.searchParams.set('receive_id_type', receiveIdType);
                 url = messageUrl.toString();
                 body = JSON.stringify({ receive_id: receiveId, msg_type: msgType, content });
@@ -612,7 +616,7 @@ export class FeishuSender {
         if (cached && cached.expiresAtMs - this.tokenSafetyWindowMs > now) {
             return cached.token;
         }
-        const response = await this.fetcher(`${FEISHU_API_BASE}/auth/v3/tenant_access_token/internal`, {
+        const response = await this.fetcher(`${this.apiBaseUrl}/auth/v3/tenant_access_token/internal`, {
             method: 'POST',
             headers: { 'content-type': 'application/json; charset=utf-8' },
             body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret }),

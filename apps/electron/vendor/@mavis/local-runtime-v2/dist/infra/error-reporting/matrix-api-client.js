@@ -34,13 +34,13 @@ const DESKTOP_ERROR_API_HOST = {
         dev: 'https://matrix-test.xaminim.com',
         test: 'https://matrix-test.xaminim.com',
         staging: 'https://matrix-pre.xaminim.com',
-        prod: 'https://agent.minimax.cn',
+        prod: 'https://code.minimax.cn',
     },
     en: {
         dev: 'https://matrix-overseas-test.xaminim.com',
         test: 'https://matrix-overseas-test.xaminim.com',
         staging: 'https://matrix-overseas-pre.xaminim.com',
-        prod: 'https://agent.minimax.io',
+        prod: 'https://code.minimax.io',
     },
 };
 /**

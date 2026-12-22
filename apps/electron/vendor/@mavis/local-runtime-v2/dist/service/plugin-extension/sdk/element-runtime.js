@@ -3,13 +3,16 @@
  * `Box({ children: [Text({ children: 'hi' })] })` and `<Box><Text>hi</Text></Box>` produce the
  * same plain tree. No React, no DOM, no zod: this code runs inside the extension realm.
  */
-import { ELEMENT_CATALOG, isElementName } from '@mavis/shared/plugin-extension';
+import { cloneIslandPlainJson, ELEMENT_CATALOG, isElementName, ISLAND_LIMITS, } from '@mavis/shared/plugin-extension';
+const RESERVED_PORTAL_ANCHOR_SCOPE = '@portal-anchor';
 /**
  * Builds an isolated set of element functions and JSX factories bound to one registrar. The host
  * creates one per realm and serves `/ui` and `/jsx-runtime` from the same instance.
  */
-export function createElementRuntime(registrar) {
+export function createElementRuntime(registrar, islands) {
     const createElement = (name, props, explicitKey) => {
+        if (name === 'Island')
+            return createIsland(props, explicitKey, islands);
         const wireProps = {};
         let key = explicitKey;
         let children;
@@ -35,6 +38,44 @@ export function createElementRuntime(registrar) {
         };
     };
     const element = (name) => (props) => createElement(name, props);
+    const portalWrap = (nodes, target, preserveContainer = false) => {
+        if (nodes.length === 0)
+            return null;
+        if (!preserveContainer && nodes.length === 1) {
+            const [only] = nodes;
+            if (typeof only === 'object' &&
+                only !== null &&
+                only.type !== 'host' &&
+                // Island ownership is tied to the original node, and its holder has no portal prop.
+                only.type !== 'Island' &&
+                isElementName(only.type) &&
+                only.props.portal === undefined) {
+                return { ...only, props: { ...only.props, portal: target } };
+            }
+        }
+        return createElement('Box', { portal: target, children: nodes });
+    };
+    const createPortal = (children, anchor) => {
+        const preserveContainer = Array.isArray(children);
+        const normalizedChildren = normalizeChildren(children);
+        if (anchor === undefined || anchor === 'site') {
+            return portalWrap(normalizedChildren, anchor === 'site' ? 'site' : true, preserveContainer);
+        }
+        const normalizedAnchor = normalizeChildren(anchor);
+        if (normalizedAnchor.length === 0) {
+            return portalWrap(normalizedChildren, true, preserveContainer);
+        }
+        const portalled = portalWrap(normalizedChildren, true, preserveContainer);
+        return {
+            type: 'Box',
+            props: {
+                direction: 'row',
+                align: 'center',
+                scope: RESERVED_PORTAL_ANCHOR_SCOPE,
+            },
+            children: portalled ? [...normalizedAnchor, portalled] : normalizedAnchor,
+        };
+    };
     const ui = Object.freeze({
         Box: element('Box'),
         Text: element('Text'),
@@ -49,6 +90,8 @@ export function createElementRuntime(registrar) {
         Progress: element('Progress'),
         Link: element('Link'),
         Svg: element('Svg'),
+        Island: element('Island'),
+        createPortal,
     });
     const Fragment = (props) => normalizeChildren(props.children);
     const jsx = (type, props, key) => {
@@ -63,6 +106,59 @@ export function createElementRuntime(registrar) {
         return type(merged);
     };
     return Object.freeze({ ui, jsx, jsxs: jsx, Fragment });
+}
+/**
+ * An `<Island>` node: its `key` is checked before any coercion (a string of 1..256 characters), its
+ * `props` copied as plain JSON within the Island budget, and the frozen node stamped as this
+ * realm's own. The host adds `plugin` at the Worker exit and `incarnation` when it publishes.
+ */
+function createIsland(props, explicitKey, islands) {
+    const source = (props ?? {});
+    const key = islandKey(explicitKey ?? source.key);
+    const wireProps = {};
+    for (const [prop, value] of Object.entries(source)) {
+        if (prop === 'key' || value === undefined)
+            continue;
+        if (prop === 'children') {
+            if (normalizeChildren(value).length > 0) {
+                throw new TypeError('<Island> does not take children');
+            }
+            continue;
+        }
+        if (typeof value === 'function') {
+            throw new TypeError(`<Island> does not accept a function for "${prop}"`);
+        }
+        wireProps[prop] = prop === 'props' ? islandSurfaceProps(key, value) : value;
+    }
+    const node = deepFreezeIsland({ type: 'Island', key, props: wireProps });
+    islands?.stamp(node);
+    return node;
+}
+function islandKey(key) {
+    if (typeof key !== 'string' || key.length < 1 || key.length > ISLAND_LIMITS.maxKeyLength) {
+        throw new TypeError('<Island> requires a non-empty string key');
+    }
+    return key;
+}
+/** `<Island props>`: a plain JSON object within the Island props budget, copied. */
+function islandSurfaceProps(key, value) {
+    const copy = cloneIslandPlainJson(value, ISLAND_LIMITS.maxPropsValues, ISLAND_LIMITS.maxPropsDepth, ISLAND_LIMITS.maxPropsChars);
+    const copied = copy.ok ? copy.value : undefined;
+    if (typeof copied !== 'object' || copied === null || Array.isArray(copied)) {
+        throw new TypeError(`<Island key="${key}"> props must be a plain JSON object within ${ISLAND_LIMITS.maxPropsValues} values, depth ${ISLAND_LIMITS.maxPropsDepth} and ${ISLAND_LIMITS.maxPropsChars} characters`);
+    }
+    return copied;
+}
+function deepFreezeIsland(node) {
+    const freeze = (value) => {
+        if (typeof value !== 'object' || value === null || Object.isFrozen(value))
+            return;
+        Object.freeze(value);
+        for (const child of Object.values(value))
+            freeze(child);
+    };
+    freeze(node);
+    return node;
 }
 /** Flattens arrays and fragments, drops `null / undefined / boolean / ''`, stringifies numbers. */
 function normalizeChildren(value) {
@@ -110,7 +206,17 @@ function validateChildren(name, nodes) {
 function emptyChild(child) {
     return child === null || child === undefined || typeof child === 'boolean' || child === '';
 }
+function assertNotReservedScope(name, prop, value) {
+    if ((name === 'Box' && prop === 'scope' && value === RESERVED_PORTAL_ANCHOR_SCOPE) ||
+        (prop === 'hover' &&
+            typeof value === 'object' &&
+            value !== null &&
+            value.scope === RESERVED_PORTAL_ANCHOR_SCOPE)) {
+        throw new Error(`Scope "${RESERVED_PORTAL_ANCHOR_SCOPE}" is reserved for createPortal`);
+    }
+}
 function serializeProp(name, prop, value, registrar) {
+    assertNotReservedScope(name, prop, value);
     if (typeof value !== 'function')
         return value;
     if (!ELEMENT_CATALOG[name].callbacks.includes(prop)) {

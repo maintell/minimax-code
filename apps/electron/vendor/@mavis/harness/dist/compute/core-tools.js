@@ -51,25 +51,51 @@ const BACKGROUND_DEFAULT_TIMEOUT_SECONDS = 3_600;
 export function createComputeCoreTools(env, options = {}) {
     if (env.kind === 'none' || !env.fs)
         return [];
-    const root = env.workspace.root;
-    const host = createComputeToolHost(env, createReservedPathGuard(root, options.reservedPaths));
-    const { fsCache } = host;
-    const fileTools = createFileTools(env, host);
+    const managed = createDynamicManagedHost(env, options.reservedPaths, options.shellFamily);
+    // Eagerly validate initial workspace paths on construction.
+    managed.current();
+    const fsCacheProxy = createDynamicFsController(managed);
+    const fileTools = createFileTools(env, managed);
     if (!env.process)
         return fileTools;
     return [
         ...fileTools,
-        createBashTool(env, invalidatingProcess(env.process, fsCache), options, fsCache),
-        scopedTool(env, host, LocalGrepToolDef, (scopedHost, ctx, input, signal) => new CoreGrepTool(root, scopedHost, { sortMode: 'name' }).execute(ctx, input, signal)),
-        scopedTool(env, host, LocalGlobToolDef, (scopedHost, ctx, input, signal) => new CoreGlobTool(root, scopedHost).execute(ctx, input, signal)),
+        createBashTool(env, invalidatingProcess(env.process, fsCacheProxy), options, fsCacheProxy),
+        scopedTool(env, managed, LocalGrepToolDef, ({ scopedHost, root }, ctx, input, signal) => new CoreGrepTool(root, scopedHost, { sortMode: 'name' }).execute(ctx, input, signal)),
+        scopedTool(env, managed, LocalGlobToolDef, ({ scopedHost, root }, ctx, input, signal) => new CoreGlobTool(root, scopedHost).execute(ctx, input, signal)),
     ];
 }
-function createFileTools(env, host) {
-    const { root, home } = env.workspace;
+function createDynamicManagedHost(env, reservedPaths, shellFamily) {
+    const resolveShellFamily = () => typeof shellFamily === 'function' ? shellFamily() : (shellFamily ?? 'posix');
+    let cachedKey;
+    let cachedEntry;
+    return {
+        current() {
+            const { root, home } = env.workspace;
+            const currentShellFamily = resolveShellFamily();
+            const key = `${root}\0${home ?? ''}\0${currentShellFamily}`;
+            if (cachedEntry && cachedKey === key)
+                return cachedEntry;
+            cachedEntry?.host.fsCache.invalidate();
+            const host = createComputeToolHost(env, createReservedPathGuard(root, reservedPaths), resolveShellFamily);
+            cachedKey = key;
+            cachedEntry = { root, home, host };
+            return cachedEntry;
+        },
+    };
+}
+function createDynamicFsController(managed) {
+    return {
+        withScopedFs: (fn) => managed.current().host.fsCache.withScopedFs(fn),
+        runProcessExecution: (fn) => managed.current().host.fsCache.runProcessExecution(fn),
+        invalidate: () => managed.current().host.fsCache.invalidate(),
+    };
+}
+function createFileTools(env, managed) {
     return [
-        scopedTool(env, host, LocalReadToolDef, async (scopedHost, ctx, input, signal) => new CoreReadTool(root, scopedHost).execute(ctx, { ...input, path: expandHomePath(input.path, home) }, signal)),
-        scopedTool(env, host, LocalWriteToolDef, async (scopedHost, ctx, input, signal) => new CoreWriteTool(root, scopedHost).execute(ctx, { ...input, path: expandHomePath(input.path, home) }, signal)),
-        scopedTool(env, host, LocalEditToolDef, async (scopedHost, ctx, input, signal) => new CoreEditTool(root, scopedHost).execute(ctx, { ...input, file_path: expandHomePath(input.file_path, home) }, signal)),
+        scopedTool(env, managed, LocalReadToolDef, async ({ scopedHost, root, home }, ctx, input, signal) => new CoreReadTool(root, scopedHost).execute(ctx, { ...input, path: expandHomePath(input.path, home) }, signal)),
+        scopedTool(env, managed, LocalWriteToolDef, async ({ scopedHost, root, home }, ctx, input, signal) => new CoreWriteTool(root, scopedHost).execute(ctx, { ...input, path: expandHomePath(input.path, home) }, signal)),
+        scopedTool(env, managed, LocalEditToolDef, async ({ scopedHost, root, home }, ctx, input, signal) => new CoreEditTool(root, scopedHost).execute(ctx, { ...input, file_path: expandHomePath(input.file_path, home) }, signal)),
     ];
 }
 /** bash 命令可能改写任意工作区文件：执行期间旁路文件缓存并在进出边界清空所有活跃作用域。 */
@@ -92,38 +118,66 @@ function createBashTool(env, computeProcess, options, fsCache) {
     const managedTimeoutSeconds = background?.runManagedForeground
         ? backgroundBash?.autoBackground?.timeoutSeconds
         : undefined;
-    const invalidatingEnv = { ...env, process: computeProcess };
-    const tool = new CoreBashTool(env.workspace.root, {
-        // 只为 PTC 子调用攒全文：顶层 bash 与桌面一样只拿到预览。
-        createOperations: (ctx) => createBashOperations(invalidatingEnv, isPtcChildContext(ctx) ? bashFullOutputCapture(ctx) : undefined),
-        persistOutput: false,
-        // compute 上没有 pi 落在本机的完整输出文件，把攒到的全文交给 bash 工具拼回。
-        readFullOutput: async (ctx) => readBashFullOutput(ctx),
-        onChildFullOutput: (outcome) => {
-            try {
-                options.metrics?.counter(PTC_CHILD_BASH_FULL_OUTPUT_TOTAL, 1, { outcome });
-            }
-            catch {
-                // Metrics must not change the tool outcome.
-            }
+    const invalidatingEnv = {
+        get kind() {
+            return env.kind;
         },
-        ...(background ? { backgroundAdapter: background } : {}),
-        ...(backgroundBash ? { backgroundCompletion: backgroundBash.completion } : {}),
-        ...(maxForegroundTimeoutSeconds === undefined ? {} : { maxForegroundTimeoutSeconds }),
-        ...(managedTimeoutSeconds === undefined
-            ? {}
-            : { maxManagedTimeoutSeconds: managedTimeoutSeconds }),
-    });
+        get id() {
+            return env.id;
+        },
+        get capabilities() {
+            return env.capabilities;
+        },
+        get workspace() {
+            return env.workspace;
+        },
+        ...(env.fs ? { fs: env.fs } : {}),
+        process: computeProcess,
+        ...(env.transfer ? { transfer: env.transfer } : {}),
+        onInvocationEnd: () => env.onInvocationEnd(),
+    };
+    const getBashTool = (() => {
+        let cachedRoot;
+        let cachedTool;
+        return () => {
+            const currentRoot = env.workspace.root;
+            if (cachedTool && cachedRoot === currentRoot)
+                return cachedTool;
+            cachedRoot = currentRoot;
+            cachedTool = new CoreBashTool(currentRoot, {
+                // 只为 PTC 子调用攒全文：顶层 bash 与桌面一样只拿到预览。
+                createOperations: (ctx) => createBashOperations(invalidatingEnv, isPtcChildContext(ctx) ? bashFullOutputCapture(ctx) : undefined),
+                persistOutput: false,
+                // compute 上没有 pi 落在本机的完整输出文件，把攒到的全文交给 bash 工具拼回。
+                readFullOutput: async (ctx) => readBashFullOutput(ctx),
+                onChildFullOutput: (outcome) => {
+                    try {
+                        options.metrics?.counter(PTC_CHILD_BASH_FULL_OUTPUT_TOTAL, 1, { outcome });
+                    }
+                    catch {
+                        // Metrics must not change the tool outcome.
+                    }
+                },
+                ...(background ? { backgroundAdapter: background } : {}),
+                ...(backgroundBash ? { backgroundCompletion: backgroundBash.completion } : {}),
+                ...(maxForegroundTimeoutSeconds === undefined ? {} : { maxForegroundTimeoutSeconds }),
+                ...(managedTimeoutSeconds === undefined
+                    ? {}
+                    : { maxManagedTimeoutSeconds: managedTimeoutSeconds }),
+            });
+            return cachedTool;
+        };
+    })();
     // 没有托管前台时只提供显式后台，schema 不描述自动转后台。
     const def = {
         ...LocalBashToolDef,
         schema: createBashToolSchema(Boolean(background), managedTimeoutSeconds !== undefined, backgroundBash?.timeoutSeconds, managedTimeoutSeconds, maxForegroundTimeoutSeconds),
     };
     if (!background) {
-        return bashBuiltin(env, def, (ctx, input, signal) => tool.execute(ctx, input, signal), fsCache);
+        return bashBuiltin(env, def, (ctx, input, signal) => getBashTool().execute(ctx, input, signal), fsCache);
     }
     // 后台输出由 compute 的后台任务读取；host 显式声明不可消费时仍以 ctx 为准。
-    return bashBuiltin(env, def, (ctx, input, signal) => tool.execute({ ...ctx, canConsumeBackgroundBashOutput: ctx.canConsumeBackgroundBashOutput ?? true }, input, signal), fsCache);
+    return bashBuiltin(env, def, (ctx, input, signal) => getBashTool().execute({ ...ctx, canConsumeBackgroundBashOutput: ctx.canConsumeBackgroundBashOutput ?? true }, input, signal), fsCache);
 }
 /**
  * 显式后台的时长取宿主给出的后台时长（默认值兼上限），结果里写实际生效的值；宿主给出 autoBackground 时
@@ -133,28 +187,27 @@ function createBackgroundAdapter(env, computeProcess, backgroundBash) {
     const spawnBackground = computeProcess.spawnBackground?.bind(computeProcess);
     if (!env.capabilities.backgroundProcess || !spawnBackground)
         return undefined;
-    const cwd = env.workspace.root;
     const limitSeconds = backgroundBash?.timeoutSeconds;
     const auto = backgroundBash?.autoBackground;
     return {
         ...(auto
             ? {
-                runManagedForeground: createManagedForeground({
-                    root: cwd,
+                runManagedForeground: (...args) => createManagedForeground({
+                    root: env.workspace.root,
                     spawn: spawnBackground,
                     markDelivered: (taskId) => auto.markDelivered(taskId),
                     ...(auto.onFallback ? { onFallback: (error) => auto.onFallback?.(error) } : {}),
                     ...(auto.canFallback
                         ? { canFallback: (error) => auto.canFallback?.(error) !== false }
                         : {}),
-                }),
+                })(...args),
             }
             : {}),
         startBackground: async (ctx, input, signal) => {
             const timeoutSeconds = backgroundTimeoutSeconds(input.timeout, limitSeconds);
             try {
                 const handle = await spawnBackground(input.command, {
-                    cwd,
+                    cwd: env.workspace.root,
                     timeoutMs: timeoutSeconds * 1000,
                     turnId: ctx.turnId,
                     ...(ctx.toolCallId ? { toolCallId: ctx.toolCallId } : {}),
@@ -183,13 +236,18 @@ function backgroundTimeoutSeconds(requested, limitSeconds) {
     return Math.min(requested ?? limitSeconds, limitSeconds);
 }
 /** 文件/搜索工具：每次调用构造独立的 CoreToolFs 缓存作用域，结束后立即销毁并调用 `onInvocationEnd()`。 */
-function scopedTool(env, baseHost, def, execute) {
+function scopedTool(env, managed, def, execute) {
     return defineRuntimeTool({
         ...def,
         source: 'builtin',
         execute: async (...args) => {
+            const { root, home, host } = managed.current();
             try {
-                return await baseHost.fsCache.withScopedFs((scopedFs) => execute({ fs: scopedFs, runRg: baseHost.runRg, homedir: baseHost.homedir }, ...args));
+                return await host.fsCache.withScopedFs((scopedFs) => execute({
+                    scopedHost: { fs: scopedFs, runRg: host.runRg, homedir: host.homedir },
+                    root,
+                    home,
+                }, ...args));
             }
             finally {
                 await env.onInvocationEnd();

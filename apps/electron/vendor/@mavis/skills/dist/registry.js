@@ -38,13 +38,39 @@ const DEFAULT_EXTERNAL_DESCRIPTION_CHARS = 120;
 const WATCH_DEBOUNCE_MS = 200;
 const WATCH_MAX_WAIT_MS = 1000;
 const OPEN_SKILL_FILE_FLAGS = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+const INVALID_SKILL_NAME_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029<>]/u;
+function normalizeSkillKey(name) {
+    return name.trim().normalize('NFKC').toLocaleLowerCase('en-US');
+}
+function escapeCatalogName(value) {
+    return value
+        .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu, ' ')
+        .trim()
+        .replace(/&/gu, '&amp;')
+        .replace(/</gu, '&lt;')
+        .replace(/>/gu, '&gt;');
+}
+function escapeCatalogField(value) {
+    return value
+        .replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, ' ')
+        .trim()
+        .replace(/&/gu, '&amp;')
+        .replace(/</gu, '&lt;')
+        .replace(/>/gu, '&gt;');
+}
 export class SkillRegistry {
     roots;
     cache = new Map();
+    lockedBuiltinKeys;
+    reservedBuiltinKeys;
+    disallowWorkspaceBuiltinOverride;
     snapshot;
     version = 0;
-    constructor(roots) {
+    constructor(roots, options = {}) {
         this.roots = roots;
+        this.lockedBuiltinKeys = new Set([...(options.lockedBuiltinNames ?? [])].map(normalizeSkillKey).filter(Boolean));
+        this.reservedBuiltinKeys = new Set([...(options.reservedBuiltinNames ?? [])].map(normalizeSkillKey).filter(Boolean));
+        this.disallowWorkspaceBuiltinOverride = options.disallowWorkspaceBuiltinOverride !== false;
     }
     async refresh() {
         const canonicalRoots = await canonicalizeRoots(this.roots);
@@ -95,8 +121,12 @@ export class SkillRegistry {
                 this.cache.delete(cachedLocation);
             }
         }
-        const { winners, losers } = resolvePrecedence(entries);
-        metrics.entries = entries.length;
+        const { acceptedEntries, winners, losers } = resolvePrecedence(entries, {
+            lockedBuiltinKeys: this.lockedBuiltinKeys,
+            reservedBuiltinKeys: this.reservedBuiltinKeys,
+            disallowWorkspaceBuiltinOverride: this.disallowWorkspaceBuiltinOverride,
+        }, diagnostics);
+        metrics.entries = acceptedEntries.length;
         metrics.winners = winners.length;
         metrics.losers = losers.length;
         metrics.diagnostics = diagnostics.length;
@@ -104,7 +134,7 @@ export class SkillRegistry {
             version: ++this.version,
             generatedAt: Date.now(),
             roots: canonicalRoots.map(({ canonicalPath: _canonicalPath, ...root }) => root),
-            entries: sortEntries(entries),
+            entries: sortEntries(acceptedEntries),
             winners,
             losers,
             diagnostics,
@@ -275,8 +305,8 @@ export class SkillRegistry {
         return this.snapshot;
     }
 }
-export async function createSkillRegistry(roots) {
-    const registry = new SkillRegistry(roots);
+export async function createSkillRegistry(roots, options) {
+    const registry = new SkillRegistry(roots, options);
     await registry.refresh();
     return registry;
 }
@@ -295,10 +325,12 @@ export function renderAvailableSkillsCatalog(input, options = {}) {
     const lines = [];
     for (const entry of winners) {
         const compact = entry.sourceExternal;
-        const description = compact
+        const rawDescription = compact
             ? truncate(entry.firstDescriptionLine || entry.description, externalDescriptionChars)
             : entry.description;
-        const rendered = `- ${entry.name}: ${description}\n  location_uri: ${entry.locationUri}`;
+        const safeName = escapeCatalogName(entry.name);
+        const safeDescription = escapeCatalogField(rawDescription);
+        const rendered = `- ${safeName}: ${safeDescription}\n  location_uri: ${entry.locationUri}`;
         const projectedLength = joinCatalog(lines, rendered).length;
         if (projectedLength > budgetChars) {
             metrics.dropped = winners.length - metrics.rendered;
@@ -596,6 +628,28 @@ async function parseSkillFile(root, candidate, stat, key) {
         });
         return { key, diagnostics };
     }
+    const normalizedName = name.normalize('NFKC');
+    if (INVALID_SKILL_NAME_CHARS_RE.test(name) || INVALID_SKILL_NAME_CHARS_RE.test(normalizedName)) {
+        diagnostics.push({
+            level: 'error',
+            code: 'invalid_skill_name',
+            rootId: root.id,
+            locationUri: locationUriFromFilePath(fileLocation),
+            message: 'Skill name must not contain control characters, line breaks, or XML angle brackets',
+        });
+        return { key, diagnostics };
+    }
+    if ((root.kind === 'project' || root.kind === 'workspace') &&
+        (name.includes(':') || normalizedName.includes(':'))) {
+        diagnostics.push({
+            level: 'error',
+            code: 'invalid_skill_name',
+            rootId: root.id,
+            locationUri: locationUriFromFilePath(fileLocation),
+            message: 'Workspace skill name must not contain ":" (reserved for plugin-qualified skills and trusted user reservations)',
+        });
+        return { key, diagnostics };
+    }
     return {
         key,
         diagnostics,
@@ -876,30 +930,112 @@ function homeDirectories() {
         .map((value) => path.resolve(value));
     return Array.from(new Set(homes));
 }
-function resolvePrecedence(entries) {
-    const byName = new Map();
+function resolvePrecedence(entries, policy, diagnostics) {
+    const builtinByKey = new Map();
     for (const entry of entries) {
-        const group = byName.get(entry.name) ?? [];
+        if (entry.rootKind !== 'builtin')
+            continue;
+        const key = normalizeSkillKey(entry.name);
+        const list = builtinByKey.get(key) ?? [];
+        list.push(entry);
+        builtinByKey.set(key, list);
+    }
+    const canonicalBuiltinNameByKey = new Map();
+    for (const [key, group] of builtinByKey.entries()) {
+        const bestBuiltin = sortEntries(group)[0];
+        if (bestBuiltin)
+            canonicalBuiltinNameByKey.set(key, bestBuiltin.name);
+    }
+    const acceptedEntries = [];
+    const eligibleByGroupKey = new Map();
+    const blockedByGroupKey = new Map();
+    const orphanLosers = [];
+    for (const entry of entries) {
+        const normalizedKey = normalizeSkillKey(entry.name);
+        const locked = policy.lockedBuiltinKeys.has(normalizedKey);
+        const canonicalBuiltinName = canonicalBuiltinNameByKey.get(normalizedKey);
+        const reservedBuiltin = canonicalBuiltinName !== undefined || policy.reservedBuiltinKeys.has(normalizedKey);
+        if (entry.rootKind !== 'builtin' && locked) {
+            diagnostics.push({
+                level: 'warning',
+                code: 'protected_skill_override_blocked',
+                rootId: entry.rootId,
+                locationUri: entry.locationUri,
+                message: `Non-builtin ${entry.rootKind} skill "${entry.name}" cannot override or claim protected builtin skill`,
+            });
+            acceptedEntries.push(entry);
+            const groupKey = `builtin:\0${normalizedKey}`;
+            const blocked = blockedByGroupKey.get(groupKey) ?? [];
+            blocked.push({ entry, locked: true });
+            blockedByGroupKey.set(groupKey, blocked);
+            continue;
+        }
+        if (policy.disallowWorkspaceBuiltinOverride &&
+            (entry.rootKind === 'project' || entry.rootKind === 'workspace') &&
+            reservedBuiltin) {
+            diagnostics.push({
+                level: 'warning',
+                code: 'workspace_builtin_override_blocked',
+                rootId: entry.rootId,
+                locationUri: entry.locationUri,
+                message: `Workspace ${entry.rootKind} skill "${entry.name}" cannot override builtin skill`,
+            });
+            acceptedEntries.push(entry);
+            const groupKey = `builtin:\0${normalizedKey}`;
+            const blocked = blockedByGroupKey.get(groupKey) ?? [];
+            blocked.push({ entry, locked: false });
+            blockedByGroupKey.set(groupKey, blocked);
+            continue;
+        }
+        acceptedEntries.push(entry);
+        const groupKey = reservedBuiltin ? `builtin:\0${normalizedKey}` : `name:\0${entry.name}`;
+        const group = eligibleByGroupKey.get(groupKey) ?? [];
         group.push(entry);
-        byName.set(entry.name, group);
+        eligibleByGroupKey.set(groupKey, group);
     }
     const winners = [];
     const losers = [];
-    for (const group of byName.values()) {
+    for (const [groupKey, group] of eligibleByGroupKey.entries()) {
         const sorted = sortEntries(group);
         const [winner, ...shadowed] = sorted;
         if (!winner) {
             continue;
         }
-        const winnerLosers = shadowed.map((entry) => ({
-            entry,
-            reason: `Shadowed by ${winner.rootKind} source ${winner.locationUri}`,
-            winnerLocationUri: winner.locationUri,
-        }));
+        const blocked = blockedByGroupKey.get(groupKey) ?? [];
+        blockedByGroupKey.delete(groupKey);
+        const winnerLosers = sortLosers([
+            ...shadowed.map((entry) => ({
+                entry,
+                reason: `Shadowed by ${winner.rootKind} source ${winner.locationUri}`,
+                winnerLocationUri: winner.locationUri,
+            })),
+            ...blocked.map(({ entry, locked }) => ({
+                entry,
+                reason: locked
+                    ? `Blocked from overriding protected builtin skill ${winner.locationUri}`
+                    : `Blocked from overriding builtin skill (resolved to ${winner.rootKind} source ${winner.locationUri})`,
+                winnerLocationUri: winner.locationUri,
+            })),
+        ]);
         losers.push(...winnerLosers);
         winners.push({ ...winner, losers: winnerLosers });
     }
-    return { winners: sortEntries(winners), losers: sortLosers(losers) };
+    for (const blocked of blockedByGroupKey.values()) {
+        for (const { entry, locked } of blocked) {
+            orphanLosers.push({
+                entry,
+                reason: locked
+                    ? 'Blocked from claiming protected builtin skill name'
+                    : 'Blocked from claiming reserved builtin skill name',
+                winnerLocationUri: '',
+            });
+        }
+    }
+    return {
+        acceptedEntries,
+        winners: sortEntries(winners),
+        losers: sortLosers([...losers, ...orphanLosers]),
+    };
 }
 function sortEntries(entries) {
     return [...entries].sort((left, right) => {

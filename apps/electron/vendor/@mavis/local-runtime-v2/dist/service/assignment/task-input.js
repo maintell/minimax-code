@@ -14,6 +14,8 @@ export function validateCreateInput(input) {
         throw new Error('project must not be empty');
     if (input.takesOver !== undefined && !input.takesOver.trim())
         throw new Error('takes_over must not be empty');
+    if (input.closesQuestionIds?.some((id) => typeof id !== 'string' || !id.trim()))
+        throw new Error('closes_question_ids elements must not be empty');
     for (const field of ['title', 'content', 'userWords']) {
         if (!input[field]?.trim())
             throw new Error(`${field} is required`);
@@ -48,6 +50,8 @@ export function assignmentLink(input) {
         path: input.path,
         run_location: input.runLocation,
         created_at_ms: input.createdAtMs,
+        ...(input.runtimeId ? { runtime_id: input.runtimeId } : {}),
+        ...(input.host ? { host: input.host } : {}),
     };
     return `${JSON.stringify(link, null, 2)}\n`;
 }

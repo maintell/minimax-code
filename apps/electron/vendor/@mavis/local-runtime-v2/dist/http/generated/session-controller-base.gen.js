@@ -150,6 +150,16 @@ export class SessionControllerBase {
         void req;
         throw new NotImplementedError('listSessionInputSummaries');
     }
+    async listGenUiWidgetStates(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('listGenUiWidgetStates');
+    }
+    async setGenUiWidgetState(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('setGenUiWidgetState');
+    }
     async inspectTurnContinuation(ctx, req) {
         void ctx;
         void req;

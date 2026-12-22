@@ -3,7 +3,7 @@ import { basename } from 'node:path';
 import { logger } from '@mavis/shared/local-runtime-logging';
 import { publishBestEffort } from '@mavis/shared/global-events';
 import { DEFAULT_PROJECT_KEY, projectSessionFilter } from '../session-system/index.js';
-import { normalizeSectionName, projectKey, SIDEBAR_PINNED_BLOCK_ID, SidebarSectionError, } from '../sidebar-sections/index.js';
+import { normalizeSectionName, projectKey, SIDEBAR_PINNED_BLOCK_ID, SIDEBAR_PROJECTS_BLOCK_ID, SIDEBAR_RECENT_BLOCK_ID, SidebarSectionError, } from '../sidebar-sections/index.js';
 import { DesktopAgentToolError, mapToolError, toProjectId } from './errors.js';
 /**
  * Backs the namespaced `sidebar.*` Agent tools.
@@ -30,6 +30,9 @@ export class SidebarToolsService {
                 ...(req.cursor ? { cursor: req.cursor } : {}),
             });
             const sections = this.sectionRefs();
+            const sshProjects = !req.cursor && req.callerSessionId
+                ? await this.options.listBunnySshProjects?.(req.callerSessionId)
+                : undefined;
             return {
                 projects: (page.projects ?? [])
                     .map((group) => group.project)
@@ -43,6 +46,7 @@ export class SidebarToolsService {
                 }),
                 has_more: page.hasMore === true,
                 ...(page.nextCursor ? { next_cursor: page.nextCursor } : {}),
+                ...(sshProjects && sshProjects.length > 0 ? { ssh_projects: sshProjects } : {}),
             };
         }
         catch (error) {
@@ -487,18 +491,22 @@ function toMs(value) {
     return Number.isFinite(ms) ? ms : 0;
 }
 /**
- * A block reference the model gave: the 置顶 sentinel, a section id, or a name.
+ * A block reference the model gave: the 置顶 sentinel, one of the built-in
+ * 项目 / 最近任务 sentinels, a section id, or a name.
  *
  * The name is matched through the same `normalizeSectionName` the move path
  * uses, so one spelling resolves the same section in `section_move_session` and
  * in `section_reorder`. A reference that matches nothing throws instead of
  * passing through: dropped silently, the block would fall back to an unlisted
- * position while the tool answered success.
+ * position while the tool answered success. 置顶 resolves, but the sections
+ * service keeps it on top whatever position it is named in.
  */
 function resolveBlockRef(state, ref) {
     const wanted = ref.trim();
     if (wanted === SIDEBAR_PINNED_BLOCK_ID)
         return SIDEBAR_PINNED_BLOCK_ID;
+    if (wanted === SIDEBAR_PROJECTS_BLOCK_ID || wanted === SIDEBAR_RECENT_BLOCK_ID)
+        return wanted;
     const byId = state.sections.find((section) => section.id === wanted);
     if (byId)
         return byId.id;

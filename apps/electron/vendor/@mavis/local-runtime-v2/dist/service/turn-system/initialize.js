@@ -353,6 +353,7 @@ function turnExecutionOverrides(options) {
         ...(options.makeTurnId ? { makeTurnId: options.makeTurnId } : {}),
         ...(options.userStop ? { userStop: options.userStop } : {}),
         ...(options.contextReset ? { contextReset: options.contextReset } : {}),
+        ...(options.turnSettlement ? { turnSettlement: options.turnSettlement } : {}),
         ...(options.logger ? { logger: options.logger } : {}),
     };
 }

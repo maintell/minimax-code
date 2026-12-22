@@ -41,6 +41,7 @@ function registerActiveHostRequest(requests, id, method, activity) {
     const request = {
         method,
         controller,
+        detachController: new AbortController(),
         completion,
         endsOnCutover: isAgentStreamMethod(method) || isAgentSessionReadMethod(method),
         dispatched: false,
@@ -110,7 +111,7 @@ async function drainRetiringRequests(requests, writer, timeouts, stopPublishing)
     if (!(await settleWithin(Promise.allSettled(pending), timeouts.graceMs))) {
         stopPublishing();
         for (const request of requests.values())
-            request.controller.abort();
+            endHostRequest(request);
     }
     await settleWithin(Promise.allSettled([...requestCompletions(requests), writer.idle()]), timeouts.settleMs);
 }
@@ -121,9 +122,19 @@ async function drainRetiringRequests(requests, writer, timeouts, stopPublishing)
 function abortAgentRequests(requests) {
     for (const request of requests.values()) {
         if (request.endsOnCutover) {
-            request.controller.abort(new HostConnectorCancelledError('Mini App Agent run cancelled'));
+            endHostRequest(request, new HostConnectorCancelledError('Mini App Agent run cancelled'));
         }
     }
+}
+/**
+ * Ends a request the connector no longer serves. Only the child's explicit cancel stops an
+ * `agent.sessionRun` turn; going away only lets go of it.
+ */
+function endHostRequest(request, reason) {
+    if (request.method === 'agent.sessionRun')
+        request.detachController.abort(reason);
+    else
+        request.controller.abort(reason);
 }
 /**
  * A forced cutover stops waiting for dispatched work that missed the drain deadline. Responses
@@ -188,13 +199,13 @@ function createHostConnectorSession(options, input) {
     const timeouts = hostSessionTimeouts(options);
     const activity = createHostRequestActivityLedger(options.activity, input.pluginId);
     const writer = createHostResponseWriter(input.transport, () => publishResponses && !lifecycle.isRetired() && input.transport.connected !== false);
-    const enqueueResponse = writer.enqueue;
     const { agent, tool, releaseBindings } = createHostSessionBindings({
         options,
         input,
         lifecycle,
         makeInvocationId: () => requireInvocationId(makeInvocationId()),
-        enqueueResponse,
+        enqueueResponse: writer.enqueue,
+        detachSignalOf: (id) => requests.get(id)?.detachController.signal,
     });
     const detach = bindMiniAppIpcChannel(input.transport, {
         type: 'miniapp:connector',
@@ -261,7 +272,7 @@ function createHostConnectorSession(options, input) {
             makeInvocationId,
             admissionGate: () => lifecycle.gate(),
             markDispatched,
-            enqueueResponse,
+            enqueueResponse: writer.enqueue,
             respond,
             respondError,
         });
@@ -284,8 +295,8 @@ function createHostConnectorSession(options, input) {
             await respondError(id, normalizeGatewayError(error));
         }
     }
-    const respond = (id, result) => enqueueResponse({ v: 1, id, ok: true, result });
-    const respondError = (id, error) => enqueueResponse({ v: 1, id, ok: false, error });
+    const respond = (id, result) => writer.enqueue({ v: 1, id, ok: true, result });
+    const respondError = (id, error) => writer.enqueue({ v: 1, id, ok: false, error });
     /** Calls of this generation still waiting for the user end unanswered, page calls included. */
     const endGrantWaits = () => options.grantWaits?.endGeneration(input.pluginId, input.processGeneration);
     async function retire() {
@@ -306,7 +317,7 @@ function createHostConnectorSession(options, input) {
         endGrantWaits();
         publishResponses = false;
         for (const request of requests.values())
-            request.controller.abort();
+            endHostRequest(request);
         refs.clear();
         refsByHandle.clear();
         detach();
@@ -372,6 +383,7 @@ function createHostSessionBindings(binding) {
         makeInvocationId,
         maxFrameBytes: RESPONSE_MAX_BYTES,
         enqueueResponse,
+        detachSignalOf: binding.detachSignalOf,
         ...(options.logger ? { logger: options.logger } : {}),
     });
     const tool = createHostToolSession({

@@ -8,8 +8,10 @@
  *   definitions, plus its `sharedReads`, to the Skill result;
  * - `tool_search`: a hit carries its namespace and Skill, and `namespace`
  *   queries resolve through the same names;
- * - the mavis capability switch: every name in `BUILTIN_NAMESPACE_TOOL_NAMES`
- *   is a mavis-capability tool.
+ * - the mavis capability switch: every name in
+ *   `MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES` is a mavis-capability tool. A
+ *   namespace whose `providedBy` does not depend on mavis (today `website`)
+ *   stays out of that list, so the switch never removes its tools.
  *
  * Namespace names are the wire values the model sees; a name without a dot is a
  * prefix query (`sidebar` matches `sidebar.*`), a name with a dot is exact.
@@ -76,6 +78,14 @@ export const BUILTIN_TOOL_NAMESPACES = {
         providedBy: 'memory',
         summary: 'Memory: search, read and add notes.',
     },
+    website: {
+        skill: 'website-manage',
+        providedBy: 'website',
+        // The two Skills that already taught deploying and editing a deployed site
+        // keep working: loading either one unlocks the same tools.
+        unlockSkills: ['deploy-website', 'edit-deployed-website'],
+        summary: 'Hosted websites: deploy or update a site, inspect its state, manage its custom domains, read traffic, and unpublish, republish or delete it.',
+    },
     'bunny.task': {
         skill: 'bunny-task',
         providedBy: 'desktop',
@@ -84,9 +94,10 @@ export const BUILTIN_TOOL_NAMESPACES = {
     },
 };
 /**
- * Every builtin tool name, grouped by the namespace that owns it. The mavis
- * capability switch, the gate and the host append all read the same rows, so
- * adding a tool is one edit here plus its `namespace` field.
+ * Every builtin tool name, grouped by the namespace that owns it. The gate,
+ * the host append, `tool_search` and the mavis capability switch
+ * (`MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES`) all read the same rows, so adding
+ * a tool is one edit here plus its `namespace` field.
  *
  * Groups still without tools list none; their Skill and search entry exist so
  * the framework is complete before the tools land.
@@ -134,7 +145,14 @@ export const BUILTIN_NAMESPACE_TOOL_NAMES = {
         'mcp_server_update',
         'mcp_server_delete',
     ],
-    cron: ['cron_create', 'cron_read', 'cron_update', 'cron_delete', 'self_reminder'],
+    cron: ['cron_create', 'cron_read', 'cron_update', 'cron_delete'],
+    website: [
+        'website_deploy',
+        'website_read',
+        'website_domain',
+        'website_traffic',
+        'website_lifecycle',
+    ],
     // The memory tools carry namespace 'memory' on their definitions but are
     // listed nowhere here: this table is also the mavis capability switch, and
     // memory is owned by its own feature, not by mavis.
@@ -144,8 +162,37 @@ export const BUILTIN_NAMESPACE_TOOL_NAMES = {
     // both read this table leave them alone.
     'bunny.task': [],
 };
-/** Flat list of every mavis-capability namespaced builtin tool, in namespace order. */
+/**
+ * Flat list of every namespaced builtin tool, in namespace order. This is the
+ * full set the Skill gate, `tool_search`, the host append and the metric
+ * registry read; it says nothing about the mavis switch.
+ */
 export const BUILTIN_NAMESPACED_TOOL_NAMES = Object.values(BUILTIN_NAMESPACE_TOOL_NAMES).flat();
+/**
+ * The `providedBy` values whose tools exist only while `features.mavis` is on:
+ * `PROVIDED_BY_AVAILABILITY` requires `mavisEnabled` for each of them.
+ */
+const MAVIS_CAPABILITY_PROVIDED_BY = new Set([
+    'mavis',
+    'mavis-cron',
+    'desktop',
+]);
+/**
+ * Flat list of the namespaced builtin tools the mavis capability switch owns,
+ * in namespace order — the list `MAVIS_CAPABILITY_TOOL_NAMES` spreads.
+ *
+ * `website` is deliberately absent: its `providedBy` is `website`, which
+ * follows `websiteToolsAvailable` alone, so a CLI or TUI Turn with mavis off
+ * and a built-in subagent's task child keep the website tools instead of
+ * losing them to a switch that never owned them. Every other group keeps the
+ * behaviour it had.
+ */
+export const MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES = Object.keys(BUILTIN_NAMESPACE_TOOL_NAMES)
+    .filter((namespace) => {
+    const providedBy = entryFor(namespace)?.providedBy;
+    return providedBy !== undefined && MAVIS_CAPABILITY_PROVIDED_BY.has(providedBy);
+})
+    .flatMap((namespace) => BUILTIN_NAMESPACE_TOOL_NAMES[namespace]);
 /**
  * Namespaced tools that load by default and are therefore not mavis-capability
  * tools: they stay in the per-turn list, the Skill gate (on-demand tools only)
@@ -163,6 +210,13 @@ export const DEFAULT_LOADED_NAMESPACE_TOOL_NAMES = {
         'bunny_task_space_get',
         'bunny_task_space_create',
         'bunny_task_space_update',
+        'bunny_task_space_delete',
+        'bunny_task_space_merge',
+        'bunny_task_space_split',
+        'bunny_task_space_move_task',
+        'bunny_task_space_link_session',
+        'bunny_task_space_unlink_session',
+        'bunny_task_space_ledger_read',
         'bunny_task_space_context_read',
         'bunny_task_space_context_write',
         'bunny_task_model_list',
@@ -187,7 +241,13 @@ export const DEFAULT_LOADED_NAMESPACE_TOOL_NAMES = {
  * these as managed namespaced tools; only the Turn's loading plan keeps them
  * inline (`ToolLoadingCatalogOptions.inlineOnDemandToolNames`).
  */
-export const PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES = ['session_send'];
+export const PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES = [
+    'session_send',
+    // Publishing is a public write the user confirms, and a PTC Turn calls it at
+    // the top level today. Keeping it inline preserves that call form now that it
+    // loads on demand; its Skill gate is unchanged.
+    'website_deploy',
+];
 /** Whether a tool name is one a PTC Turn calls at the top level. */
 export function isPtcTopLevelNamespacedToolName(name) {
     return PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES.includes(name);
@@ -200,6 +260,7 @@ function namespaceHasTools(namespace) {
 /** The Turn facts each `providedBy` capability is decided by. */
 const PROVIDED_BY_AVAILABILITY = {
     memory: (input) => input.memoryToolsAvailable,
+    website: (input) => input.websiteToolsAvailable === true,
     desktop: (input) => input.mavisEnabled && input.desktopToolsAvailable,
     'mavis-cron': (input) => input.mavisEnabled && input.cronToolsAvailable,
     mavis: (input) => input.mavisEnabled,
@@ -241,6 +302,7 @@ export const NAMESPACE_METRIC_LABELS = {
     cron: 'cron',
     memory: 'memory',
     'bunny.task': 'bunny_task',
+    website: 'website',
 };
 /**
  * The `namespace` metric label of a wire namespace name. Every namespaced-tool
@@ -258,6 +320,38 @@ export function namespaceForToolName(name) {
 /** The Skill bound to a namespace, or undefined when the namespace is unknown. */
 export function skillForNamespace(namespace) {
     return entryFor(namespace)?.skill;
+}
+/**
+ * Every Skill whose receipt unlocks a namespace's tools: the bound one plus its
+ * `unlockSkills`, in registry order. The bound Skill is first, so a hint that
+ * names one Skill names the namespace's own.
+ */
+export function skillsForNamespace(namespace) {
+    const entry = entryFor(namespace);
+    if (entry === undefined)
+        return [];
+    return [entry.skill, ...(entry.unlockSkills ?? [])];
+}
+/**
+ * Every Skill name that unlocks any builtin tool namespace (each namespace's own
+ * `skill` plus its `unlockSkills`), deduplicated in registry order.
+ */
+export function allNamespaceUnlockSkillNames() {
+    const names = new Set();
+    for (const namespace of Object.keys(BUILTIN_TOOL_NAMESPACES)) {
+        for (const skill of skillsForNamespace(namespace)) {
+            names.add(skill);
+        }
+    }
+    return [...names];
+}
+/**
+ * The namespaces a Skill unlocks, in registry order: the one bound to it, plus
+ * every namespace that lists it in `unlockSkills`. Empty for a Skill that owns
+ * no namespace.
+ */
+export function namespacesForSkill(skill) {
+    return Object.keys(BUILTIN_TOOL_NAMESPACES).filter((namespace) => skillsForNamespace(namespace).includes(skill));
 }
 /** The read tools another namespace's Skill also unlocks; empty when none. */
 export function sharedReadsForNamespace(namespace) {
@@ -389,8 +483,9 @@ export function enabledUnlockingNamespacesForTool(name, options = {}) {
     return candidates.filter((namespace) => {
         if (hiddenForCoordinator?.has(namespace))
             return false;
-        const skill = skillForNamespace(namespace);
-        return skill !== undefined && !disabled.has(normalizeSkillKey(skill));
+        const skills = skillsForNamespace(namespace);
+        // A namespace stays unlockable while any Skill that unlocks it is enabled.
+        return skills.length > 0 && skills.some((skill) => !disabled.has(normalizeSkillKey(skill)));
     });
 }
 /**

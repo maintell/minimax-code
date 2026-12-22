@@ -37,6 +37,7 @@ export class ProjectRuntimeRegistry {
         this.hostWorkspaces = new Map();
         this.managerStops = new WeakMap();
         this.cleanups = new Set();
+        this.peerChangeListeners = new Set();
         this.files = new SshWorkspaceFileReader({
             repository: options.repository,
             resolveConnection: (runtimeId) => this.getOrCreateManager(runtimeId),
@@ -469,6 +470,31 @@ export class ProjectRuntimeRegistry {
             for (const target of targets.values())
                 target.send(PROJECT_RUNTIME_STATUS_CHANNEL, { ...status, hostConnection: snapshot });
         }
+        this.notifyPeerChangedForHost(host);
+    }
+    onPeerChanged(listener) {
+        this.peerChangeListeners.add(listener);
+        return () => {
+            this.peerChangeListeners.delete(listener);
+        };
+    }
+    notifyPeerChangedForHost(host) {
+        if (this.peerChangeListeners.size === 0)
+            return;
+        const runtimeIds = this.options.repository
+            .list()
+            .filter((project) => project.host === host)
+            .map((project) => project.runtimeId);
+        if (runtimeIds.length === 0)
+            return;
+        for (const listener of [...this.peerChangeListeners]) {
+            try {
+                listener(runtimeIds);
+            }
+            catch {
+                // Peer status listeners stay isolated from host recovery bookkeeping.
+            }
+        }
     }
     async attachHostTargets(host, manager) {
         const tasks = [];
@@ -550,6 +576,84 @@ export class ProjectRuntimeRegistry {
         finally {
             release();
         }
+    }
+    /**
+     * Attaches a peer MessagePort target to an already connected SSH host without creating demand
+     * or starting a new SSH connection. Holds a host operation lease until the returned release
+     * callback is invoked.
+     */
+    async connectPeer(runtimeId, target, options) {
+        if (typeof runtimeId !== 'string')
+            return { ok: false, code: 'project_not_found' };
+        const projectId = sshProjectIdFromRuntimeId(runtimeId);
+        const projectTarget = projectId ? this.options.repository.getRuntimeTarget(projectId) : null;
+        if (!projectTarget)
+            return { ok: false, code: 'project_not_found' };
+        if (this.stopped || !this.options.connections.get(projectTarget.host)?.enabled) {
+            return { ok: false, code: 'ssh_not_connected' };
+        }
+        const releaseOp = this.retainHostOperation(projectTarget.host);
+        let manager = this.hostManagers.get(projectTarget.host) ?? null;
+        if (!manager?.isReady() && options?.connectIfEnabled === true) {
+            const waitMs = Math.max(1000, options.timeoutMs ?? 15000);
+            try {
+                manager = await Promise.race([
+                    this.getOrCreateManager(runtimeId),
+                    new Promise((resolve) => {
+                        const timer = setTimeout(() => resolve(null), waitMs);
+                        timer.unref?.();
+                    }),
+                ]);
+            }
+            catch {
+                manager = null;
+            }
+        }
+        if (!manager?.isReady()) {
+            releaseOp();
+            return { ok: false, code: 'ssh_not_connected' };
+        }
+        let released = false;
+        const release = () => {
+            if (released)
+                return;
+            released = true;
+            try {
+                manager.disconnectRenderer(target.id, 'renderer-request');
+            }
+            catch {
+                // Best-effort cleanup; manager may already be stopped.
+            }
+            releaseOp();
+        };
+        const result = await manager.connectRenderer(target);
+        if (!result.connected) {
+            released = true;
+            releaseOp();
+            return { ok: false, code: 'ssh_not_connected' };
+        }
+        return { ok: true, host: projectTarget.host, release };
+    }
+    /**
+     * Persisted SSH projects with live connection state and negotiated runtime features.
+     * Never creates connection demand.
+     */
+    listPeerRuntimes() {
+        return this.listSessionProjects().map((project) => {
+            const connection = this.options.connections.get(project.host);
+            const displayName = typeof connection?.displayName === 'string'
+                ? connection.displayName.trim() || undefined
+                : undefined;
+            const manager = project.connected ? this.hostManagers.get(project.host) : undefined;
+            const features = project.connected && manager?.isReady() ? [...(manager.getRuntimeFeatures?.() ?? [])] : [];
+            const effectiveState = connection?.enabled === false ? 'disabled' : project.state;
+            return {
+                ...project,
+                ...(displayName ? { hostDisplayName: displayName } : {}),
+                ...(effectiveState ? { state: effectiveState } : {}),
+                features,
+            };
+        });
     }
     /** Persisted projects and whether their host is connected now; never creates connection demand. */
     listSessionProjects() {

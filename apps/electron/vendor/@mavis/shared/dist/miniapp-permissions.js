@@ -17,12 +17,12 @@ import { isMiniAppHostAccess } from './miniapp-host.js';
  * `agent.run` runs turns through `context.agent` / `window.miniapp.agent`. `session.read` lists,
  * reads and observes the user's conversations through `context.session` /
  * `window.miniapp.session`; a Mini App's own sessions are also readable under `agent.run` alone.
- * Neither implies the other.
+ * `session.run` continues one of those visible conversations with a new turn. None implies another.
  *
  * The strings match capability probe names, which answer a different question: `capabilities.has`
  * reports whether this Host version offers a method, while these answer what a package may do.
  */
-export const MINIAPP_AGENT_CAPABILITIES = ['agent.run', 'session.read'];
+export const MINIAPP_AGENT_CAPABILITIES = ['agent.run', 'session.read', 'session.run'];
 export function isMiniAppAgentCapability(value) {
     return MINIAPP_AGENT_CAPABILITIES.some((item) => item === value);
 }
@@ -30,15 +30,24 @@ export function isMiniAppAgentCapability(value) {
 export const MINIAPP_SWITCH_BY_CAPABILITY = Object.freeze({
     'agent.run': 'agent:run',
     'session.read': 'session:read',
+    'session.run': 'session:run',
 });
 /**
- * The capability a `permissions.<group>` group grants when it declares any item. `tool`, `device`,
- * `host` and `connector` open API access some other way and have no entry here.
+ * The capability one declared `permissions.<group>` item grants. `session` items map one to one
+ * (`read` and `run` are independent grants); `tool`, `device`, `host` and `connector` open API
+ * access some other way and have no capability.
  */
-export const MINIAPP_CAPABILITY_BY_GROUP = Object.freeze({
-    agent: 'agent.run',
-    session: 'session.read',
-});
+export function miniAppCapabilityForGrant(group, item) {
+    if (group === 'agent')
+        return item === 'run' ? 'agent.run' : undefined;
+    if (group === 'session') {
+        if (item === 'read')
+            return 'session.read';
+        if (item === 'run')
+            return 'session.run';
+    }
+    return undefined;
+}
 /**
  * Legacy `agentAccess` values, as published Hosts accepted them: `session.run` meant the
  * `agent.run` capability and `session.read` meant `session.read`. The reader translates them and
@@ -48,7 +57,10 @@ export const MINIAPP_LEGACY_AGENT_ACCESS = ['session.run', 'session.read'];
 export function isMiniAppLegacyAgentAccess(value) {
     return MINIAPP_LEGACY_AGENT_ACCESS.some((item) => item === value);
 }
-/** `session.run` was the old name of `agent.run`; `session.read` kept its meaning. */
+/**
+ * `session.run` was the old name of `agent.run`; `session.read` kept its meaning. The legacy
+ * field never grants the `session.run` capability: that needs `permissions.session: ["run"]`.
+ */
 export const MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS = Object.freeze({
     'session.run': 'agent.run',
     'session.read': 'session.read',
@@ -58,8 +70,8 @@ export const MINIAPP_AGENT_GRANTS = ['run'];
 export function isMiniAppAgentGrant(value) {
     return MINIAPP_AGENT_GRANTS.some((item) => item === value);
 }
-/** `permissions.session` takes `read`, which means the `session.read` capability. */
-export const MINIAPP_SESSION_GRANTS = ['read'];
+/** `permissions.session` takes `read` (`session.read`) and `run` (`session.run`). */
+export const MINIAPP_SESSION_GRANTS = ['read', 'run'];
 export function isMiniAppSessionGrant(value) {
     return MINIAPP_SESSION_GRANTS.some((item) => item === value);
 }
@@ -161,7 +173,8 @@ export function miniAppPermissionVerdict(state) {
 /**
  * The stored key of each switch whose public id changed. The key is what an older Host reads, so
  * it never changes; only the id the UI and the manifest speak changes. One table: everything else
- * below derives from it, so the two directions cannot disagree.
+ * below derives from it, so the two directions cannot disagree. `session:run` is new and stored
+ * under its own id; it must never be added here, since `agent:session.run` is `agent:run`'s row.
  */
 export const MINIAPP_STORED_PERMISSION_KEY = Object.freeze({
     'agent:run': 'agent:session.run',

@@ -2,6 +2,7 @@ import path from "node:path";
 import { cloneBrowserDevicePreviewState } from "@mavis/shared/browser-device-preview";
 import { MINIAPP_SURFACE_ID_ARGUMENT_PREFIX } from "@mavis/shared/miniapp-surface";
 import { matchesEmbeddedBrowserShortcutAction, forwardEmbeddedBrowserHostShortcut } from "./embedded-browser-host-shortcut";
+import { claimsEmbeddedBrowserReloadShortcut, isEmbeddedBrowserReloadShortcut, runEmbeddedBrowserPageReload } from "./embedded-browser-reload";
 import { WebviewBrowserView } from "./webview-browser-view.js";
 import { opaqueWebviewCapture } from "./webview-capture.js";
 import { BrowserActions } from "./browser-actions";
@@ -13,15 +14,6 @@ export { EMBEDDED_BROWSER_PARTITION };
 export { MINIAPP_BROWSER_PARTITION };
 /** Upper bound for one Agent cursor/glow isolated-world script. */
 const AGENT_SURFACE_EVALUATE_TIMEOUT_MS = 3000;
-/** The app menu's reload accelerator (Cmd+R on macOS, Ctrl+R elsewhere); Shift bypasses the cache. */
-export function isPageReloadShortcut(input, platform = process.platform) {
-    if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt)
-        return false;
-    const isR = input.code === 'KeyR' || input.key?.toLowerCase() === 'r';
-    if (!isR)
-        return false;
-    return platform === 'darwin' ? input.meta && !input.control : input.control && !input.meta;
-}
 /**
  * 浏览器控制器
  * 管理承载页面的 `<webview>` guest 并提供各种操作方法。
@@ -742,21 +734,21 @@ export class BrowserController {
             return;
         }
         wc.on('before-input-event', (event, input) => {
-            if (isPageReloadShortcut(input)) {
-                // Reload this page, never the app window behind it: the app menu's
-                // reload would otherwise reset the host document and every webview.
+            const overrides = this.options.getShortcutOverrides?.() ?? {};
+            if (claimsEmbeddedBrowserReloadShortcut(input, process.platform, overrides)) {
+                // Reload this page, never the app window or pop-out host document behind
+                // it; auto-repeat keydowns still cancel the menu accelerator without re-running.
                 event.preventDefault();
+                if (!isEmbeddedBrowserReloadShortcut(input, process.platform, overrides))
+                    return;
                 if (this.onRequestPageReload)
                     this.onRequestPageReload();
-                else if (input.shift)
-                    wc.reloadIgnoringCache();
                 else
-                    wc.reload();
+                    runEmbeddedBrowserPageReload(input, wc, () => wc.reload());
                 return;
             }
             if (input.type !== 'keyDown' || !(input.meta || input.control || input.alt || input.shift))
                 return;
-            const overrides = this.options.getShortcutOverrides?.() ?? {};
             const isDetached = this.parentWindow !== this.shortcutHostWindow;
             if (isDetached &&
                 matchesEmbeddedBrowserShortcutAction(input, 'workspacePanel.closeCurrentTab', overrides)) {

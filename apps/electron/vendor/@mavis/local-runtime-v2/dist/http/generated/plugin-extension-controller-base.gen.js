@@ -50,6 +50,21 @@ export class PluginExtensionControllerBase {
         void req;
         throw new NotImplementedError('runExtensionCommand');
     }
+    async getExtensionIslandBundle(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('getExtensionIslandBundle');
+    }
+    async sendExtensionIslandMessage(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('sendExtensionIslandMessage');
+    }
+    async reportExtensionIslandFault(ctx, req) {
+        void ctx;
+        void req;
+        throw new NotImplementedError('reportExtensionIslandFault');
+    }
     async subscribeExtensionStream(ctx, req) {
         void ctx;
         void req;

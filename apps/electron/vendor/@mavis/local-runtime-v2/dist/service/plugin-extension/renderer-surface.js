@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
-import { ABOVE_PROMPT_LIST_SITE, BACKDROP_SITE, isHostOnlySite, THEME_STARTING_CODE, } from '@mavis/shared/plugin-extension';
+import { BACKDROP_SITE, FLOATING_LIST_SITE, isHostOnlySite, isIslandCapableSite, ISLAND_LIMITS, ownedSiteKey, parseIslandPlainJson, stringifyPlainJson, isRowListSite, siteMatchFieldsOf, THEME_STARTING_CODE, UI_RENDER_EVENT, } from '@mavis/shared/plugin-extension';
 import { settleInBackground } from '../../infra/async/settle.js';
 import { SubscriberRegistry } from '../../infra/sse/subscriber-registry.js';
-import { Ring } from './host/breaker.js';
+import { breakerKeyOf, entryLabel, Ring } from './host/breaker.js';
+import { filterMatcherOf } from './host/render/site-hooks.js';
 import { auditCode, auditStatus } from './services/call-boundary.js';
+import { activationExecutionKey } from './preview/activations.js';
 const HEARTBEAT_MS = 15_000;
 /**
  * Per-stream backlog a slow reader may hold. Past it the stream ends; the renderer reconnects and
@@ -57,13 +59,14 @@ export class ExtensionRendererSurfaceService {
     heartbeat;
     retrySeq = 0;
     runSeq = 0;
+    nextPropsVersion = 0;
     constructor(deps) {
         this.deps = deps;
         this.unsubscribe = deps.subscribe((event) => {
             if (event.type === 'entries-changed')
                 this.bump(event.sessionId);
-            else if (event.type === 'invalidate' && event.key === undefined)
-                this.bump(event.sessionId);
+            else if (event.type === 'ui.close')
+                this.retirePaneIslands(event);
             this.streams.publish({ timestamp: deps.nowMs(), event });
         });
         this.heartbeat = setInterval(() => this.streams.publish({ timestamp: deps.nowMs() }), HEARTBEAT_MS);
@@ -72,19 +75,22 @@ export class ExtensionRendererSurfaceService {
     async listEntries(sessionId) {
         await this.requireSession(sessionId);
         const records = this.deps.listActivations(sessionId);
+        const health = this.deps.host.inspect({ sessionId });
         return {
             version: this.versions.get(sessionId) ?? 0,
             viewLease: this.leaseOf(sessionId),
-            disabled: this.disabled(sessionId, records),
+            disabled: this.disabled(records, health),
+            renderHooks: this.renderHooks(sessionId, records, health),
         };
     }
     async render(input) {
         await this.requireSession(input.sessionId);
-        if (input.slot === ABOVE_PROMPT_LIST_SITE) {
+        if (isRowListSite(input.slot)) {
+            const target = input.slot === FLOATING_LIST_SITE ? 'floating' : 'above-prompt';
             return {
                 kind: 'error',
                 code: 'EXTENSION_REQUEST_INVALID',
-                message: 'above-prompt-list is evaluated through above-prompt',
+                message: `${input.slot} is evaluated through ${target}`,
             };
         }
         const site = this.deps.sites.get(input.slot);
@@ -179,6 +185,7 @@ export class ExtensionRendererSurfaceService {
     async closePane(input) {
         await this.requireSession(input.sessionId);
         this.deps.panes.close(input.sessionId, input.pluginId, input.id);
+        this.retirePaneIslands(input);
         // Syncs the host with the session's records before it looks for hooks.
         this.deps.listActivations(input.sessionId);
         // The tab is already gone; the plugin's hooks run on their own queue.
@@ -189,6 +196,49 @@ export class ExtensionRendererSurfaceService {
             match: { id: input.id },
             pluginId: input.pluginId,
         }));
+    }
+    retirePaneIslands(input) {
+        this.deps.host.retireIslands({
+            sessionId: input.sessionId,
+            slot: 'pane',
+            key: ownedSiteKey(input.pluginId, input.id),
+        });
+    }
+    async islandBundle(input) {
+        await this.requireSession(input.sessionId);
+        // The session's records sync the host first: a bundle is served only for a live publication.
+        this.deps.listActivations(input.sessionId);
+        const bundle = this.deps.host.islandBundle(input.sessionId, input.pluginId, input.hash);
+        if (!bundle) {
+            throw new ExtensionSurfaceError('EXTENSION_ISLAND_BUNDLE_NOT_FOUND', `no surface bundle ${input.hash} of ${input.pluginId} is published in this session`);
+        }
+        return bundle;
+    }
+    /** `data_json` is parsed within the post budget before it reaches the owner's queue. */
+    async islandMessage(input) {
+        this.requireIslandSite(input.slot);
+        await this.requireSession(input.sessionId);
+        const { dataJson, ...island } = input;
+        const data = parseIslandPlainJson(dataJson, ISLAND_LIMITS.maxPostValues, ISLAND_LIMITS.maxPostDepth, ISLAND_LIMITS.maxPostChars);
+        if (!data.ok) {
+            throw new ExtensionSurfaceError('EXTENSION_REQUEST_INVALID', `data_json is no plain JSON within the post limits: ${data.violation.kind}`);
+        }
+        const answer = await this.deps.host.islandMessage({ ...island, data: data.value });
+        if (!answer.handled)
+            return { handled: false };
+        return answer.props === undefined
+            ? { handled: true }
+            : { handled: true, propsJson: stringifyPlainJson(answer.props) };
+    }
+    async islandFault(input) {
+        this.requireIslandSite(input.slot);
+        await this.requireSession(input.sessionId);
+        return this.deps.host.islandFault(input);
+    }
+    requireIslandSite(slot) {
+        if (!isIslandCapableSite(this.deps.sites.get(slot))) {
+            throw new ExtensionSurfaceError('EXTENSION_REQUEST_INVALID', `site "${slot}" does not support Islands`);
+        }
     }
     /** The user's run is audited like a breaker reset: `domain: 'command', method: 'run'`. */
     async runCommand(input) {
@@ -308,6 +358,7 @@ export class ExtensionRendererSurfaceService {
         const snapshots = [
             { kind: 'pane.snapshot', timestamp, panes: this.deps.panes.list(sessionId) },
             { kind: 'command.snapshot', timestamp, commands: this.deps.commands.snapshot(sessionId) },
+            { kind: 'entries-changed', timestamp, version: this.versions.get(sessionId) ?? 0 },
         ];
         const stop = () => subscription.close();
         signal?.addEventListener('abort', stop, { once: true });
@@ -339,7 +390,7 @@ export class ExtensionRendererSurfaceService {
     toFrame(sessionId, { timestamp, event }) {
         if (event === undefined)
             return { kind: 'heartbeat', timestamp };
-        if (event.type === 'entries-changed' || (event.type === 'invalidate' && !event.key)) {
+        if (event.type === 'entries-changed') {
             return { kind: 'entries-changed', timestamp, version: this.versions.get(sessionId) ?? 0 };
         }
         if (event.type === 'command.snapshot') {
@@ -404,42 +455,49 @@ export class ExtensionRendererSurfaceService {
             .filter(({ outcome }) => outcome !== 'passthrough' && outcome !== 'skipped')
             .map(({ plugin }) => plugin);
     }
-    /** A site instance's props version moves only when its props change. */
+    /** A site instance's props version moves only when its props change, using a monotonic counter. */
     propsVersion(site, props) {
         const key = siteId(site);
         const json = JSON.stringify(props);
         const prior = this.propsVersions.get(key);
-        if (prior?.json === json)
+        if (prior?.json === json) {
+            this.propsVersions.delete(key);
+            this.propsVersions.set(key, prior);
             return prior.version;
-        const version = (prior?.version ?? 0) + 1;
+        }
+        this.nextPropsVersion += 1;
+        const version = this.nextPropsVersion;
         this.propsVersions.delete(key);
         this.propsVersions.set(key, { json, version });
-        while (this.propsVersions.size > MAX_PROPS_VERSIONS) {
+        const limit = this.deps.maxPropsVersions ?? MAX_PROPS_VERSIONS;
+        while (this.propsVersions.size > limit) {
             this.propsVersions.delete(this.propsVersions.keys().next().value ?? '');
         }
         return version;
     }
     /** Matcher values other than the key (`id`) are read from same-named string props. */
     matchFields(slot, props) {
-        const fields = {};
-        for (const field of this.deps.sites.get(slot)?.matcherFields ?? []) {
-            const value = props[field.name];
-            if (field.name !== 'id' && typeof value === 'string')
-                fields[field.name] = value;
-        }
+        const fields = { ...siteMatchFieldsOf(slot, props, this.deps.sites) };
+        delete fields.id;
         return fields;
     }
-    disabled(sessionId, records) {
+    disabledPluginIdsOf(records, health) {
         const live = new Map(records.map((record) => [record.pluginId, record]));
-        const health = this.deps.host.inspect({ sessionId });
-        const disabled = [];
+        const disabled = new Set();
         for (const realm of health.disabledPlugins) {
             const at = realm.lastIndexOf('@');
             const record = live.get(realm.slice(0, at));
-            if (record && realm.slice(at + 1) === record.artifactDigest) {
-                disabled.push({ pluginId: record.pluginId });
+            if (record && realm.slice(at + 1) === activationExecutionKey(record)) {
+                disabled.add(record.pluginId);
             }
         }
+        return disabled;
+    }
+    disabled(records, health) {
+        const live = new Map(records.map((record) => [record.pluginId, record]));
+        const disabled = [
+            ...this.disabledPluginIdsOf(records, health),
+        ].map((pluginId) => ({ pluginId }));
         for (const hook of health.disabledHooks) {
             const record = live.get(hook.pluginId);
             if (!record || hook.artifactDigest !== record.artifactDigest)
@@ -447,6 +505,41 @@ export class ExtensionRendererSurfaceService {
             disabled.push({ pluginId: hook.pluginId, slot: hook.slot, entry: hook.entry });
         }
         return disabled;
+    }
+    renderHooks(sessionId, records, health) {
+        const disabledPlugins = this.disabledPluginIdsOf(records, health);
+        const disabledHookKeys = new Set(health.disabledHooks.map((hook) => hook.key));
+        const hooks = [];
+        records.forEach((record, pluginOrd) => {
+            const realmDisabled = disabledPlugins.has(record.pluginId);
+            for (const hook of record.scan.hooks) {
+                if (hook.slot !== UI_RENDER_EVENT)
+                    continue;
+                const slot = hook.matcher?.site;
+                if (!slot)
+                    continue;
+                const site = this.deps.sites.get(slot);
+                if (!site || isHostOnlySite(site))
+                    continue;
+                const matcher = filterMatcherOf(site, hook.matcher);
+                const breakerKey = breakerKeyOf({
+                    pluginId: record.pluginId,
+                    slot,
+                    entry: entryLabel(hook.matcher),
+                    tier: record.tier,
+                    artifactDigest: record.artifactDigest,
+                    sessionId,
+                });
+                const paused = realmDisabled || disabledHookKeys.has(breakerKey);
+                hooks.push({
+                    slot,
+                    ...(matcher ? { matcher } : {}),
+                    ...(paused ? { paused: true } : {}),
+                    pluginOrd,
+                });
+            }
+        });
+        return hooks;
     }
     async requireSession(sessionId) {
         if (await this.deps.sessionExists(sessionId))
@@ -541,6 +634,7 @@ function decorateRenderResponse(slot, appearance, response) {
             renderSeq: response.renderSeq,
             tree: response.tree,
             ...(coreProps ? { coreProps } : {}),
+            ...(response.islandBundles ? { islandBundles: response.islandBundles } : {}),
         };
     }
     return { ...response, ...themed };

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { clearWorkspaceEntries, currentWorkspaceSnapshotId, evictOldestIdleWorkspaceEntry, isCurrentWorkspaceSnapshot, releaseWorkspaceEntry, trimIdleWorkspaceEntries, } from './snapshot-entry-cache.js';
 import { createDeferred, publishWorkspaceGitChanged, StaleWorkspaceGitSnapshotError, WorkspaceGitSnapshotManagerClosedError, WorkspaceGitSnapshotReleasedError, } from './snapshot-support.js';
 const DEFAULT_MAX_CHANGES_ATTEMPTS = 3;
+const DEFAULT_MAX_WORKSPACES = 32;
 async function raceWithSignal(promise, signal) {
     if (!signal)
         return promise;
@@ -62,7 +63,7 @@ export class WorkspaceGitSnapshotManager {
     constructor(options) {
         this.options = options;
         this.instanceId = options.instanceId ?? randomUUID();
-        this.maxWorkspaces = Math.max(1, options.maxWorkspaces ?? 8);
+        this.maxWorkspaces = Math.max(1, options.maxWorkspaces ?? DEFAULT_MAX_WORKSPACES);
         this.maxChangesAttempts = Math.max(1, Math.trunc(options.maxChangesAttempts ?? DEFAULT_MAX_CHANGES_ATTEMPTS));
         this.reuseCompletedResults = options.reuseCompletedResults !== false;
         this.changeNotificationWindowMs = Math.max(0, options.changeNotificationWindowMs ?? 0);

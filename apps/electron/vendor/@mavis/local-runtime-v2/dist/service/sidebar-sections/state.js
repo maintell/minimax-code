@@ -1,6 +1,6 @@
 import { desktopProjectWorkspaceGroupKey } from '@mavis/shared/desktop-project-workspace-key';
 import { sshProjectIdFromRuntimeId } from '@mavis/shared/desktop-runtime';
-import { SIDEBAR_PINNED_BLOCK_ID, SIDEBAR_SECTION_NAME_MAX_LENGTH, } from './contracts.js';
+import { SIDEBAR_BUILTIN_BLOCK_IDS, SIDEBAR_PINNED_BLOCK_ID, SIDEBAR_SECTION_NAME_MAX_LENGTH, } from './contracts.js';
 /**
  * Cleaning and ordering rules for the sections state. Every read and every
  * write goes through `sanitizeState`, so a hand-edited localStorage value, a
@@ -105,27 +105,61 @@ export function orderIdsByRecord(fallbackIds, orderedIds) {
     return [...ordered, ...fallbackIds.filter((id) => !seen.has(id))];
 }
 /**
- * Top-to-bottom order of the sidebar blocks (置顶 + sections). Recorded ids come
- * first; 置顶 without a record stays on top, and sections without a record
- * follow in creation order. Unknown ids are dropped.
+ * Where a section without a record goes in `ordered`: right under the last
+ * section, or above the built-in blocks when no section is recorded. A record
+ * that only arranges 项目 / 最近任务 never moved the sections, so a section
+ * created afterwards still takes its default place above them.
+ */
+function unrecordedSectionSlot(ordered, sectionSet) {
+    for (let index = ordered.length - 1; index >= 0; index -= 1) {
+        const id = ordered[index];
+        if (id !== undefined && sectionSet.has(id))
+            return index + 1;
+    }
+    const firstBuiltIn = ordered.findIndex((id) => SIDEBAR_BUILTIN_BLOCK_IDS.includes(id));
+    return firstBuiltIn === -1 ? ordered.length : firstBuiltIn;
+}
+/**
+ * Top-to-bottom order of this device's sidebar blocks: 置顶, the sections and
+ * the built-in 项目 / 最近任务 blocks. 置顶 is fixed on top whatever the record
+ * says. Recorded ids keep their order and unknown ids are dropped. A section
+ * without a record sits right under the last section, and a built-in block
+ * without a record goes to the end in its default order.
  */
 export function orderSidebarBlocks(sectionIds, blockOrder) {
-    const known = new Set([SIDEBAR_PINNED_BLOCK_ID, ...sectionIds]);
+    const sectionSet = new Set(sectionIds);
+    const known = new Set([...SIDEBAR_BUILTIN_BLOCK_IDS, ...sectionIds]);
     const seen = new Set();
     const ordered = [];
     for (const id of blockOrder ?? []) {
-        if (!known.has(id) || seen.has(id))
+        // 置顶 never moves: a record that puts it elsewhere is ignored.
+        if (id === SIDEBAR_PINNED_BLOCK_ID || !known.has(id) || seen.has(id))
             continue;
         seen.add(id);
         ordered.push(id);
     }
-    if (!seen.has(SIDEBAR_PINNED_BLOCK_ID))
-        ordered.unshift(SIDEBAR_PINNED_BLOCK_ID);
-    for (const id of sectionIds) {
+    const unrecorded = sectionIds.filter((id) => !seen.has(id));
+    if (unrecorded.length > 0) {
+        ordered.splice(unrecordedSectionSlot(ordered, sectionSet), 0, ...unrecorded);
+    }
+    for (const id of SIDEBAR_BUILTIN_BLOCK_IDS) {
         if (!seen.has(id))
             ordered.push(id);
     }
-    return ordered;
+    return [SIDEBAR_PINNED_BLOCK_ID, ...ordered];
+}
+/**
+ * Whether `blockOrder` arranges the built-in blocks differently from the order
+ * they take with nothing recorded (项目, then 最近任务). Section ids are
+ * ignored: a record that only positions sections says nothing once the last
+ * section is gone, so a state with no section and no such arrangement is the
+ * same as no record at all.
+ */
+export function hasCustomBlockOrder(blockOrder) {
+    if (!blockOrder || blockOrder.length === 0)
+        return false;
+    const fallback = orderSidebarBlocks([], undefined);
+    return orderSidebarBlocks([], blockOrder).some((id, index) => id !== fallback[index]);
 }
 /**
  * Reorder only the blocks `named`, inside the slots they already occupy.
@@ -283,7 +317,7 @@ function sanitizeBlockOrder(value, ids) {
     for (const id of value) {
         if (typeof id !== 'string' || seen.has(id))
             continue;
-        if (id !== SIDEBAR_PINNED_BLOCK_ID && !ids.has(id))
+        if (id !== SIDEBAR_PINNED_BLOCK_ID && !SIDEBAR_BUILTIN_BLOCK_IDS.includes(id) && !ids.has(id))
             continue;
         seen.add(id);
         out.push(id);

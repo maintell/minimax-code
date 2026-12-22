@@ -7,6 +7,7 @@ import { bindRuntimeHostedCloudHandoff } from './runtime-services-composition.js
 import { AgentApplication, AppError, createRuntimeAgentApplication, createRuntimePluginSessionLifecycle, initializeApplications, ModelProviderApplication, } from '../index.js';
 import { createProductionConversationMutationWorkflow, unavailableForkWorktree, } from './conversation-mutation-workflow.js';
 import { createForkState } from './conversation-fork-state.js';
+import { genUiWidgetStoreFor } from '../../service/gen-ui/index.js';
 import { SessionProjectMoveWorkflow } from './project-move-workflow.js';
 import {} from './turn-lifecycle-event-observer.js';
 import { createQueueWakeFailureReporter, reportRootBestEffortFailure, } from './turn-message-delivery.js';
@@ -55,6 +56,7 @@ export async function initializeSessionApplications(input, turnSystem, plugin, o
         sidebarAgents: { list: () => input.options.agentService.list() },
         sidebarCronTargets: () => listCronTargetSessionIds(input.options.db),
         sessionSystem: sessionApplications,
+        externalTaskMarks: input.externalTaskMarks,
         // The same check a SelectAdvisorModel write gets; the draft is a whole selection.
         sideChatAdvisor: {
             resolve: (draft) => input.modelProviderApplication.resolveAdvisorWrite(undefined, draft),
@@ -85,6 +87,7 @@ export async function initializeSessionApplications(input, turnSystem, plugin, o
                     documents: input.sessionSystem.planDocuments,
                     modes: input.sessionSystem.sessions.interactionMode,
                 },
+                genUi: genUiWidgetStoreFor(input.options.dataDir),
             }),
             sessionRewind: input.sessionSystem.messages.rewind,
             rewindPreview: input.options.compatibility.sessionV2.diff.rewind,

@@ -1,6 +1,7 @@
 // Contract admission rules: ./global-events/README.md
 export const GLOBAL_EVENT_TYPES = [
     'miniapp.launchpad.updated',
+    'quota.auto_resume.updated',
     'background_task.updated',
     'bunny.greeting.updated',
     'assignment.updated',

@@ -236,9 +236,10 @@ const detachedTitleResolutions = new WeakSet();
 function generateTitleAfterApprovedInputReview(input) {
     if (input.rejected)
         return;
-    detachedTitleResolutions.add(generateTitleFromCommittedUserMessage(input));
+    const finishResolution = input.sessions.titles.beginSourceResolution?.(input.sessionId);
+    detachedTitleResolutions.add(generateTitleFromCommittedUserMessage(input, finishResolution));
 }
-async function generateTitleFromCommittedUserMessage(input) {
+async function generateTitleFromCommittedUserMessage(input, finishResolution) {
     try {
         const messages = await input.sessions.messages.repository.listTurn(input.sessionId, input.turnId);
         const userMessage = messages.find((message) => message.role === Role.User);
@@ -253,6 +254,9 @@ async function generateTitleFromCommittedUserMessage(input) {
         catch {
             // Detached title diagnostics cannot change the owning Turn.
         }
+    }
+    finally {
+        finishResolution?.();
     }
 }
 async function publishConsumedSteeringStart(input) {

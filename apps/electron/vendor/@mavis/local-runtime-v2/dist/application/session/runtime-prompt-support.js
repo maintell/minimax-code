@@ -1,4 +1,5 @@
 import { getRuntimeRegion, getRuntimeBuildEnv } from '@mavis/config';
+import { publishBestEffort } from '../events.js';
 import { createAgentSessionPorts } from '../agent/agent-application.js';
 import { createRuntimeSessionComposition, createRuntimeAgentReferenceProjection, } from './runtime-services-composition.js';
 import { GlobalInstructions } from '../../service/turn-system/index.js';
@@ -41,14 +42,20 @@ export async function createRuntimePromptSessionSupport(input) {
     const agentSessionPorts = createAgentSessionPorts(options.agentService);
     const serviceLogger = resolvePluginServiceLogger(options.logger);
     const configGetter = options.compatibility.agentHost.preparation.configBuilder.config;
+    const subscriptionQuota = createSubscriptionQuota({
+        ...options.compatibility.sessionHandoff.cloud,
+        nowMs,
+    });
+    const usesBuiltinAccountModel = (modelName) => modelName.startsWith('minimax/') && configGetter().minimaxModelSource !== 'minimax_api_key';
     const quotaAutoResume = initializeQuotaAutoResume({
         db: options.db,
         nowMs,
         // Absent means on; only an explicit `false` turns the setting off.
         enabled: () => configGetter().quotaAutoResume?.enabled !== false,
         desktopHost: options.runtimeOwnerKind === 'electron',
-        quota: createSubscriptionQuota({ ...options.compatibility.sessionHandoff.cloud, nowMs }),
-        usesBuiltinAccountModel: (modelName) => modelName.startsWith('minimax/') && configGetter().minimaxModelSource !== 'minimax_api_key',
+        quota: subscriptionQuota,
+        usesBuiltinAccountModel,
+        onStateChanged: (payload) => publishBestEffort(writeGlobalEvent, { type: 'quota.auto_resume.updated', payload }),
         ...(options.logger ? { logger: options.logger } : {}),
     });
     const coordinatorRoster = await readCoordinatorRoster(options.agentService, serviceLogger);
@@ -93,6 +100,8 @@ export async function createRuntimePromptSessionSupport(input) {
             promptSnapshots,
             globalInstructions,
             quotaAutoResume: quotaAutoResume.turnObserver,
+            subscriptionQuota,
+            usesBuiltinAccountModel,
             ...(input.turnCapabilities ? { turnCapabilities: input.turnCapabilities } : {}),
         },
     }));

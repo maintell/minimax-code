@@ -515,14 +515,15 @@ export function extractUnknownToolPathIntents(toolName, input) {
         intents.push({ path: commandValue, action: 'execute' });
     }
     if (toolName === 'apply_patch') {
-        const patchText = extractApplyPatchText(input);
-        if (typeof patchText === 'string') {
-            intents.push(...extractApplyPatchPaths(patchText));
-        }
+        intents.push(...extractApplyPatchIntents(input));
     }
     intents.push(...extractMatrixToolPathIntents(toolName, input));
     intents.push(...extractSpaceToolPathIntents(toolName, input));
     return dedupePathIntents(intents);
+}
+export function extractApplyPatchIntents(input) {
+    const patchText = extractApplyPatchText(input);
+    return typeof patchText === 'string' ? extractApplyPatchPaths(patchText) : [];
 }
 /**
  * space_upload reads `local_path` (its content goes to the user's Space); space_download writes

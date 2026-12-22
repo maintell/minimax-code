@@ -1,6 +1,5 @@
 import { serializeQuestionnaireResponseMessage } from '@mavis/shared/questionnaire-response';
 import { LocalQuestionnaireError } from '../../../infra/legacy-db/questionnaire-errors.js';
-import { questionnaireOwnerAgentName } from '../lifecycle/request-lifecycle.js';
 export class QuestionnaireServiceSupport {
     deps;
     localReplyInjections = new Set();
@@ -72,9 +71,7 @@ export class QuestionnaireServiceSupport {
         if (!record) {
             throw new LocalQuestionnaireError(404, 'QUESTIONNAIRE_NOT_FOUND', 'Questionnaire request not found');
         }
-        if (!this.isAgentAllowed(record, agentName)) {
-            throw new LocalQuestionnaireError(403, 'AGENT_SCOPE_MISMATCH', 'Questionnaire request is not visible to this agent');
-        }
+        void agentName;
         if (record.status === 'answered') {
             throw new LocalQuestionnaireError(409, 'QUESTIONNAIRE_ALREADY_ANSWERED', `Questionnaire request is ${record.status}`);
         }
@@ -124,12 +121,6 @@ export class QuestionnaireServiceSupport {
             });
             return false;
         }
-    }
-    isAgentAllowed(record, agentName) {
-        const owner = questionnaireOwnerAgentName(record);
-        if (!owner || owner === agentName)
-            return true;
-        return false;
     }
     canStartAutoReply(sessionId) {
         return this.deps.canStartAutoReply?.(sessionId) !== false;

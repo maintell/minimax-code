@@ -6,7 +6,8 @@
  * reports exactly as before.
  */
 import { isHttpUrl } from '@mavis/shared/asset-markup';
-import { deliverableReader, deliverableSize, } from './done-checks.js';
+import { isRemoteAssignment, } from '../../session-system/index.js';
+import { deliverableReader, deliverableSize } from '../remote/task-files.js';
 import { buildReviewPlan, renderReviewChecks } from './review-plan.js';
 /** The plan for one round's deliveries, its checks run on every round's; undefined when off. */
 async function reviewPlanFor(options, task, assignment, turnId) {
@@ -39,7 +40,8 @@ export async function reportDeliveries(options, task, assignment, round) {
  * round with neither files nor checks, or when the plan cannot be built.
  */
 async function reviewChecksPart(options, task, assignment, round) {
-    if (round.state !== 'completed' || round.initiator === 'user')
+    // The machine checks use the local filesystem. The SSH report still lists its deliveries.
+    if (round.state !== 'completed' || round.initiator === 'user' || isRemoteAssignment(assignment))
         return {};
     try {
         const plan = await reviewPlanFor(options, task, assignment, round.turnId);

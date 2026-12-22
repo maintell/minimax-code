@@ -105,6 +105,7 @@ export async function resolvePrepareReplay(input) {
         redactedMessages: redacted,
     });
     const artifacts = buildHandoffArtifacts(input.start, input.plan.revisionId, input.plan.selectedFiles, summary);
+    const model = handoffCloudModel(input.start.session, input.modelConfig?.());
     const replay = freezePrepareReplay({
         sourceDeviceId: await input.sourceDeviceId(),
         selectedPaths: input.plan.selectedPaths,
@@ -113,7 +114,7 @@ export async function resolvePrepareReplay(input) {
             sessionSpec: {
                 agentName: CLOUD_HANDOFF_AGENT_NAME,
                 ...(input.start.session.title ? { title: input.start.session.title } : {}),
-                model: handoffCloudModel(input.start.session),
+                ...(model ? { model } : {}),
             },
             artifacts: artifacts.descriptors,
             workspace: artifacts.workspace,

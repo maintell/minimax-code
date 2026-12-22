@@ -12,7 +12,7 @@ import { withCompatibleEditToolResponse } from '../plugin-hooks/vendor-tool-resp
 import { buildWriteToolResult, createCapturingWriteOperations } from '../shared/write-capture.js';
 import { withDesktopCompletenessReport } from '../desktop/ptc-result-projection.js';
 import { LocalEditToolDef, LocalWriteToolDef, } from './defs.js';
-import { resolveCandidatePath } from './paths.js';
+import { fromPiBridgePath, restorePiBridgePathText, resolveCandidatePath, toPiBridgePath, } from './paths.js';
 export class CoreWriteTool {
     workspaceRoot;
     host;
@@ -30,11 +30,35 @@ export class CoreWriteTool {
         // writeFile still runs inside pi's withFileMutationQueue slot: it captures
         // the old file (BOM/encoding/content) and writes with the preserved
         // encoding — see write-capture.ts / design doc.
+        const candidatePath = resolveCandidatePath(input.path, this.workspaceRoot, this.host);
+        const bridgedPath = toPiBridgePath(candidatePath, this.workspaceRoot);
+        const piCwd = toPiBridgePath(this.workspaceRoot, this.workspaceRoot);
         const { operations, takeCapture } = createCapturingWriteOperations(this.host.fs);
-        const tool = createWriteTool(this.workspaceRoot, { operations });
-        const res = await executeWithFailurePath(input.path, () => tool.execute('', input, signal));
-        const capture = takeCapture(resolveCandidatePath(input.path, this.workspaceRoot, this.host));
-        const result = buildWriteToolResult(LocalWriteToolDef.name, input.path, input.content, capture, toToolResult(LocalWriteToolDef.name, res).text);
+        const bridgedOperations = {
+            mkdir: (dir) => operations.mkdir(fromPiBridgePath(dir)),
+            writeFile: (path, content) => operations.writeFile(fromPiBridgePath(path), content),
+            ...(operations.realpath
+                ? {
+                    realpath: ((realpathFn) => (path) => realpathFn(fromPiBridgePath(path)))(operations.realpath),
+                }
+                : {}),
+        };
+        const tool = createWriteTool(piCwd, { operations: bridgedOperations });
+        const piWriteInput = bridgedPath === candidatePath ? input : { ...input, path: bridgedPath };
+        const res = await executeWithFailurePath(input.path, async () => {
+            try {
+                return await tool.execute('', piWriteInput, signal);
+            }
+            catch (error) {
+                if (error instanceof Error && bridgedPath !== candidatePath) {
+                    error.message = restorePiBridgePathText(error.message, bridgedPath, input.path);
+                }
+                throw error;
+            }
+        });
+        const capture = takeCapture(candidatePath);
+        const fallbackText = restorePiBridgePathText(toToolResult(LocalWriteToolDef.name, res).text, bridgedPath, input.path);
+        const result = buildWriteToolResult(LocalWriteToolDef.name, input.path, input.content, capture, fallbackText);
         const created = result.details?.created;
         const bytesWritten = result.details?.bytes_written;
         return withDesktopCompletenessReport(LocalWriteToolDef.name, result, {
@@ -63,20 +87,43 @@ export class CoreEditTool {
         // withFileMutationQueue locking for free. The execution is then routed
         // through the line-number-retry wrapper so a model that pasted read's
         // `N→` prefixes into old_string still recovers (CR !4027 P1).
+        const candidatePath = resolveCandidatePath(input.file_path, this.workspaceRoot, this.host);
+        const bridgedPath = toPiBridgePath(candidatePath, this.workspaceRoot);
+        const piCwd = toPiBridgePath(this.workspaceRoot, this.workspaceRoot);
         const capture = createCapturingEditOperations(this.host.fs);
+        const bridgedEditOps = {
+            access: (path) => capture.operations.access(fromPiBridgePath(path)),
+            readFile: (path) => capture.operations.readFile(fromPiBridgePath(path)),
+            writeFile: (path, content) => capture.operations.writeFile(fromPiBridgePath(path), content),
+            ...(capture.operations.realpath
+                ? {
+                    realpath: ((realpathFn) => (path) => realpathFn(fromPiBridgePath(path)))(capture.operations.realpath),
+                }
+                : {}),
+        };
         const { piInput, piResult } = await executeWithFailurePath(input.file_path, async () => {
             const prepared = await buildPiEditInput(input, this.workspaceRoot, this.host);
-            const tool = createEditTool(this.workspaceRoot, { operations: capture.operations });
-            return {
-                piInput: prepared,
-                piResult: await executeEditWithLineNumberRetry(tool, prepared, signal),
-            };
+            const tool = createEditTool(piCwd, { operations: bridgedEditOps });
+            const effectivePrepared = bridgedPath === candidatePath ? prepared : { ...prepared, path: bridgedPath };
+            try {
+                const rawResult = await executeEditWithLineNumberRetry(tool, effectivePrepared, signal);
+                return {
+                    piInput: prepared,
+                    piResult: restoreBridgedEditResult(rawResult, bridgedPath, prepared.path),
+                };
+            }
+            catch (error) {
+                if (error instanceof Error && bridgedPath !== candidatePath) {
+                    error.message = restorePiBridgePathText(error.message, bridgedPath, prepared.path);
+                }
+                throw error;
+            }
         });
         const res = piInput.replacedCount === undefined
             ? piResult
             : withReplaceAllCount(piResult, piInput.path, piInput.replacedCount);
         const result = toToolResult(LocalEditToolDef.name, res);
-        const editCapture = capture.takeCapture(resolveCandidatePath(input.file_path, this.workspaceRoot, this.host));
+        const editCapture = capture.takeCapture(candidatePath);
         // replace_all counts every occurrence it replaced; a single edit replaces one.
         const data = {
             path: input.file_path,
@@ -145,6 +192,20 @@ async function buildPiEditInput(input, workspaceRoot, host) {
         path: input.file_path,
         edits: [{ oldText: input.old_string, newText: input.new_string }],
     };
+}
+function restoreBridgedEditResult(res, bridgedPath, displayPath) {
+    if (bridgedPath === displayPath)
+        return res;
+    const content = res.content.map((item) => item.type === 'text'
+        ? { ...item, text: restorePiBridgePathText(item.text, bridgedPath, displayPath) }
+        : item);
+    const details = res.details && typeof res.details === 'object' && typeof res.details.patch === 'string'
+        ? {
+            ...res.details,
+            patch: restorePiBridgePathText(res.details.patch, bridgedPath, displayPath),
+        }
+        : res.details;
+    return { ...res, content, details };
 }
 function toToolResult(toolName, res) {
     const content = res.content;

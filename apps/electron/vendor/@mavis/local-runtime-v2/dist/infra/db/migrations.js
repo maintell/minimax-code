@@ -67,6 +67,8 @@ import { migration as m0071 } from './migrations/session/migration-0071-create-s
 import { migration as m0072 } from './migrations/session/migration-0072-drop-turn-end-merge-request-links.js';
 import { migration as m0073 } from './migrations/miniapp/migration-0073-add-miniapp-creation-status-observed.js';
 import { migration as m0074 } from './migrations/session/migration-0074-task-suggestions.js';
+import { migration as m0077 } from './migrations/session/migration-0077-index-file-api-uploads-cache-key.js';
+import { migration as m0078 } from './migrations/session/migration-0078-index-sidebar-project-list.js';
 export const ALL_MIGRATIONS = [
     m0001,
     m0002,
@@ -137,5 +139,7 @@ export const ALL_MIGRATIONS = [
     m0074,
     m0075,
     m0076,
+    m0077,
+    m0078,
 ];
 //# sourceMappingURL=migrations.js.map

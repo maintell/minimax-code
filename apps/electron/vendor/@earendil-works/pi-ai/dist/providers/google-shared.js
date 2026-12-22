@@ -271,32 +271,6 @@ function signUnsignedCurrentTurnCalls(contents, turnStart) {
         }
     }
 }
-/** `functionResponse.response` key carrying user text that follows a run of tool results. */
-const FUNCTION_RESPONSE_USER_MESSAGE_KEY = "user_message";
-/**
- * Vertex AI Gemini 3.6+ rejects a user turn that puts text beside function responses
- * ("Requests ending with a model turn are not supported"), and opening a separate user
- * turn breaks role alternation (see `pushUserParts`). Text that follows tool results
- * (a host reminder or the next user message) therefore rides inside the last function
- * response, keeping the turn function-response only.
- * Returns false, leaving `content` untouched, when it is not a function-response-only
- * user turn or `parts` is not all text.
- */
-function appendTextToFunctionResponses(content, parts) {
-    if (content?.role !== "user" || !content.parts?.length)
-        return false;
-    if (!content.parts.every((part) => part.functionResponse))
-        return false;
-    if (!parts.every((part) => typeof part.text === "string"))
-        return false;
-    const functionResponse = content.parts[content.parts.length - 1].functionResponse;
-    const response = { ...functionResponse.response };
-    const previous = response[FUNCTION_RESPONSE_USER_MESSAGE_KEY];
-    const texts = parts.map((part) => part.text);
-    response[FUNCTION_RESPONSE_USER_MESSAGE_KEY] = (typeof previous === "string" ? [previous, ...texts] : texts).join("\n\n");
-    functionResponse.response = response;
-    return true;
-}
 /**
  * Convert internal messages to Gemini Content[] format.
  */
@@ -309,11 +283,13 @@ export function convertMessages(model, context) {
         return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
     };
     const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+    // Gemini 3+ on the Gemini Developer API only (a Gemini id that requires tool call ids).
+    const signsPlaceholderThoughtSignatures = model.api === "google-generative-ai" && includeToolCallId && getGeminiMajorVersion(model.id) !== undefined;
     // Gemini expects alternating roles: consecutive user contents (a tool result
     // followed by a user message, deferred media or a hidden reminder) make Gemini 3
     // intermittently answer with an empty STOP candidate, so every user-side part
-    // joins the preceding user turn. User text after tool results goes inside the last
-    // function response instead of beside it (see appendTextToFunctionResponses).
+    // joins the preceding user turn. Text that follows tool results is the exception:
+    // it opens its own user content rather than rewriting the tool results it follows.
     const pushUserParts = (parts) => {
         const lastContent = contents[contents.length - 1];
         if (lastContent?.role === "user") {
@@ -323,12 +299,22 @@ export function convertMessages(model, context) {
             contents.push({ role: "user", parts });
         }
     };
-    // A user message opens a new Gemini turn only when its wire content carries no
-    // function responses; folding text into a function response or appending media
-    // beside one leaves Gemini in the existing tool turn.
+    // Text that follows tool results becomes its own user content instead of being
+    // folded into the last function response, so appending it leaves the tool
+    // results untouched. currentTurnStart then moves past it; the existing
+    // placeholder-signature pass runs once before that move, so converting
+    // "history + text" signs the same calls as converting the history alone.
+    // The signature rules themselves are unchanged.
     const pushUserMessage = (parts) => {
-        if (appendTextToFunctionResponses(contents[contents.length - 1], parts))
+        const lastContent = contents[contents.length - 1];
+        const followsToolResults = lastContent?.role === "user" && lastContent.parts?.some((part) => part.functionResponse);
+        if (followsToolResults && parts.every((part) => typeof part.text === "string")) {
+            if (signsPlaceholderThoughtSignatures)
+                signUnsignedCurrentTurnCalls(contents, currentTurnStart);
+            contents.push({ role: "user", parts });
+            currentTurnStart = contents.length;
             return;
+        }
         pushUserParts(parts);
         if (!contents[contents.length - 1]?.parts?.some((part) => part.functionResponse)) {
             currentTurnStart = contents.length;
@@ -472,8 +458,8 @@ export function convertMessages(model, context) {
         }
     }
     flushDeferredToolMedia();
-    // Gemini 3+ on the Gemini Developer API only (a Gemini id that requires tool call ids).
-    if (model.api === "google-generative-ai" && includeToolCallId && getGeminiMajorVersion(model.id) !== undefined) {
+    // The last tool turn, if the history ends inside one, is still signed here.
+    if (signsPlaceholderThoughtSignatures) {
         signUnsignedCurrentTurnCalls(contents, currentTurnStart);
     }
     return contents;

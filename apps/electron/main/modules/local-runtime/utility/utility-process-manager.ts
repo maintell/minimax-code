@@ -41,6 +41,7 @@ import { MainOwnedDiagnosticsBroker } from "./diagnostics-broker";
 import { MainOwnedAuthRecoveryBroker } from "./auth-recovery-broker";
 import { MainOwnedNetworkProbeBroker } from "./network-probe-broker";
 import { MainOwnedRemoteSessionBroker } from "./remote-session-broker";
+import { MainSshPeerBroker } from "./ssh-peer-broker";
 import { MainMiniAppBrokerClient } from "./miniapp-broker";
 import { MainOwnedMiniAppSurfaceBroker } from "./miniapp-surface-broker";
 import { MainMiniAppToolBroker } from "./miniapp-tool-broker";
@@ -314,6 +315,9 @@ export class LocalRuntimeUtilityProcessManager {
             },
         });
         this.remoteSessionBroker = new MainOwnedRemoteSessionBroker({
+            logger: { warn: (message) => (this.options.logger ?? noopLogger).warn(message) },
+        });
+        this.sshPeerBroker = new MainSshPeerBroker({
             logger: { warn: (message) => (this.options.logger ?? noopLogger).warn(message) },
         });
         this.diagnosticsBroker = new MainOwnedDiagnosticsBroker({
@@ -594,6 +598,9 @@ export class LocalRuntimeUtilityProcessManager {
     async proposePptEdits(input, signal) {
         return this.pptQueries.proposeEdits(await this.readyApplicationTarget(), input, signal);
     }
+    async hasUserPptxReference(sessionId, filePath) {
+        return this.pptQueries.hasUserFileReference(await this.readyApplicationTarget(), sessionId, filePath);
+    }
     async listPptArtifacts(sessionId) {
         return this.pptQueries.listArtifacts(await this.readyApplicationTarget(), sessionId);
     }
@@ -629,6 +636,10 @@ export class LocalRuntimeUtilityProcessManager {
     /** Page-path Agent run; `input.caller` was resolved by Main from the sending tab. */
     async runMiniAppAgent(input, options) {
         return this.miniAppBroker.runAgent(await this.readyApplicationTarget(), input, options);
+    }
+    /** Page-path `session.run`; `input.caller` was resolved by Main from the sending tab. */
+    async sessionRunMiniAppAgent(input, options) {
+        return this.miniAppBroker.sessionRunAgent(await this.readyApplicationTarget(), input, options);
     }
     /** Page-path permission decision; `input.caller` was resolved by Main from the sending tab. */
     async replyMiniAppAgent(input) {
@@ -863,6 +874,17 @@ export class LocalRuntimeUtilityProcessManager {
         }
         catch {
             (this.options.logger ?? noopLogger).warn('[UtilityRuntime] Prompt suggestion policy post failed');
+        }
+    }
+    setGenUiPolicy(policy) {
+        const state = this.state;
+        if (state.phase !== 'starting' && state.phase !== 'ready')
+            return;
+        try {
+            state.child.postMessage({ type: 'runtime-gen-ui-policy', policy });
+        }
+        catch {
+            (this.options.logger ?? noopLogger).warn('[UtilityRuntime] GenUI policy post failed');
         }
     }
     setAdvisorPolicy(policy) {
@@ -1654,6 +1676,7 @@ export class LocalRuntimeUtilityProcessManager {
                 const runawayGuardConfig = this.options.getRunawayGuardConfig?.();
                 const accountHoldPolicy = this.options.getAccountHoldPolicy?.();
                 const promptSuggestionPolicy = this.options.getPromptSuggestionPolicy?.();
+                const genUiPolicy = this.options.getGenUiPolicy?.();
                 const advisorPolicy = this.options.getAdvisorPolicy?.();
                 const bunnyPolicy = this.options.getBunnyPolicy?.();
                 const toolResultCompactionConfig = this.options.getToolResultCompactionConfig?.();
@@ -1679,12 +1702,12 @@ export class LocalRuntimeUtilityProcessManager {
                     ...(runawayGuardConfig ? { runawayGuardConfig } : {}),
                     ...(accountHoldPolicy ? { accountHoldPolicy } : {}),
                     ...(promptSuggestionPolicy ? { promptSuggestionPolicy } : {}),
+                    ...(genUiPolicy ? { genUiPolicy } : {}),
                     ...(advisorPolicy ? { advisorPolicy } : {}),
                     ...(bunnyPolicy ? { bunnyPolicy } : {}),
                     ...(toolResultCompactionConfig &&
                         (toolResultCompactionConfig.maxInlineBytes !== undefined ||
-                            toolResultCompactionConfig.mcpDetailsMaxInlineBytes !== undefined ||
-                            toolResultCompactionConfig.checkpointSharedPrefix !== undefined)
+                            toolResultCompactionConfig.mcpDetailsMaxInlineBytes !== undefined)
                         ? { toolResultCompactionConfig }
                         : {}),
                     ...(bunnyContextConfig &&
@@ -1750,6 +1773,8 @@ export class LocalRuntimeUtilityProcessManager {
             if (this.networkProbeBroker.handleMessage(child, raw))
                 return;
             if (this.remoteSessionBroker.handleMessage(child, raw))
+                return;
+            if (this.sshPeerBroker.handleMessage(child, raw))
                 return;
             if (this.miniAppSurfaceBroker.handleMessage(child, raw))
                 return;
@@ -1871,6 +1896,7 @@ export class LocalRuntimeUtilityProcessManager {
                 logger.info(`[UtilityRuntime] ready total=${Math.max(0, readyAt - launchStartedAt)}ms ` +
                     `preparation=${preparationElapsedMs}ms bootstrap=${bootstrapElapsedMs}ms ` +
                     `since_last_stage=${sinceLastStageMs}ms stages=(${formatBootstrapProgress(reachedStages)})`);
+                this.sshPeerBroker.attachTarget(child);
                 settle(true);
                 this.notifyLifecycle({ type: 'ready', attemptId: startupToken });
                 this.notifyHost('onRuntimeReady', () => this.options.onRuntimeReady?.());
@@ -2374,6 +2400,7 @@ export class LocalRuntimeUtilityProcessManager {
         this.browserBroker.releaseTarget(child);
         this.diagnosticsBroker.releaseTarget(child);
         this.remoteSessionBroker.releaseTarget(child);
+        this.sshPeerBroker.releaseTarget(child);
         this.miniAppSurfaceBroker.releaseTarget(child);
         this.miniAppToolBroker.releaseTarget(child);
         this.miniAppBroker.releaseTarget(child);

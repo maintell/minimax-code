@@ -9,6 +9,8 @@ import { COMMENT_COMPOSER_BRIDGE_THEME_VARIABLES, COMMENT_COMPOSER_SPEC, resolve
 import { COMMENT_MARKER_BRIDGE_THEME_VARIABLES, COMMENT_MARKER_SPEC } from "@mavis/shared/comment-marker";
 export let EMBEDDED_COMMENT_SOURCE = 'mavis-embedded-browser-comment';
 export let EMBEDDED_COMMENT_WORLD_ID = 1004;
+/** Key the page preload exposes its comment transport under in that world. */
+export let EMBEDDED_COMMENT_BRIDGE_API_KEY = 'mavisEmbeddedBrowserBridge';
 export let EMBEDDED_COMMENT_CONTROL_NAME = '__mavisEmbeddedBrowserCommentBridgeControl';
 export let EMBEDDED_COMMENT_QUEUE_NAME = '__mavisEmbeddedBrowserCommentBridgeQueue';
 export let EMBEDDED_COMMENT_DIAGNOSTIC_QUEUE_NAME = '__mavisEmbeddedBrowserCommentBridgeDiagnosticQueue';
@@ -71,7 +73,7 @@ const EMBEDDED_COMMENT_COMPOSER_ICONS = {
         ],
     },
 };
-export let EMBEDDED_COMMENT_BRIDGE_VERSION = '2026-11-28-escape-mode-id-v31';
+export let EMBEDDED_COMMENT_BRIDGE_VERSION = '2026-12-15-comment-feedback-v36';
 export function buildEmbeddedCommentBridgeScript(options) {
     const allowSyntheticEventsForTests = options?.allowSyntheticEventsForTests === true;
     const isolateUiInShadowRoot = options?.isolateUiInShadowRoot !== false;
@@ -157,6 +159,21 @@ export function buildEmbeddedCommentBridgeScript(options) {
   let propsStrings = {};
   let propsLocale = 'zh-Hans';
   let propsExpanded = false;
+  // Pushed by the host on every set-enabled: the in-page how-to, whether this
+  // page is a local preview or an external site, and how many more comments
+  // the message can take.
+  let hintText = '';
+  let pageKind = 'local';
+  let quota = null;
+  // What the host last pushed, kept as sent: the page re-derives its own balance from it whenever
+  // its unsent comments change, so a quota that arrives before the matching clear cannot pin the
+  // message at zero forever.
+  let hostQuota = null;
+  // A host that names no consumed keys cannot say which page comments it already holds, so the
+  // page keeps counting its own saves and removals instead of reserving for them.
+  let unkeyedQuotaDelta = 0;
+  let hintEl = null;
+  let hintTimer = 0;
   // Composer width while it carries the inspector. Collapsed and expanded
   // share one width so toggling the property list never shifts the box.
   const propsComposerWidth = { collapsed: 316, expanded: 316 };
@@ -178,7 +195,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
   let toastTimer = 0;
   // element -> original inline values/priorities for properties owned by its preview layers.
   const styleLayers = new Map();
-  // Page-local sequence never rewinds when Undo restores a saved comment snapshot.
+  // Page-local sequence only ever moves forward.
   let commentRevisionSeq = 0;
   // Comments already sent to the Agent, kept on the page as pending bubbles.
   const sentBubbles = [];
@@ -1055,7 +1072,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
       marker.setAttribute('data-comment-marker-state', 'hovered');
       if (!comment.feedback) return;
       const markerRect = marker.getBoundingClientRect();
-      const tipText = comment.sent
+      const tipText = comment.sent && pageKind !== 'external'
         ? ((comment.sentDone ? propsStrings.done : propsStrings.pending) || '') +
           ' · ' +
           comment.feedback
@@ -1265,7 +1282,93 @@ export function buildEmbeddedCommentBridgeScript(options) {
     window.clearTimeout(toastTimer);
     if (toastEl) toastEl.style.display = 'none';
   };
+  const hideHintBar = () => {
+    window.clearTimeout(hintTimer);
+    if (hintEl) hintEl.style.display = 'none';
+  };
+  const showHintBar = () => {
+    if (!hintText) return;
+    if (!hintEl) {
+      hintEl = document.createElement('div');
+      hintEl.setAttribute('data-mavis-embedded-comment-ui', 'true');
+      hintEl.setAttribute('data-mavis-embedded-comment-hint', 'true');
+      hintEl.setAttribute('role', 'status');
+      const st = hintEl.style;
+      st.position = 'fixed';
+      st.left = '50%';
+      st.top = '14px';
+      st.transform = 'translateX(-50%)';
+      st.zIndex = '2147483646';
+      st.display = 'none';
+      st.maxWidth = 'min(560px, calc(100vw - 32px))';
+      st.padding = '10px 16px';
+      st.borderRadius = '12px';
+      st.background = 'rgba(23,23,23,0.92)';
+      st.color = '#ffffff';
+      st.font =
+        '400 13px/18px -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif';
+      st.boxShadow = '0 6px 24px rgba(0,0,0,0.2)';
+      st.whiteSpace = 'pre-line';
+      st.textAlign = 'center';
+      st.pointerEvents = 'none';
+    }
+    const [before, after] = hintText.split('{style}');
+    hintEl.textContent = before;
+    if (after !== undefined) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 20 20');
+      svg.style.cssText = 'display:inline-block;width:14px;height:14px;vertical-align:middle';
+      const path = document.createElementNS(svg.namespaceURI, 'path');
+      path.setAttribute('d', 'M3 6h1m5 0h8M3 14h8m5 0h1M9 6a2 2 0 1 0-4 0 2 2 0 0 0 4 0M16 14a2 2 0 1 0-4 0 2 2 0 0 0 4 0');
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke-width', '1.4');
+      svg.appendChild(path);
+      hintEl.append(svg, after);
+    }
+    if (!hintEl.isConnected) mountBridgeUi(hintEl);
+    hintEl.style.display = 'block';
+    window.clearTimeout(hintTimer);
+    hintTimer = window.setTimeout(hideHintBar, 2600);
+  };
+  const quotaRemaining = () =>
+    quota && Number.isFinite(quota.remaining) ? quota.remaining : null;
+  const inFlightOnPage = (recipient, consumedKeys) =>
+    comments.filter(
+      (entry) =>
+        !entry.sent &&
+        (!recipient || !entry.recipient || entry.recipient === recipient) &&
+        !(entry.commentKey && consumedKeys.has(entry.commentKey)),
+    ).length;
+  /**
+   * Re-derive what this page may still spend from the host's last quota and the comments still on
+   * it. Every change to that set goes through here, so a clear that lands after its quota update
+   * releases the slots it just freed.
+   */
+  const applyQuota = () => {
+    if (!hostQuota) {
+      quota = null;
+      return;
+    }
+    const { remaining, max, recipient, consumedKeys } = hostQuota;
+    const next = consumedKeys
+      ? remaining - inFlightOnPage(recipient, consumedKeys)
+      : remaining + unkeyedQuotaDelta;
+    quota = { remaining: Math.max(0, Math.min(max, next)), max, recipient };
+  };
+  const adjustQuota = (delta) => {
+    if (!hostQuota) return;
+    if (!hostQuota.consumedKeys) unkeyedQuotaDelta += delta;
+    applyQuota();
+  };
+  const showQuotaFull = () => {
+    showToast(propsStrings.quotaFull || 'This message cannot take more comments', {
+      label: propsStrings.quotaFullAction || 'Send now',
+      run: () => post('host-request', { action: 'compose' }),
+    });
+  };
   const showToast = (text, action) => {
+    hideHintBar();
     if (!toastEl) {
       toastEl = document.createElement('div');
       toastEl.setAttribute('data-mavis-embedded-comment-ui', 'true');
@@ -1314,6 +1417,16 @@ export function buildEmbeddedCommentBridgeScript(options) {
     window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(hideToast, action ? 5000 : 2600);
   };
+  const notifyCommentSaved = (comment) => {
+    const remaining = quotaRemaining();
+    let message = propsStrings.autosaved || 'Saved comment {{index}}';
+    if (remaining === 0) {
+      message = propsStrings.autosavedFull || 'Saved comment {{index}}, no room left';
+    } else if (remaining !== null && remaining <= 2) {
+      message = propsStrings.autosavedRemaining || 'Saved comment {{index}}, {{remaining}} left';
+    }
+    showToast(fillTemplate(message, { index: comment.commentId, remaining }));
+  };
   const postComment = (comment, targetPayload) => {
     const api = propsApi();
     const target =
@@ -1335,6 +1448,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
       commentRevision: comment.commentRevision,
       commentId: comment.commentId,
       ...(comment.commentKey ? { commentKey: comment.commentKey } : {}),
+      ...(comment.recipient ? { commentRecipient: comment.recipient } : {}),
       feedback: comment.feedback,
       screenshotFileName: 'browser-comment-' + comment.commentId + '.png',
       ...(styleChanges.length > 0 ? { styleChanges } : {}),
@@ -1426,9 +1540,9 @@ export function buildEmbeddedCommentBridgeScript(options) {
   };
   /**
    * Moving to another element while a composer is open. Property edits are
-   * never dropped: they are saved as a comment first and the toast offers an
-   * undo. A draft without property edits just follows the user, keeping the
-   * text they typed, because that usually means the first pick was wrong.
+   * never dropped: they are saved as a comment first. A draft without
+   * property edits just follows the user, keeping the text they typed,
+   * because that usually means the first pick was wrong.
    */
   const switchComposerTarget = (target, existing, pathLeaf) => {
     const current = composerApi;
@@ -1438,59 +1552,25 @@ export function buildEmbeddedCommentBridgeScript(options) {
     }
     const position = composerManualPos;
     if (current.styleChangeCount() > 0) {
-      const snapshot = current.snapshot();
       const saved = current.commitInternal();
+      // Keep a rejected draft editable, and leave the last-slot confirmation visible.
+      if (composerApi === current || (saved && !existing && quotaRemaining() === 0)) return;
       openComposer(target, existing || null, { position, pathLeaf });
-      if (!saved) return;
-      showToast(
-        fillTemplate(propsStrings.autosaved || 'Saved comment {{index}}', {
-          index: saved.commentId,
-        }),
-        {
-          label: propsStrings.undo || 'Undo',
-          run: (event) => undoAutosave(snapshot, saved, event, position),
-        },
-      );
       return;
     }
     const carry = !current.existingComment && !existing ? current.feedback() : '';
     openComposer(target, existing || null, { position, feedback: carry, pathLeaf });
   };
-  const undoAutosave = (snapshot, saved, event, position) => {
-    const current = composerApi;
-    // A stale undo must not resurrect a consumed comment or overwrite a reopened edit.
-    if (comments.indexOf(saved) < 0 || saved.sent || (current && current.existingComment === saved)) return;
-    if (current && current.hasUncommittedChanges()) {
-      current.commitInternal(true);
-      // An empty existing comment is intentionally removed by commit. A failed
-      // save leaves its composer alive: keep the draft instead of undoing A.
-      if (composerApi === current) return;
-    }
-    removeComposer();
-    if (snapshot.before) {
-      Object.assign(saved, snapshot.before);
-      repaintElement(saved.element);
-      positionMarker(saved);
-      postComment(saved);
-      openComposer(saved.element, saved, {
-        position,
-        feedback: snapshot.feedback,
-        changes: snapshot.changes,
-      });
-      return;
-    }
-    if (comments.indexOf(saved) >= 0) removeComment(saved, event);
-    if (!snapshot.element || !document.documentElement.contains(snapshot.element)) return;
-    openComposer(snapshot.element, null, {
-      position,
-      feedback: snapshot.feedback,
-      changes: snapshot.changes,
-    });
-  };
   const markOneCommentSent = (comment) => {
     if (!comment.marker) return;
     ensureBridgeStyle();
     comment.sent = true;
+    // An external page is never edited by the Agent, so its marker keeps its
+    // normal look instead of spinning while the turn runs.
+    if (pageKind === 'external') {
+      sentBubbles.push(comment);
+      return;
+    }
     const marker = comment.marker;
     marker.setAttribute('data-mavis-sent-state', 'pending');
     marker.style.background = '#ffffff';
@@ -1547,7 +1627,8 @@ export function buildEmbeddedCommentBridgeScript(options) {
           hideDesignTip();
         }, 450);
       };
-      if (status !== 'done') {
+      // An external page never gets a green "done": the Agent did not change it.
+      if (status !== 'done' || pageKind === 'external') {
         fade();
         return;
       }
@@ -1680,7 +1761,15 @@ export function buildEmbeddedCommentBridgeScript(options) {
     const originalId = comment.commentId;
     const originalKey = comment.commentKey;
     const index = comments.indexOf(comment);
-    if (index >= 0) comments.splice(index, 1);
+    if (index >= 0) {
+      comments.splice(index, 1);
+      // Only return a slot when the removed comment belongs to the active
+      // recipient conversation (deleting another chat's comment leaves this
+      // message's quota unchanged).
+      const sameRecipient =
+        !comment.recipient || !quota || !quota.recipient || comment.recipient === quota.recipient;
+      if (!comment.sent && sameRecipient) adjustQuota(1);
+    }
     if (comment.marker) comment.marker.remove();
     if (comment.tooltip) comment.tooltip.remove();
     hideDesignTip();
@@ -1987,6 +2076,11 @@ export function buildEmbeddedCommentBridgeScript(options) {
     const rectTarget = target && target.selectionMode === 'free_rect' ? normalizeRect(target.rect) : null;
     const element = rectTarget ? null : target;
     if (!rectTarget && (!element || !document.documentElement.contains(element))) return;
+    // A full message takes no new comment; editing an existing one still works.
+    if (!existingComment && quotaRemaining() === 0) {
+      showQuotaFull();
+      return;
+    }
     const selectionKind = rectTarget ? 'free_rect' : 'dom_node';
     diagnose('composer-mount-attempt', {
       ...composerMountDetails('starting'),
@@ -2501,15 +2595,19 @@ export function buildEmbeddedCommentBridgeScript(options) {
       positionComposer();
     };
 
-    const commit = (event, internal, preserveDraftOnFailure) => {
+    const commit = (event, internal) => {
       if (!internal && !isTrustedUserEvent(event)) return null;
+      // A screenshot from another tab or a recipient switch may have used the last slot.
+      if (!existingComment && quotaRemaining() === 0) {
+        showQuotaFull();
+        return null;
+      }
       const typed = composerSpec.behavior.trimOnSubmit ? input.value.trim() : input.value;
       let styleChanges = {};
       if (draft && panelApi) {
         try {
           styleChanges = panelApi.pruneStyleChanges(draft.from, draft.changes);
         } catch (_) {
-          if (preserveDraftOnFailure) return null;
           styleChanges = {};
         }
       }
@@ -2534,7 +2632,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
         : typed;
       const targetRect = rectTarget || (element ? rectFromDomRect(element.getBoundingClientRect()) : null);
       if (!targetRect) {
-        if (!preserveDraftOnFailure) removeComposer();
+        removeComposer();
         return null;
       }
       const targetPayload = rectTarget ? payloadForRect(targetRect) : payloadFor(element);
@@ -2550,10 +2648,12 @@ export function buildEmbeddedCommentBridgeScript(options) {
           documentRect: rectTarget ? toDocumentRect(targetRect) : null,
           selectionMode: targetPayload.selectionMode,
           feedback,
+          recipient: quota && quota.recipient ? quota.recipient : null,
           marker: null,
         };
         comment.marker = createMarker(comment);
         comments.push(comment);
+        adjustQuota(-1);
       } else {
         comment.feedback = feedback;
         comment.element = element;
@@ -2571,36 +2671,15 @@ export function buildEmbeddedCommentBridgeScript(options) {
       // removeComposer drops the draft layer and repaints the confirmed one.
       removeComposer();
       postComment(comment, targetPayload);
+      notifyCommentSaved(comment);
       return comment;
     };
 
-    const initialFeedback = input.value;
-    const initialChanges = draft ? { ...draft.changes } : {};
     composerApi = {
       existingComment: existingComment || null,
-      hasUncommittedChanges: () => {
-        const changes = draft ? draft.changes : {};
-        return input.value !== initialFeedback ||
-          Object.keys(changes).length !== Object.keys(initialChanges).length ||
-          Object.keys(changes).some((key) => changes[key] !== initialChanges[key]);
-      },
       feedback: () => input.value,
       styleChangeCount: draftChangeCount,
-      snapshot: () => ({
-        element,
-        feedback: input.value,
-        changes: draft ? { ...draft.changes } : {},
-        before: existingComment
-          ? {
-              feedback: existingComment.feedback,
-              feedbackIsAuto: existingComment.feedbackIsAuto,
-              styleFrom: existingComment.styleFrom,
-              styleInline: existingComment.styleInline,
-              styleChanges: existingComment.styleChanges,
-            }
-          : null,
-      }),
-      commitInternal: (preserveDraftOnFailure) => commit(null, true, preserveDraftOnFailure),
+      commitInternal: () => commit(null, true),
     };
 
     submit.addEventListener('click', (event) => {
@@ -2928,6 +3007,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
   // one gesture state machine. Callers resolve the page element under the
   // pointer and the element whose click must be swallowed afterwards.
   const beginPointerInteraction = (event, target, captureElement) => {
+    hideHintBar();
     if (composer && interactionState === 'composing') {
       event.preventDefault();
       event.stopPropagation();
@@ -3075,6 +3155,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
   };
 
   const clickInteraction = (event, target) => {
+    hideHintBar();
     if (interactionState === 'composing') {
       event.preventDefault();
       event.stopPropagation();
@@ -3263,6 +3344,7 @@ export function buildEmbeddedCommentBridgeScript(options) {
   const handleSelectionKeyDown = (event) => {
     if (event.key !== 'Escape' || event.isComposing || event.repeat) return;
     if (!isTrustedUserEvent(event)) return;
+    hideHintBar();
     if (!pointerGesture) {
       // The composer and its dropdowns keep their existing first-Escape behavior.
       if (!enabled || composer || event.defaultPrevented) return;
@@ -3352,6 +3434,9 @@ export function buildEmbeddedCommentBridgeScript(options) {
       hovered = null;
       updateBox(hoverBox, null);
       removeComposer();
+      hintText = '';
+      hideHintBar();
+      hideToast();
     }
     comments.forEach(positionMarker);
     sentBubbles.forEach(positionMarker);
@@ -3397,6 +3482,47 @@ export function buildEmbeddedCommentBridgeScript(options) {
       }
       if (typeof data.locale === 'string' && data.locale) propsLocale = data.locale.slice(0, 20);
       if (typeof data.propsExpanded === 'boolean') propsExpanded = data.propsExpanded;
+      // Each set-enabled carries its own one-shot hint; an empty or omitted
+      // value clears any previous hint so a later activation never replays it.
+      hintText = typeof data.hint === 'string' ? data.hint.trim().slice(0, 200) : '';
+      if (data.pageKind === 'external' || data.pageKind === 'local') pageKind = data.pageKind;
+      if (data.quota && typeof data.quota === 'object') {
+        const remaining = Number(data.quota.remaining);
+        const max = Number(data.quota.max);
+        const recipient =
+          typeof data.quota.recipient === 'string' && data.quota.recipient.trim()
+            ? data.quota.recipient.trim().slice(0, 128)
+            : null;
+        const consumedKeys = Array.isArray(data.quota.consumedKeys)
+          ? new Set(
+              data.quota.consumedKeys.filter(
+                (entry) =>
+                  typeof entry === 'string' &&
+                  entry.length > 0 &&
+                  entry.length <= 200 &&
+                  entry === entry.trim(),
+              ),
+            )
+          : null;
+        if (Number.isFinite(remaining) && Number.isFinite(max)) {
+          // Keep what the host said, unapplied: the reservations for unsent comments still on this
+          // page are derived from it rather than baked in. The host names what it already holds by
+          // key, so comments from an earlier document in this tab never cancel out one still on
+          // its way.
+          hostQuota = {
+            remaining: Math.max(0, Math.trunc(remaining)),
+            max: Math.max(0, Math.trunc(max)),
+            recipient,
+            consumedKeys,
+          };
+          unkeyedQuotaDelta = 0;
+          applyQuota();
+        } else {
+          hostQuota = null;
+          unkeyedQuotaDelta = 0;
+          quota = null;
+        }
+      }
       const previousSelectionMode = selectionMode;
       selectionMode = data.selectionMode === 'dom_node' ? 'dom_node' : 'free_rect';
       themeMode =
@@ -3421,9 +3547,11 @@ export function buildEmbeddedCommentBridgeScript(options) {
       comments.forEach((comment) => applyMarkerPalette(comment.marker));
       if (composerPanel) composerPanel.update({ theme: resolvedTheme(), locale: propsLocale });
       // 仅更新主题时保留进行中的选区、草稿和焦点。
+      const turningOn = !enabled && Boolean(data.enabled);
       if (enabled !== Boolean(data.enabled) || previousSelectionMode !== selectionMode) {
         setEnabled(data.enabled);
       }
+      if (enabled && turningOn && hintText) showHintBar();
     }
     if (data.type === 'clear-selected') removeComposer();
     if (data.type === 'clear-comments' || data.type === 'resolve-sent') {
@@ -3440,8 +3568,14 @@ export function buildEmbeddedCommentBridgeScript(options) {
         Object.entries(revisions).some(([key, revision]) =>
           !keys.includes(key) || !Number.isSafeInteger(revision) || revision <= 0)
       )) return false;
-      if (data.type === 'clear-comments') clearComments(data.sent === true, keys, revisions);
-      else resolveSentBubbles(data.status === 'done' ? 'done' : 'cancelled', keys, revisions);
+      if (data.type === 'clear-comments') {
+        clearComments(data.sent === true, keys, revisions);
+        // The clear just changed which comments this page still holds back, and the quota that
+        // described them may have arrived first. Re-derive instead of keeping that balance.
+        applyQuota();
+      } else {
+        resolveSentBubbles(data.status === 'done' ? 'done' : 'cancelled', keys, revisions);
+      }
     }
     if (data.type === 'remove-comment') removeCommentFromHost(data);
     if (data.type === 'set-host-obstacle') {
@@ -3533,6 +3667,7 @@ export function normalizeCommentBridgeMessage(value) {
         parsed.type !== 'comment-removed' &&
         parsed.type !== 'comments-renumbered' &&
         parsed.type !== 'diagnostic' &&
+        parsed.type !== 'host-request' &&
         parsed.type !== 'ready' &&
         parsed.type !== 'props-preference' &&
         parsed.type !== 'voice-request' &&

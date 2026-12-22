@@ -1,4 +1,5 @@
 import { parseMiniAppSuggestionConfig } from './miniapp-suggestion-config.js';
+import { defaultPresetBaseURLs, isManagedPresetBaseUrl, managedPresetDiskUpdate, ON_DISK_PRESET_BASE_URLS, PRESET_BASE_URLS, } from './managed-preset-urls.js';
 import { MINIMAX_FIRST_RUN_DEFAULT_MODEL_ID, MINIMAX_MODELS } from './minimax-model-catalog.js';
 import { QUOTA_AUTO_RESUME_DEFAULTS, parseQuotaAutoResumeConfig, } from './quota-auto-resume-config.js';
 import { parseMergeRequestsConfig } from './merge-requests-config.js';
@@ -209,7 +210,6 @@ export const BETA_FEATURE_DEFS = {
         defaultBuildVariants: ['internal', 'inside'],
         configurableVisibility: 'online',
     },
-    peek: { defaultVisibility: 'test', configurableVisibility: 'test' },
     keepAlive: { defaultVisibility: 'test', configurableVisibility: 'test' },
     promptOverride: { defaultVisibility: 'test', configurableVisibility: 'test' },
     asr: { defaultVisibility: 'online', configurableVisibility: 'online' },
@@ -563,33 +563,6 @@ export function getConfigPath() {
 // ---------------------------------------------------------------------------
 // Default provider presets per environment combo (MAVIS_REGION x MAVIS_BUILD_ENV)
 // ---------------------------------------------------------------------------
-const PRESET_BASE_URLS = {
-    'cn-test': 'https://matrix-test.xaminim.com/mavis/api/v1/llm/v1',
-    'cn-dev': 'https://matrix-test.xaminim.com/mavis/api/v1/llm/v1',
-    'cn-staging': 'https://matrix-pre.xaminim.com/mavis/api/v1/llm/v1',
-    'en-test': 'https://matrix-overseas-test.xaminim.com/mavis/api/v1/llm/v1',
-    'en-dev': 'https://matrix-overseas-test.xaminim.com/mavis/api/v1/llm/v1',
-    'en-staging': 'https://matrix-overseas-pre.xaminim.com/mavis/api/v1/llm/v1',
-    'cn-prod': 'https://agent.minimax.cn/mavis/api/v1/llm/v1',
-    'en-prod': 'https://agent.minimax.io/mavis/api/v1/llm/v1',
-};
-const LEGACY_MANAGED_PRESET_BASE_URLS = ['https://agent.minimaxi.com/mavis/api/v1/llm/v1'];
-const MANAGED_PRESET_BASE_URLS = new Set([
-    ...Object.values(PRESET_BASE_URLS),
-    ...LEGACY_MANAGED_PRESET_BASE_URLS,
-]);
-const MANAGED_PRESET_ORIGINS = new Set([...Object.values(PRESET_BASE_URLS), ...LEGACY_MANAGED_PRESET_BASE_URLS].map((baseURL) => new URL(baseURL).origin));
-function isManagedPresetBaseUrl(baseURL) {
-    if (MANAGED_PRESET_BASE_URLS.has(baseURL))
-        return true;
-    try {
-        const parsed = new URL(baseURL);
-        return !parsed.username && !parsed.password && MANAGED_PRESET_ORIGINS.has(parsed.origin);
-    }
-    catch {
-        return false;
-    }
-}
 /** Test desktop builds may route the builtin managed MiniMax provider through a local fault proxy. */
 export function allowsManagedMinimaxProviderOverride() {
     return getRuntimeBuildEnv() === 'test';
@@ -614,14 +587,14 @@ function syncManagedPresetBaseUrl(configPath) {
     const currentBaseURL = options.baseURL;
     if (typeof currentBaseURL !== 'string')
         return;
-    const presetBaseURL = PRESET_BASE_URLS[getRuntimePresetKey()];
-    if (currentBaseURL === presetBaseURL || !isManagedPresetBaseUrl(currentBaseURL))
+    const diskBaseURL = managedPresetDiskUpdate(getRuntimePresetKey(), currentBaseURL);
+    if (!diskBaseURL)
         return;
     rewriteConfigOnDisk(configPath, (document) => {
         const target = document.provider?.minimax?.options;
-        if (!target || target.baseURL === presetBaseURL)
+        if (!target || target.baseURL === diskBaseURL)
             return false;
-        target.baseURL = presetBaseURL;
+        target.baseURL = diskBaseURL;
         return true;
     }, 'managed preset baseURL sync', 'using runtime provider settings');
 }
@@ -841,16 +814,30 @@ function ensureConfigFile() {
 /** Defaults of every build and region, with and without the preset provider, as parsed back. */
 let cachedDefaultConfigDocuments;
 function defaultConfigDocuments() {
-    // Fixed for the process: every preset, both provider modes.
-    cachedDefaultConfigDocuments ??= Object.keys(DEFAULT_MODEL_PRESETS).flatMap((key) => [true, false].map((withProvider) => parseConfigText(yaml.dump(defaultConfigDocument(key, withProvider)))));
+    cachedDefaultConfigDocuments ??= Object.keys(DEFAULT_MODEL_PRESETS).flatMap((key) => {
+        const urls = defaultPresetBaseURLs(key);
+        return [
+            parseConfigText(yaml.dump(defaultConfigDocument(key, false))),
+            ...urls.map((url) => parseConfigText(yaml.dump(defaultConfigDocument(key, true, url)))),
+        ];
+    });
     return cachedDefaultConfigDocuments;
 }
 /** The config.yaml a managed runtime writes on first install. */
-function defaultConfigDocument(presetKey = getRuntimePresetKey(), withProvider = managedPresetBaseUrlSyncEnabled) {
+function defaultConfigDocument(presetKey = getRuntimePresetKey(), withProvider = managedPresetBaseUrlSyncEnabled, baseURL = ON_DISK_PRESET_BASE_URLS[presetKey]) {
     const preset = DEFAULT_MODEL_PRESETS[presetKey];
+    const provider = withProvider && preset.provider.minimax
+        ? {
+            ...preset.provider,
+            minimax: {
+                ...preset.provider.minimax,
+                options: { ...preset.provider.minimax.options, baseURL },
+            },
+        }
+        : preset.provider;
     return {
         logLevel: DEFAULTS.logLevel,
-        provider: withProvider ? preset.provider : undefined,
+        provider: withProvider ? provider : undefined,
         defaultModel: preset.defaultModel,
         // 首装即写出 "数据用于优化体验" 开关，让 Desktop / TUI 全新安装都有一份可见、
         // 可编辑的显式默认值(开启),而不是隐式依赖 `DEFAULTS`。只写 `enabled`——
@@ -1096,6 +1083,7 @@ export function resolveConfigFromRaw(raw, dataDir) {
         mergeRequests: section('mergeRequests', (source) => parseMergeRequestsConfig(source)),
         productionParity: raw.productionParity === true,
         nextStepBox: section('nextStepBox', (source) => parseExplicitEnabled(source.nextStepBox)),
+        genUi: section('genUi', (source) => parseExplicitEnabled(source.genUi)),
         bunny: section('bunny', (source) => parseBunnyConfig(source)),
         plugins: failClosed('plugins', (source) => parsePluginsConfig(source.plugins), () => ({ forbidden: readableForbiddenPlugins(raw.plugins), onlyOfficial: true })),
         pluginRecommendation: section('pluginRecommendation', (source) => parsePluginRecommendationConfig(source)),

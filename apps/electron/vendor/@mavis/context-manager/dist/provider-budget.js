@@ -63,13 +63,51 @@ function positive(value) {
 }
 /** Segment rebuild budget split: parts of the rebuild budget B, in percent. */
 const SEGMENT_REBUILD_SHARE_PERCENT = {
-    summary: 30,
-    recentTurns: 22,
-    userWords: 20,
-    ledger: 10,
-    spaces: 10,
-    status: 8,
+    recentTurns: 55,
+    summary: 12,
+    ledger: 12,
+    userWords: 8,
+    spaces: 8,
+    status: 5,
 };
+const SEGMENT_SHARE_FLOOR_MIN_BUDGET_TOKENS = 10_000;
+const SEGMENT_SUMMARY_AND_LEDGER_FLOOR_TOKENS = 2_500;
+const SEGMENT_SUMMARY_CAP_TOKENS = 15_000;
+export function resolveSegmentRebuildShares(rebuildBudget) {
+    return resolveSegmentShares(rebuildBudget);
+}
+function resolveSegmentShares(rebuildBudget) {
+    let recentTurns = Math.floor((rebuildBudget * SEGMENT_REBUILD_SHARE_PERCENT.recentTurns) / 100);
+    let summary = Math.floor((rebuildBudget * SEGMENT_REBUILD_SHARE_PERCENT.summary) / 100);
+    let ledger = Math.floor((rebuildBudget * SEGMENT_REBUILD_SHARE_PERCENT.ledger) / 100);
+    const userWords = Math.floor((rebuildBudget * SEGMENT_REBUILD_SHARE_PERCENT.userWords) / 100);
+    const spaces = Math.floor((rebuildBudget * SEGMENT_REBUILD_SHARE_PERCENT.spaces) / 100);
+    const status = Math.floor((rebuildBudget * SEGMENT_REBUILD_SHARE_PERCENT.status) / 100);
+    if (rebuildBudget >= SEGMENT_SHARE_FLOOR_MIN_BUDGET_TOKENS) {
+        if (summary < SEGMENT_SUMMARY_AND_LEDGER_FLOOR_TOKENS) {
+            const shortfall = SEGMENT_SUMMARY_AND_LEDGER_FLOOR_TOKENS - summary;
+            summary = SEGMENT_SUMMARY_AND_LEDGER_FLOOR_TOKENS;
+            recentTurns = Math.max(0, recentTurns - shortfall);
+        }
+        if (ledger < SEGMENT_SUMMARY_AND_LEDGER_FLOOR_TOKENS) {
+            const shortfall = SEGMENT_SUMMARY_AND_LEDGER_FLOOR_TOKENS - ledger;
+            ledger = SEGMENT_SUMMARY_AND_LEDGER_FLOOR_TOKENS;
+            recentTurns = Math.max(0, recentTurns - shortfall);
+        }
+    }
+    if (summary > SEGMENT_SUMMARY_CAP_TOKENS) {
+        recentTurns += summary - SEGMENT_SUMMARY_CAP_TOKENS;
+        summary = SEGMENT_SUMMARY_CAP_TOKENS;
+    }
+    return {
+        recentTurns,
+        summary,
+        ledger,
+        userWords,
+        spaces,
+        status,
+    };
+}
 /**
  * Segment compaction profile budget: the foreground lines plus the B split, and the default
  * profile's own hard line and input limit; the global `compactionTriggerAt` setting never
@@ -77,10 +115,7 @@ const SEGMENT_REBUILD_SHARE_PERCENT = {
  */
 export function resolveSegmentCompactionBudget(input) {
     const rebuildBudget = Math.max(0, input.foreground.rebuildBudget);
-    const shares = Object.fromEntries(Object.entries(SEGMENT_REBUILD_SHARE_PERCENT).map(([part, percent]) => [
-        part,
-        Math.floor((rebuildBudget * percent) / 100),
-    ]));
+    const shares = resolveSegmentShares(rebuildBudget);
     const { providerInputLimit, automaticTriggerAt } = resolveCompactionTokenBudget({
         contextWindow: input.contextWindow,
         configuredMaxOutputTokens: input.configuredMaxOutputTokens,

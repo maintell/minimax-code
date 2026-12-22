@@ -9,11 +9,19 @@ const IDENTITY_FIELDS = ['parent_session_id', 'child_session_id', 'turn_id', 'ag
 function optionalNonEmpty(value) {
     return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
-function sanitizeOptionalModelFields(fact) {
+function sanitizeOptionalFactFields(fact) {
+    const agentDisplayName = optionalNonEmpty(fact.agent_display_name);
+    const pluginName = optionalNonEmpty(fact.plugin_name);
+    const pluginIconUrl = optionalNonEmpty(fact.plugin_icon_url);
+    const pluginDarkIconUrl = optionalNonEmpty(fact.plugin_dark_icon_url);
     const subModel = optionalNonEmpty(fact.sub_model);
     const parentModel = optionalNonEmpty(fact.parent_model);
     const subModelSource = fact.sub_model_source === 'subagent_model_rule' ? 'subagent_model_rule' : undefined;
     return {
+        ...(agentDisplayName ? { agent_display_name: agentDisplayName } : {}),
+        ...(pluginName ? { plugin_name: pluginName } : {}),
+        ...(pluginIconUrl ? { plugin_icon_url: pluginIconUrl } : {}),
+        ...(pluginDarkIconUrl ? { plugin_dark_icon_url: pluginDarkIconUrl } : {}),
         ...(subModel ? { sub_model: subModel } : {}),
         ...(parentModel ? { parent_model: parentModel } : {}),
         ...(subModelSource ? { sub_model_source: subModelSource } : {}),
@@ -43,7 +51,7 @@ export function parseSubagentExecutionFact(value) {
         turn_id: fact.turn_id,
         agent_name: fact.agent_name,
         status: fact.status,
-        ...sanitizeOptionalModelFields(fact),
+        ...sanitizeOptionalFactFields(fact),
     };
 }
 //# sourceMappingURL=subagent-execution-fact.js.map

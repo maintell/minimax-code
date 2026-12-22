@@ -1,3 +1,4 @@
+import { isAdvisorCallTimeoutMs, isAdvisorReviewIntervalMs, } from '@mavis/shared/advisor-call';
 import { AGENT_PROFILE_COORDINATION_KEY, readAgentCoordinationConfig, } from '@mavis/shared/agent-coordination';
 import { readPromptOverrideTurnFacts } from '../preparation/prompt-override-turn-fields.js';
 export function createLocalTurnToolCatalogInput(context, desktopCapabilities, 
@@ -192,7 +193,7 @@ function isRecord(value) {
 export function readAdvisorBinding(value) {
     if (!isRecord(value))
         return undefined;
-    const { providerId, modelId, effort, contextWindow, maxOutputTokens, reviewEverySteps } = value;
+    const { providerId, modelId, effort, contextWindow, maxOutputTokens, reviewEverySteps, reviewIntervalMs, timeoutMs, } = value;
     if (!isNonEmptyString(providerId) || !isNonEmptyString(modelId))
         return undefined;
     if (!isPositiveNumber(contextWindow) || !isPositiveNumber(maxOutputTokens))
@@ -203,19 +204,24 @@ export function readAdvisorBinding(value) {
         ...(isNonEmptyString(effort) ? { effort } : {}),
         contextWindow,
         maxOutputTokens,
-        ...(Number.isSafeInteger(reviewEverySteps) && reviewEverySteps > 0
-            ? { reviewEverySteps: reviewEverySteps }
-            : {}),
+        ...(isPositiveSafeInteger(reviewEverySteps) ? { reviewEverySteps } : {}),
+        ...(isAdvisorReviewIntervalMs(reviewIntervalMs) ? { reviewIntervalMs } : {}),
+        ...(isAdvisorCallTimeoutMs(timeoutMs) ? { timeoutMs } : {}),
     };
 }
 /**
  * The binding of a Turn that offers the `advisor` tool: an advisor in tool mode. In proactive mode
- * (`reviewEverySteps`) the runtime consults the advisor itself and the main model gets no tool and
- * no guidance on calling it.
+ * (`reviewEverySteps` or `reviewIntervalMs`) the runtime consults the advisor itself and the main
+ * model gets no tool and no guidance on calling it.
  */
 export function readAdvisorToolBinding(value) {
     const binding = readAdvisorBinding(value);
-    return binding?.reviewEverySteps === undefined ? binding : undefined;
+    return binding && binding.reviewEverySteps === undefined && binding.reviewIntervalMs === undefined
+        ? binding
+        : undefined;
+}
+function isPositiveSafeInteger(value) {
+    return Number.isSafeInteger(value) && value > 0;
 }
 function isNonEmptyString(value) {
     return typeof value === 'string' && value.length > 0;

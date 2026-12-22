@@ -15,11 +15,13 @@ import { abortAllStreams } from "../modules/protocol";
 import { setupArchonMenu } from "../modules/menu";
 import { getDeveloperOptions } from "../modules/developer-options";
 import logger from "../utils/logger";
-import { getTitleBarStyle, getBackgroundColor, ARCHON_MACOS_TRAFFIC_LIGHT_POSITION, DEFAULT_SECURE_WEB_PREFERENCES, shouldDenyWindowOpen } from "./utils";
+import { getTitleBarStyle, ARCHON_MACOS_TRAFFIC_LIGHT_POSITION, getBackgroundColor, DEFAULT_SECURE_WEB_PREFERENCES, shouldDenyWindowOpen } from "./utils";
 import { recordElectronStartupMainMilestone } from "../modules/observability/startup-performance";
 import { readMainWindowStartupState, attachMainWindowStatePersistence } from "../modules/window-state";
+import { isBunnyShortcutOpening } from "../modules/deeplink/bunny-open";
 import { createDesktopRendererWindow } from "./desktopRendererWindow";
-import { WINDOWS_TITLEBAR_HEIGHT, installWindowsTitlebar } from "./windows-titlebar";
+import { installWindowsTitlebar } from "./windows-titlebar";
+import { isGenUiSandboxSrc } from "@mavis/shared/gen-ui-sandbox";
 import { attachShareLinkClipboardDetection } from "../modules/share-link/clipboard-detection";
 import { browserGuestRegistry } from "../modules/browser/browser-guest-registry.js";
 import { attachPluginBootOverlay, notifyPluginBootRuntimeResult } from "../modules/plugin-appearance/pages";
@@ -36,6 +38,7 @@ export async function createArchonChatWindow(context) {
     const islandFrame = supportsBunnyIsland ? `${BUNNY_ISLAND_FRAME}-${randomUUID()}` : undefined;
     // 恢复上次退出时的窗口几何；存档缺失或已越界时回落到默认尺寸并由系统居中。
     const startupState = readMainWindowStartupState();
+    const startedForBunny = isBunnyShortcutOpening();
     const window = createDesktopRendererWindow('main', {
         width: startupState.bounds?.width ?? MAIN_WINDOW_WIDTH,
         height: startupState.bounds?.height ?? MAIN_WINDOW_HEIGHT,
@@ -46,11 +49,6 @@ export async function createArchonChatWindow(context) {
         title: 'MiniMax Code',
         autoHideMenuBar: !isMac,
         titleBarStyle: process.platform === 'win32' ? 'hidden' : getTitleBarStyle(process.platform),
-        ...(process.platform === 'win32'
-            ? {
-                titleBarOverlay: { height: WINDOWS_TITLEBAR_HEIGHT, color: getBackgroundColor() },
-            }
-            : {}),
         trafficLightPosition: isMac ? ARCHON_MACOS_TRAFFIC_LIGHT_POSITION : undefined,
         backgroundColor: getBackgroundColor(),
         webPreferences: {
@@ -105,6 +103,11 @@ export async function createArchonChatWindow(context) {
     // Production: daemon API proxy handled by app:// protocol handler (modules/protocol)
     // Dev mode: Next.js rewrites in next.config.js forward /mavis/* → 127.0.0.1:15321
     window.once('ready-to-show', () => {
+        if (startedForBunny || isBunnyShortcutOpening()) {
+            if (startupState.maximized)
+                window.once('show', () => window.maximize());
+            return;
+        }
         // 先还原最大化再 show，避免窗口先以常态尺寸闪现一帧。
         if (startupState.maximized) {
             window?.maximize();
@@ -196,7 +199,10 @@ export async function createArchonChatWindow(context) {
             details.url === 'about:blank')
             attachBunnyIsland(window, child);
     });
-    window.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    window.webContents.setWindowOpenHandler(({ url, frameName, referrer }) => {
+        if (isGenUiSandboxSrc(referrer?.url)) {
+            return { action: 'deny' };
+        }
         if (frameName.startsWith(BUNNY_ISLAND_FRAME)) {
             if (frameName !== islandFrame || url !== 'about:blank')
                 return { action: 'deny' };

@@ -14,6 +14,7 @@ import { BACKGROUND_DESKTOP_RUNTIME_EVENT, sanitizeBackgroundDesktopRuntimePaylo
 import { MINIAPP_CREATION_STATE_EVENT, sanitizeMiniAppCreationPayload } from "./miniapp-creation";
 import { MINIAPP_DEPRECATED_API_EVENT, sanitizeMiniAppDeprecatedApiPayload } from "./miniapp-deprecated-api";
 import { AUTH_REFRESH_SUMMARY_EVENT, sanitizeAuthRefreshSummaryPayload } from "./auth-refresh-summary";
+import { GENUI_SANDBOX_CRASH_EVENT, sanitizeGenUiSandboxCrashPayload, sanitizeGenUiCrashAttribution } from "./gen-ui-sandbox";
 import logger from "../../utils/logger";
 import { setupElectronStartupPerformanceIPC } from "./startup-performance";
 import { readSystemSessionEndEvidence } from "./system-session-end";
@@ -258,6 +259,9 @@ function sanitizeGenericProbePayload(eventName, payload) {
     if (eventName === AUTH_REFRESH_SUMMARY_EVENT) {
         return { ...safeCommonMetadata(payload), ...sanitizeAuthRefreshSummaryPayload(payload) };
     }
+    if (eventName === GENUI_SANDBOX_CRASH_EVENT) {
+        return { ...safeCommonMetadata(payload), ...sanitizeGenUiSandboxCrashPayload(payload) };
+    }
     if (eventName === 'app.crash') {
         // `source` collides with the RUM SDK's built-in source dimension and is
         // masked in analytics queries; `crash_source` is the queryable mirror.
@@ -298,6 +302,7 @@ function sanitizeGenericProbePayload(eventName, payload) {
                 BROWSER_RECORDED_RENDERER_BACKENDS.has(payload.crashed_browser_backend)
                 ? { crashed_browser_backend: payload.crashed_browser_backend }
                 : {}),
+            ...sanitizeGenUiCrashAttribution(payload),
         };
     }
     if (eventName === 'app.system_session_end') {
@@ -325,6 +330,7 @@ function sanitizeGenericProbePayload(eventName, payload) {
             ...safeCommonMetadata(payload),
             domain: 'app',
             abnormal_page: boundedValue(payload.abnormal_page, GENERIC_PAGE_CLASSES),
+            ...sanitizeGenUiCrashAttribution(payload),
         };
     }
     if (eventName === 'office_preview_guard_hit') {
@@ -665,6 +671,22 @@ export function setupElectronObservabilityOutbox() {
 export function installElectronObservabilityProbes(options = {}) {
     if (probeInstallation)
         return;
+    const readGenUiCrashContext = (window) => {
+        try {
+            return options.getGenUiCrashContext?.(window);
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const isExportCaptureWindow = (window) => {
+        try {
+            return options.isGenUiExportCaptureWindow?.(window) === true;
+        }
+        catch {
+            return false;
+        }
+    };
     enqueueElectronObservabilityEvent('app.instance_start', {
         domain: 'app',
         instance_source: 'main_process',
@@ -683,6 +705,7 @@ export function installElectronObservabilityProbes(options = {}) {
             incident: 'app.crash',
             source,
             error_type: boundedErrorType(error.name),
+            ...readGenUiCrashContext(),
         });
         try {
             logger.error({
@@ -699,9 +722,12 @@ export function installElectronObservabilityProbes(options = {}) {
     const windowCleanups = new Set();
     const onBrowserWindowCreated = (_event, window) => {
         const onUnresponsive = () => {
+            if (isExportCaptureWindow(window))
+                return;
             enqueueElectronObservabilityEvent('desktop.abnormal_page', {
                 domain: 'app',
                 abnormal_page: 'unresponsive',
+                ...readGenUiCrashContext(window),
             });
         };
         const onRenderProcessGone = (_goneEvent, details) => {
@@ -718,6 +744,18 @@ export function installElectronObservabilityProbes(options = {}) {
                 }
                 if (appQuitting || details.reason === 'clean-exit')
                     return;
+                const genUiContext = readGenUiCrashContext(window);
+                if (isExportCaptureWindow(window)) {
+                    enqueueElectronObservabilityEvent(GENUI_SANDBOX_CRASH_EVENT, {
+                        reason: 'export_capture_crashed',
+                        process_reason: boundedReason(details.reason),
+                        exit_code: details.exitCode,
+                        ...(genUiContext?.genui_active_sandboxes !== undefined
+                            ? { active_sandboxes: genUiContext.genui_active_sandboxes }
+                            : {}),
+                    }, 'error');
+                    return;
+                }
                 enqueueElectronObservabilityEvent('app.crash', {
                     domain: 'stability',
                     incident: 'app.crash',
@@ -726,6 +764,7 @@ export function installElectronObservabilityProbes(options = {}) {
                     process_type: 'Renderer',
                     exit_code: details.exitCode,
                     ...systemSessionEnd,
+                    ...genUiContext,
                 });
             }
             catch {
@@ -760,7 +799,7 @@ export function installElectronObservabilityProbes(options = {}) {
         const onQuerySessionEnd = (event) => observeSessionEnd('query_received', event);
         const onSessionEnd = (event) => observeSessionEnd('end_received', event);
         const onDidFailLoad = (_loadEvent, errorCode, _errorDescription, _url) => {
-            if (errorCode === -3)
+            if (errorCode === -3 || isExportCaptureWindow(window))
                 return;
             enqueueElectronObservabilityEvent('desktop.abnormal_page', {
                 domain: 'app',
@@ -818,6 +857,7 @@ export function installElectronObservabilityProbes(options = {}) {
                 process_name: details.name,
                 exit_code: details.exitCode,
                 ...systemSessionEnd,
+                ...readGenUiCrashContext(),
             });
         }
         catch {

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { MINIAPP_CAPABILITY_BY_GROUP, MINIAPP_DEVICE_ACCESS_ITEMS, MINIAPP_PERMISSION_DOMAINS, MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS, isMiniAppDeviceAccessItem, isMiniAppHostAccess, isMiniAppLegacyAgentAccess, isMiniAppPermissionItem, validateMiniAppFileHandlers, validateMiniAppSurfaceWindow, } from '@mavis/shared/miniapp-surface';
+import { MINIAPP_DEVICE_ACCESS_ITEMS, MINIAPP_PERMISSION_DOMAINS, MINIAPP_CAPABILITY_BY_LEGACY_AGENT_ACCESS, isMiniAppDeviceAccessItem, isMiniAppHostAccess, isMiniAppLegacyAgentAccess, isMiniAppPermissionItem, miniAppCapabilityForGrant, validateMiniAppFileHandlers, validateMiniAppSurfaceWindow, } from '@mavis/shared/miniapp-surface';
 import { MINIAPP_AGENT_MAX_CONCURRENCY } from '../../../../miniapp/index.js';
 import { isRecord, resolvePluginDirectory, resolvePluginFile, } from '../filesystem.js';
 import { validatePluginPortablePath } from '../package-contract.js';
@@ -207,10 +207,12 @@ function owns(group) {
 /** One capability per declared group, in the order the shared table lists them. */
 function readGrantedCapabilities(groups) {
     const capabilities = [];
-    for (const [group, capability] of Object.entries(MINIAPP_CAPABILITY_BY_GROUP)) {
-        // The list is only read for its length; the capability comes from the table, not the items.
-        if (groups.get(group)?.length)
-            capabilities.push(capability);
+    for (const group of MINIAPP_PERMISSION_DOMAINS) {
+        for (const item of groups.get(group) ?? []) {
+            const capability = miniAppCapabilityForGrant(group, item);
+            if (capability)
+                capabilities.push(capability);
+        }
     }
     return capabilities;
 }

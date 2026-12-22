@@ -279,6 +279,37 @@ export function reviewGaveUp(cause, retries) {
         ? `${cause}; still unfinished after ${String(retries)} automatic retries`
         : `${cause}，自动重试 ${String(retries)} 次仍没完成`;
 }
+export function reviewSteeredDeferralExhausted(retries) {
+    return isBunnyEnglishLocale()
+        ? `Verification was interrupted by user messages and remains unconfirmed after ${String(retries)} automatic deferrals`
+        : `核对被用户插话打断，自动退回重审 ${String(retries)} 次后仍未确认结果`;
+}
+export function unansweredHeavyToolRefusal(toolName) {
+    if (isBunnyEnglishLocale()) {
+        return [
+            `This ${toolName} call was not executed: this turn started from a user message, and you have not sent any visible reply via send_to_user yet.`,
+            'If this is an execution task, dispatch it directly with assignment_create and inform the user via send_to_user; if it genuinely only needs a small action in the main conversation, send a brief acknowledgement via send_to_user first and then proceed.',
+            'This check blocks at most once per turn; subsequent calls in this turn will go through.',
+        ].join('\n');
+    }
+    return [
+        `这次 ${toolName} 调用没有执行：本轮由用户发消息发起，但你尚未通过 send_to_user 向用户发送可见回复。`,
+        '若属于执行任务，请直接调用 assignment_create 派单并用 send_to_user 告知用户；若确需在主对话执行一步小操作，请先调用 send_to_user 回应用户一句再继续。',
+        '本检查在单个用户回合最多拦截一次，之后的调用会放行。',
+    ].join('\n');
+}
+export function postDispatchHeavyToolRefusal(toolName) {
+    if (isBunnyEnglishLocale()) {
+        return [
+            `This ${toolName} call was refused: a task has already been dispatched via assignment_create in this turn, so the main conversation no longer runs scripts or edits files itself.`,
+            'Send any supplemental materials or instructions to the task session via assignment_send, or reply to the user with send_to_user and end this turn.',
+        ].join('\n');
+    }
+    return [
+        `这次 ${toolName} 调用被拒绝：本轮已通过 assignment_create 派出任务，主对话不再自行执行脚本或修改文件。`,
+        '补充材料请通过 assignment_send 发给任务会话，或调用 send_to_user 回复用户后结束本轮。',
+    ].join('\n');
+}
 // The round budget and review delivery follow-up (bunny/round-budget.ts).
 const TURN_ONLY_REMINDER = 'This reminder applies only to the current Turn. Do not save or generalize it.';
 const FREE_CALLS = '派任务（assignment_create，含 run_code 里调用）、续派返工（assignment_send）、结案（assignment_summary）、send_to_user、新建事项，以及记忆、账本、定时、设置、context.md 的写入命令本身不计轮次';
@@ -349,4 +380,7 @@ export function scheduleSpacePrefix(spaceName) {
 export function deletedScheduleSpace(spaceId) {
     return isBunnyEnglishLocale() ? `Deleted (${spaceId})` : `已删除（${spaceId}）`;
 }
+// Space action ledger actor labels (session-system/files/library/atomic-ops/).
+const SPACE_LEDGER_ACTORS = ['user', 'bunny', 'system'];
+export const SPACE_LEDGER_COORDINATOR_ACTOR = 'bunny';
 //# sourceMappingURL=events.js.map

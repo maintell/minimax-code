@@ -1,8 +1,12 @@
+import { resolveAssignmentTaskSession } from '../boundary/index.js';
+import { CUSTOM_PROVIDER_ID_PREFIX } from '@mavis/config';
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import { ASSIGNMENT_ERROR, assignmentModelUnavailable, takeoverClosed, } from '../../coordinator-text/index.js';
-import { isAssignedByBunny } from '../../session-system/index.js';
+import { PEER_RUNTIME_ERROR_CODES, PeerRuntimeError } from '../../peer-runtime/index.js';
+import { isAssignedByBunny, isRemoteAssignment, } from '../../session-system/index.js';
 import { COMPUTER_USE_GRANT_CONFIRMATION, } from '../contracts.js';
-import { coded } from '../state/assignment-refusals.js';
+import { parseSshProjectReference } from '../remote/remote-path.js';
+import { coded, requireReadableAttachments } from '../state/assignment-refusals.js';
 import { bindDispatchScopeSession, currentDispatchDecision } from '../text-review/task-text.js';
 /**
  * The task a new one takes over (R5.4): one of Bunny's tasks that is still
@@ -11,13 +15,23 @@ import { bindDispatchScopeSession, currentDispatchDecision } from '../text-revie
 export async function takeoverOriginal(options, sessionId) {
     if (sessionId === undefined)
         return undefined;
-    const session = await options.sessions.get(sessionId);
-    const assignment = session && !session.archived ? await options.tasks.get(sessionId) : undefined;
-    if (!isAssignedByBunny(assignment))
+    if (options.worklines.isDeletedSpaceTask?.(sessionId)) {
+        throw new Error(`Session is missing or archived: ${sessionId}`);
+    }
+    const assignment = await options.tasks.get(sessionId);
+    const session = await resolveAssignmentTaskSession(options, sessionId, assignment);
+    if (!session || session.archived || !isAssignedByBunny(assignment))
         throw coded(ASSIGNMENT_ERROR.takeoverNotOwned, 'ASSIGNMENT_TAKEOVER_NOT_OWNED');
     if (assignment.completion)
         throw coded(takeoverClosed(assignment.completion.state), 'ASSIGNMENT_TAKEOVER_CLOSED');
     return { sessionId, assignment };
+}
+export async function takeoverLocalOriginal(options, sessionId) {
+    const original = await takeoverOriginal(options, sessionId);
+    if (original && isRemoteAssignment(original.assignment)) {
+        throw new PeerRuntimeError(PEER_RUNTIME_ERROR_CODES.TAKEOVER_CROSS_RUNTIME, 'Cannot take over a remote SSH task from a local dispatch; cancel the remote task and create a new one.');
+    }
+    return original;
 }
 function trimOptionalOverride(value, name) {
     if (value === undefined)
@@ -43,16 +57,28 @@ export async function resolveToolOverrideModel(options, caller, override) {
     const wantedModel = trimOptionalOverride(override.model, 'model');
     const wantedEffort = trimOptionalOverride(override.effort, 'effort');
     const resolver = requireToolModelResolver(options, wantedModel ?? wantedEffort);
-    return resolver(caller.agentName, {
+    const model = await resolver(caller.agentName, {
         ...(wantedModel ? { model: wantedModel } : {}),
         ...(wantedEffort ? { effort: wantedEffort } : {}),
     });
+    if (!model)
+        return {};
+    return wantedModel ? { model } : { model, modelFromEffort: true };
+}
+// 远端默认模型只能由开发机确定，审核和派发必须对同一次选择作出一致判断。
+export function usesSshDefaultModel(input, model) {
+    if (input.model && !input.modelFromEffort)
+        return false;
+    return Boolean(model?.providerId?.startsWith(CUSTOM_PROVIDER_ID_PREFIX) && parseSshProjectReference(input.project));
 }
 async function resolveDispatchModel(options, input, caller) {
     const pinned = currentDispatchDecision({ input });
     if (pinned?.modelResolved)
         return pinned.model;
-    return options.taskModel ? options.taskModel(caller.agentName, input.model) : input.model;
+    const model = options.taskModel
+        ? await options.taskModel(caller.agentName, input.model)
+        : input.model;
+    return usesSshDefaultModel(input, model) ? undefined : model;
 }
 /**
  * The task model, checked before any directory or session exists and before any taken-over task
@@ -110,5 +136,53 @@ export async function saveComputerUseGrant(ports, sessionId) {
     if (!ports || !(await ports.save(sessionId)))
         throw new Error('Computer Use could not be enabled for this task: it is turned off or unavailable on this ' +
             'computer. Dispatch without computer_use, or ask the user to turn Computer Use on first.');
+}
+export async function checkPreCreateRequirements(options, input) {
+    if (input.computerUse) {
+        await checkComputerUseGrant(options.computerUseGrants, input.computerUse, input.title, await options.agents.taskAgent(input.agent));
+    }
+    await requireReadableAttachments(input.attachments, input.callerTurnId, (turnId) => options.facts.messages(input.callerSessionId, turnId));
+}
+export async function prepareCloseQuestionsHook(options, input, taskSessionId) {
+    const questionIds = input.closesQuestionIds;
+    const closeQuestions = options.closeQuestionsInTx;
+    if (!questionIds?.length || !closeQuestions) {
+        return { receipt: () => undefined };
+    }
+    const taskTitle = input.title.trim();
+    const closeNote = `已派发任务：${taskTitle}（${taskSessionId}）`;
+    await options.reviewCloseQuestionsNote?.(closeNote);
+    let closedAtMs = 0;
+    let actuallyClosedIds = [];
+    return {
+        inTransaction: (tx) => {
+            closedAtMs = options.nowMs();
+            const result = closeQuestions(tx, {
+                questionIds,
+                taskSessionId,
+                taskTitle,
+                closeNote,
+                nowMs: closedAtMs,
+            });
+            actuallyClosedIds = Array.isArray(result) ? result : [...new Set(questionIds)];
+        },
+        receipt: () => actuallyClosedIds.length > 0
+            ? { questionIds: actuallyClosedIds, expectedCloseNote: closeNote, closedAtMs }
+            : undefined,
+    };
+}
+export async function compensateClosedQuestions(options, sessionId, closedOnAdmit) {
+    if (!closedOnAdmit?.questionIds.length)
+        return;
+    try {
+        await options.reopenQuestionsOnFailedCreate?.(closedOnAdmit);
+    }
+    catch (reopenError) {
+        options.logger.warn({
+            event: 'assignment_rollback_questions_reopen_failed',
+            sessionId,
+            error: String(reopenError),
+        }, 'Could not reopen questions closed for a failed assignment dispatch');
+    }
 }
 //# sourceMappingURL=task-preparation.js.map

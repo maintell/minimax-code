@@ -7,6 +7,7 @@
 !include "file-associations.nsh"
 !include "installer-diagnostics.nsh"
 !include "installer-legacy-pptx.nsh"
+!include "installer-data-dir.nsh"
 !include "installer-old-uninstall.nsh"
 
 !macro customInstallMode
@@ -96,6 +97,12 @@ Please download the Windows (64-bit) installer of ${PRODUCT_NAME}." /SD IDOK
       ${EndIf}
     !endif
   !endif
+
+  ; Silent runs (/S, /s, /D=) and in-place updates (--updated, including explicit
+  ; 'Update and Restart') bypass the Directory page, so validate $INSTDIR up front.
+  ; Interactive non-update runs proceed to the wizard so users can choose a safe
+  ; directory; customDirectoryPageLeave validates before leaving the Directory page.
+  Call MCodeCheckInitInstallDirSafety
 !macroend
 
 !macro customInstall
@@ -281,6 +288,23 @@ $INSTDIR$\n$\n\
   !insertmacro _MCodeRejectIfUnderProtectedPrefix "$WINDIR"
   ReadEnvStr $R5 ProgramData
   !insertmacro _MCodeRejectIfUnderProtectedPrefix "$R5"
+
+  ; --- Block drive-root targets and mixing installations with user data (.minimax / .mavis) ---
+  Push "$INSTDIR"
+  Call MCodeResolveAssistedTargetDir
+  Pop $R5
+  Push "$R5"
+  Call MCodeValidateInstallDirDataSafety
+  Pop $R0
+  ${If} $R0 != "0"
+    !insertmacro MavisInstallerTrace "event=install_dir_rejected reason=$R0 install_dir=$R5 data_dir=$MCodeDetectedDataDirPath"
+    ${If} $R0 == "drive_root"
+      !insertmacro MCodeShowDriveRootInstallMessage "$R5"
+    ${Else}
+      !insertmacro MCodeShowDataDirConflictMessage "$R5"
+    ${EndIf}
+    Abort
+  ${EndIf}
 
   ; Path is fine — allow
   Goto _verify_done

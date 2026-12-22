@@ -8,6 +8,7 @@ import { SessionQueryApplication } from './session/query-application.js';
 import { SessionHandoffApplication } from './session/handoff-application.js';
 import { SessionRootApplication, SessionRootEventProjector, } from './session/root-application.js';
 import { PinApplication } from './session/pin-application.js';
+import { sessionAssignmentLookup } from './session/wire.js';
 import { SessionConversationMutationApplication, } from './session/conversation-mutation-application.js';
 /** What archiving a Session runs around its commit: Goal pause and Plugin SessionEnd. */
 function sessionEndOptions(options) {
@@ -39,6 +40,11 @@ export const initializeApplications = (options) => {
         dispatch: (sessionId) => options.turn.dispatchQueue(sessionId),
         publish: options.publishGlobalEvent,
         publishQueueFacts: (facts) => options.sessionSystem.queue.facts.handle(facts),
+        ...(options.workspaceIndexing.captureEvalTurn
+            ? {
+                captureEvalSessionCreated: (sessionId) => options.workspaceIndexing.captureEvalTurn?.(sessionId, { trigger: 'session_created' }),
+            }
+            : {}),
         ...(options.sideChatAdvisor ? { advisor: options.sideChatAdvisor } : {}),
     });
     const root = new SessionRootApplication({
@@ -117,6 +123,7 @@ export const initializeApplications = (options) => {
         }
         await purgeBackgroundTasks(sessionId);
     });
+    const assignments = sessionAssignmentLookup(options.sessionSystem.repositories.assignmentTasks, options.externalTaskMarks);
     const lifecycle = new SessionLifecycleApplication({
         lifecycle: options.sessionSystem.session.lifecycle,
         ...(createSideSession
@@ -139,14 +146,14 @@ export const initializeApplications = (options) => {
             : {}),
         projectMove: options.sessionProjectMove,
         ...(options.metrics ? { metrics: options.metrics } : {}),
-        assignments: options.sessionSystem.repositories.assignmentTasks,
+        assignments,
     });
     const query = new SessionQueryApplication({
         backgroundTaskWait: options.backgroundTaskWait,
         cloudReader: options.cloudSessionReader,
         service: options.sessionSystem.session.query,
         sideChats: options.sessionSystem.sideChats,
-        assignments: options.sessionSystem.repositories.assignmentTasks,
+        assignments,
     });
     const content = new SessionContentApplication({
         cloudReader: options.cloudSessionReader,
@@ -164,6 +171,7 @@ export const initializeApplications = (options) => {
         conversationActions: options.sessionSystem.messages.conversationActions,
         conversationMutation: options.conversationMutationPort,
         forkOriginSessions: options.sessionSystem.repositories.sessions,
+        sessionAgentDefinitions: options.sessionSystem.repositories.sessions,
     });
     const diff = new SessionDiffApplication({
         service: options.sessionSystem.diff,
@@ -194,13 +202,13 @@ export const initializeApplications = (options) => {
         service: options.sessionSystem.project,
         pinService: options.pinService,
         sessionArchive: lifecycle,
-        assignments: options.sessionSystem.repositories.assignmentTasks,
+        assignments,
     });
     const conversationMutation = new SessionConversationMutationApplication(options.conversationMutationPort, options.conversationMutationWorkflow);
     const pin = new PinApplication({
         service: options.pinService,
         publishGlobalEvent: options.publishGlobalEvent,
-        assignments: options.sessionSystem.repositories.assignmentTasks,
+        assignments,
     });
     return {
         backgroundTask: options.backgroundTask,

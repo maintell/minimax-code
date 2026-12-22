@@ -13,6 +13,8 @@ export const MANAGED_MINIMAX_PROVIDER_HOSTS = [
     'matrix-pre.xaminim.com',
     'matrix-overseas-test.xaminim.com',
     'matrix-overseas-pre.xaminim.com',
+    'code.minimax.io',
+    'code.minimax.cn',
     'agent.minimax.io',
     'agent.minimax.cn',
     // Retain the historical China origin so existing user config migrates as managed.

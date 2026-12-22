@@ -52,7 +52,8 @@ export const UpdateGoalToolDef = {
                 "When all executable work is finished and only a passive wait for the user's next arbitrary message remains, treat the wait as a stop condition and set `complete`. " +
                 'An explicit safety or policy refusal may be set to `blocked` immediately and does not require the three-turn threshold. ' +
                 'For every other blocker, set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. ' +
-                'After a previously blocked goal is resumed, a safety/policy refusal remains immediate; every other blocker starts a fresh blocked audit.',
+                'After a previously blocked goal is resumed, a safety/policy refusal remains immediate; every other blocker starts a fresh blocked audit. ' +
+                'Context-window capacity is managed automatically by host compaction; never set status to `blocked` or stop calling tools because of estimated remaining context.',
         })),
         summary: Type.Optional(Type.String({
             maxLength: 2_000,
@@ -137,7 +138,7 @@ export function resolveUpdateGoalMode(input) {
 export const GetGoalToolDef = {
     name: 'get_goal',
     executionMode: 'parallel',
-    description: 'Get the current goal for this thread, including status, timestamps, usage, its own limits (token budget `tokenBudget`, request limit `requestLimit`, time limit `activeSecondsLimit` in seconds), and the limits in force (`effectiveLimits`, null = unlimited). ' +
+    description: 'Get the current goal for this thread, including status, timestamps, cumulative usage (`tokensUsed` sums every request across turns, not single-turn context fill), single-turn context window status (`contextWindow`, when known; automatic host compaction runs at `autoCompactionTriggerTokens`), its own limits (token budget `tokenBudget`, request limit `requestLimit`, time limit `activeSecondsLimit` in seconds), and the limits in force (`effectiveLimits`, null = unlimited). ' +
         'Returns an empty result if no goal is set.',
     schema: Type.Object({}),
 };

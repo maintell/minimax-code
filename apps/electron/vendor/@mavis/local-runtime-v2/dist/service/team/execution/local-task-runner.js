@@ -1,6 +1,6 @@
 import { createSubagentFinishTelemetrySink } from '../../agent/index.js';
 import { createBackgroundTaskId } from '../../../infra/legacy-db/background-task-contracts.js';
-import { createLocalSubagentTaskRow, persistLocalSubagentTaskTerminal, taskTurnId, isSubagentConcurrencyLimitRejection, localTaskAdmissionFailure, logTaskAdmissionRejectedAfterPrecheck, precheckTaskConcurrency, readTaskOccupancy, runInjectedConversationTaskTurn, requireTaskConversation, normalizeLocalTaskInput, taskModelSelectionFor, resolveLocalTaskAgentTarget, TaskDispatchNotAllowedError, taskSessionOwner, } from '../../background-bash/index.js';
+import { createLocalSubagentTaskRow, persistLocalSubagentTaskTerminal, taskTurnId, isSubagentConcurrencyLimitRejection, localTaskAdmissionFailure, logTaskAdmissionRejectedAfterPrecheck, precheckTaskConcurrency, readTaskOccupancy, runInjectedConversationTaskTurn, requireTaskConversation, normalizeLocalTaskInput, taskModelSelectionFor, resolveLocalTaskAgentTarget, TaskDispatchNotAllowedError, taskSessionOwner, taskTargetPresentation, } from '../../background-bash/index.js';
 import { resolveV2SessionArtifactPathsSync } from '../../../infra/legacy-db/v2-session-artifacts.js';
 export async function runForegroundLocalTask(input) {
     if (input.signal?.aborted)
@@ -43,7 +43,7 @@ export async function runForegroundLocalTask(input) {
             status: 'failed',
             requestedAgentName: target.requestedName,
             resolvedAgentName: target.resolvedAgentName,
-            ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+            ...taskTargetPresentation(target),
             ...precheckFailure,
         };
     }
@@ -72,7 +72,7 @@ async function executeForegroundLocalTask(input, taskInput, conversation, target
             metadata: { childSessionId: childSession.sessionId, subTurnId: turnId, agentName },
         });
         await prepareForegroundChild(input, childSession.sessionId, turnId);
-        notifyChildStarted(input, childSession.sessionId, turnId, target.agentDisplayName);
+        notifyChildStarted(input, childSession.sessionId, turnId, target);
         const pluginStartContext = await input.toolCtx.pluginSubagentLifecycle?.start({
             childSessionId: childSession.sessionId,
             childTurnId: turnId,
@@ -102,7 +102,7 @@ async function executeForegroundLocalTask(input, taskInput, conversation, target
         return {
             ...result,
             taskId,
-            ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+            ...taskTargetPresentation(target),
         };
     }
     catch (error) {
@@ -172,19 +172,19 @@ function buildForegroundFailure(input) {
         status: 'failed',
         requestedAgentName: target.requestedName,
         resolvedAgentName: target.resolvedAgentName,
-        ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+        ...taskTargetPresentation(target),
         ...(childSession ? { subSessionId: childSession.sessionId } : {}),
         subTurnId: turnId,
         ...localTaskAdmissionFailure(error, occupancy),
         taskId,
     };
 }
-function notifyChildStarted(input, subSessionId, subTurnId, agentDisplayName) {
+function notifyChildStarted(input, subSessionId, subTurnId, target) {
     try {
         input.onChildStarted?.({
             subSessionId,
             subTurnId,
-            ...(agentDisplayName ? { agentDisplayName } : {}),
+            ...taskTargetPresentation(target),
         });
     }
     catch {

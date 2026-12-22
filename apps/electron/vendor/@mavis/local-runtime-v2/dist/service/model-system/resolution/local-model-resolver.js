@@ -1,6 +1,6 @@
 import { DEFAULT_LOCAL_PI_API, lookupLocalModelLimits, lookupLocalCatalogModel, positive, } from '../../../infra/config/model-catalog.js';
 import {} from '@earendil-works/pi-ai';
-import { knownMaxImagesPerRequestForBaseUrl, normalizeMaxImagesPerRequest, } from '@mavis/agent-core/pi-turn-runner';
+import { canResolveGatewayFileUploadEndpoint, DEFAULT_MAX_IMAGES_PER_REQUEST, knownMaxImagesPerRequestForBaseUrl, normalizeMaxImagesPerRequest, } from '@mavis/agent-core/pi-turn-runner';
 import { isFirstPartyMinimaxMessagesRoute, resolveModelCallRoute, resolveProviderAuthMode, resolveProviderCredential, } from '@mavis/config';
 import { ThinkingLevel } from '@mavis/protocol';
 import { withOpenCodeGoHeaders, withOpenRouterAttributionHeaders } from '@mavis/shared';
@@ -20,14 +20,6 @@ import { sharedByokKeyPool } from '../byok-keys/key-pool.js';
 import { resolveLocalRequestBodyBytes } from './file-api-capabilities.js';
 import { resolveLocalFileApiGatewayAuth } from './file-api-gateway-auth.js';
 import { createModelAccessLifecycle, requireModelAccessAttempt, } from '../model-access/lifecycle.js';
-/**
- * Images per request for a model that declares none. The Messages API accepts
- * 100 on 200K-context models and 600 otherwise, OpenAI 1500; MiniMax M3 models
- * accept 20 and Mistral's API 8, recognized below.
- */
-const LOCAL_DEFAULT_MAX_IMAGES_PER_REQUEST = 100;
-const MINIMAX_M3_MAX_IMAGES_PER_REQUEST = 20;
-const MINIMAX_M3_FAMILY = /^minimax-m3(?:[.-]|$)/iu;
 export const MANAGED_PROVIDER_API_KEY_PLACEHOLDER = 'sk-xxx';
 const THINKING_LEVEL_TO_PI = {
     [ThinkingLevel.OFF]: 'off',
@@ -216,11 +208,18 @@ export class LocalModelResolver {
             api: input.api,
             baseUrl,
         });
-        const model = buildResolvedModel({ input, contextWindow, maxTokens, baseUrl, thinking });
-        const streamFn = resolveModelStream(input, this.options.streamFn, maxRequestBodyBytes);
         const fileApiGatewayAuth = input.managedProvider
             ? resolveLocalFileApiGatewayAuth(input.authContext, input.routingContext)
             : undefined;
+        const model = buildResolvedModel({
+            input,
+            contextWindow,
+            maxTokens,
+            baseUrl,
+            thinking,
+            externalizesRequestMedia: doesLocalRouteExternalizeMedia(input, baseUrl, fileApiGatewayAuth !== undefined),
+        });
+        const streamFn = resolveModelStream(input, this.options.streamFn, maxRequestBodyBytes);
         const fetchImpl = resolveModelFetch(input, this.options, this.requestGzipCapabilityOrigins);
         this.options.logger?.info({
             sessionId: input.sessionId,
@@ -513,16 +512,22 @@ function normalizeResolvedBaseUrl(api, baseUrl) {
         ? normalizeProviderBaseUrl(api, baseUrl)
         : baseUrl.replace(/\/+$/u, '');
 }
+function doesLocalRouteExternalizeMedia(input, baseUrl, hasFileApiAuth) {
+    const capabilities = input.modelRef.capabilities;
+    return (input.api === 'anthropic-messages' &&
+        input.managedProvider === true &&
+        hasFileApiAuth &&
+        capabilities?.support_files_api === true &&
+        canResolveGatewayFileUploadEndpoint(capabilities.files_api_upload_endpoint, baseUrl));
+}
 function buildResolvedModel(scope) {
-    const { input, contextWindow, maxTokens, baseUrl, thinking } = scope;
+    const { input, contextWindow, maxTokens, baseUrl, thinking, externalizesRequestMedia } = scope;
     const thinkingLevelMap = resolvedThinkingLevelMap(thinking);
     const compat = resolvedModelCompatibility(input, thinking);
     const capabilities = input.modelRef.capabilities;
     const maxImagesPerRequest = normalizeMaxImagesPerRequest(capabilities?.max_images_per_request) ??
         knownMaxImagesPerRequestForBaseUrl(baseUrl) ??
-        (MINIMAX_M3_FAMILY.test(input.modelId.trim())
-            ? MINIMAX_M3_MAX_IMAGES_PER_REQUEST
-            : LOCAL_DEFAULT_MAX_IMAGES_PER_REQUEST);
+        DEFAULT_MAX_IMAGES_PER_REQUEST;
     const model = {
         id: input.modelId,
         name: input.modelId,
@@ -539,6 +544,7 @@ function buildResolvedModel(scope) {
         // Request builders read this from the model so agent turns, compaction
         // checkpoints and footprint estimates share one image ceiling (#425).
         ...(maxImagesPerRequest === undefined ? {} : { maxImagesPerRequest }),
+        ...(externalizesRequestMedia ? { externalizesRequestMedia: true } : {}),
         ...modelMediaFlags(capabilities),
     };
     return model;

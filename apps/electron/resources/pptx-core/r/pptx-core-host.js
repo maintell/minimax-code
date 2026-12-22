@@ -2002,6 +2002,7 @@ var init_pptx_preview_limits_generated = __esm({
       maxEntries: 4e3,
       maxEntryUncompressedBytes: 33554432,
       maxStoredMediaEntryBytes: 67108864,
+      maxPngEntryBytes: 67108864,
       maxTotalUncompressedBytes: 268435456,
       maxMediaBytes: 201326592,
       maxConcurrentEntryReads: 8,
@@ -8156,6 +8157,26 @@ var require_color_name = __commonJS({
   }
 });
 
+// src/recovery/recovery-policy.ts
+var PptxFontAssetError = class extends Error {
+  code = "component_unavailable";
+};
+function isPptxRecoveryForbiddenV1(error) {
+  if (error instanceof PptxFontAssetError) return true;
+  if (error && typeof error === "object" && "code" in error && [
+    "cancelled",
+    "source_mutated",
+    "resource_limit_exceeded",
+    "source_too_large",
+    "component_verification_failed"
+  ].includes(String(error.code)))
+    return true;
+  if (!(error instanceof Error)) return false;
+  return error.name === "AbortError" || error.name === "RuntimeError" || /cancelled|canceled|source_mutated|source.*integrity|bytes do not match SourceGraph|resource_limit_exceeded|resource limit|exceeds.*budget|deadline.*exceeded|glyph outline provider is required|session.*(invalid|disposed)|Web Crypto SHA-256 is unavailable/iu.test(
+    error.message
+  );
+}
+
 // src/roundtrip/restored-source-reader.ts
 init_xml_fragment();
 function restoredPptSourceReaderV1(saved, content, initial, currentIO, initialIO) {
@@ -9078,21 +9099,68 @@ function overlayTableStyleCell(base, overlay) {
     textProperties: overlayTextRunProperties(base.textProperties, overlay.textProperties)
   });
 }
-function tableStyleRoot(graph, styleId) {
-  if (!styleId) return null;
+var EMPTY_TABLE_STYLE = deepFreeze({
+  fill: emptyFill(),
+  borders: { left: emptyLine(), top: emptyLine(), right: emptyLine(), bottom: emptyLine() },
+  textProperties: emptyTextRunProperties()
+});
+var MEDIUM_STYLE_2_ACCENT_1 = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}";
+function mediumStyle2Accent1(anchor) {
+  const fill2 = (value2, tint) => ({
+    kind: "solid",
+    color: {
+      kind: "scheme",
+      value: value2,
+      transforms: tint === void 0 ? [] : [{ kind: "tint", value: tint }],
+      anchor
+    },
+    anchor
+  });
+  const grid = { width: 12700, fill: fill2("lt1"), anchor };
+  const separator = { ...grid, width: 38100 };
+  const band = { ...EMPTY_TABLE_STYLE, fill: fill2("accent1", 4e4) };
+  const emphasis = {
+    ...EMPTY_TABLE_STYLE,
+    fill: fill2("accent1"),
+    textProperties: { ...emptyTextRunProperties(), fill: fill2("lt1"), bold: true }
+  };
+  const regions = deepFreeze({
+    wholeTbl: {
+      fill: fill2("accent1", 2e4),
+      borders: { left: grid, top: grid, right: grid, bottom: grid },
+      textProperties: {
+        ...emptyTextRunProperties(),
+        fontFamily: "+mn-lt",
+        scriptFontFamilies: { latin: "+mn-lt", eastAsian: "+mn-ea", complexScript: "+mn-cs" },
+        fill: fill2("dk1")
+      }
+    },
+    band1H: band,
+    band1V: band,
+    firstCol: emphasis,
+    lastCol: emphasis,
+    firstRow: { ...emphasis, borders: { ...emphasis.borders, bottom: separator } },
+    lastRow: { ...emphasis, borders: { ...emphasis.borders, top: separator } }
+  });
+  return (name) => regions[name] ?? null;
+}
+function tableStyleRegions(graph, reference, resolveScheme) {
+  if (!reference?.text) return null;
+  const id2 = reference.text.trim().toUpperCase();
   for (const part of graph.parts.values()) {
     if (!part.typedProjection) continue;
     const elementRows = rows(part);
     const root = elementRows.find(
-      (row) => row.anchor.localName === "tblStyle" && (attribute(row, "styleId") === styleId || attribute(row, "styleId")?.toLowerCase() === styleId.toLowerCase())
+      (row) => row.anchor.localName === "tblStyle" && attribute(row, "styleId")?.toUpperCase() === id2
     );
-    if (root) return Object.freeze({ rows: elementRows, root });
+    if (root)
+      return (name) => tableStyleCell(elementRows, firstDirectChild(elementRows, root, name));
   }
-  return null;
+  if (id2 !== MEDIUM_STYLE_2_ACCENT_1 || !resolveScheme("accent1")) return null;
+  return mediumStyle2Accent1(reference.anchor);
 }
-function resolveTableCellStyle(graph, style, styleId, styleOptions, cell, row, column, rowCount, columnCount, tableAnchor) {
-  const resolveScheme = schemeColorResolver(graph, graph.officeDocumentPart);
-  if (!style) {
+function resolveTableCellStyle(resolveScheme, region, styleId, styleOptions, cell, row, column, rowCount, columnCount, tableAnchor) {
+  if (!region) {
     if (styleId !== null) return cell;
     const implicitBorder = implicitOfficeTableBorder(tableAnchor, resolveScheme);
     const line2 = (authored) => authored.fill.kind === "absent" ? implicitBorder : authored;
@@ -9106,17 +9174,13 @@ function resolveTableCellStyle(graph, style, styleId, styleOptions, cell, row, c
       }
     });
   }
-  const region = (name) => tableStyleCell(style.rows, firstDirectChild(style.rows, style.root, name));
-  let resolved = deepFreeze({
-    fill: emptyFill(),
-    borders: { left: emptyLine(), top: emptyLine(), right: emptyLine(), bottom: emptyLine() },
-    textProperties: emptyTextRunProperties()
-  });
-  resolved = overlayTableStyleCell(resolved, region("wholeTbl"));
-  if (styleOptions.bandRow)
-    resolved = overlayTableStyleCell(resolved, region(row % 2 === 0 ? "band1H" : "band2H"));
-  if (styleOptions.bandColumn)
-    resolved = overlayTableStyleCell(resolved, region(column % 2 === 0 ? "band1V" : "band2V"));
+  let resolved = overlayTableStyleCell(EMPTY_TABLE_STYLE, region("wholeTbl"));
+  const bodyRow = row - Number(styleOptions.firstRow);
+  const bodyColumn = column - Number(styleOptions.firstColumn);
+  if (styleOptions.bandRow && bodyRow >= 0 && !(styleOptions.lastRow && row === rowCount - 1))
+    resolved = overlayTableStyleCell(resolved, region(bodyRow % 2 === 0 ? "band1H" : "band2H"));
+  if (styleOptions.bandColumn && bodyColumn >= 0 && !(styleOptions.lastColumn && column === columnCount - 1))
+    resolved = overlayTableStyleCell(resolved, region(bodyColumn % 2 === 0 ? "band1V" : "band2V"));
   if (styleOptions.firstRow && row === 0)
     resolved = overlayTableStyleCell(resolved, region("firstRow"));
   if (styleOptions.lastRow && row === rowCount - 1)
@@ -11106,8 +11170,8 @@ function resolveShapeForLayoutV1(document, slide, shape2) {
   return Object.freeze({ ...shape2, authoredTransform: authoredTransform2 });
 }
 function resolveSlideForLayoutV1(document, slide) {
-  const layout = slide.layoutId ? document.layouts.get(slide.layoutId) : void 0;
-  const master = layout?.masterId ? document.masters.get(layout.masterId) : void 0;
+  const layout = slide.showMasterShapes !== false && slide.layoutId ? document.layouts.get(slide.layoutId) : void 0;
+  const master = layout?.masterId && layout.showMasterShapes !== false ? document.masters.get(layout.masterId) : void 0;
   const inheritedShapes = [
     ...master?.shapes.filter((shape2) => shape2.placeholderRef === null) ?? [],
     ...layout?.shapes.filter((shape2) => shape2.placeholderRef === null) ?? []
@@ -17123,8 +17187,28 @@ var HarfBuzzTextShaperV1 = class {
   }
 };
 
+// src/layout/text/harfbuzz-cmap.js
+var HARFBUZZ_VERSION = "14.3.0";
+function assertHarfBuzzVersion(version2) {
+  if (version2 !== HARFBUZZ_VERSION) {
+    throw new TypeError("bundled HarfBuzz version does not match the audited runtime lock");
+  }
+}
+function collectUnicodeRanges(face) {
+  const ranges = [];
+  for (const codePoint of face.collectUnicodes()) {
+    const previous = ranges.at(-1);
+    if (previous && codePoint === previous[1] + 1) {
+      ranges[ranges.length - 1] = Object.freeze([previous[0], codePoint]);
+    } else {
+      ranges.push(Object.freeze([codePoint, codePoint]));
+    }
+  }
+  return Object.freeze(ranges);
+}
+
 // src/layout/text/harfbuzzjs-engine.ts
-var HARFBUZZJS_BUILD_ID_V1 = "harfbuzzjs:1.6.0+harfbuzz:14.3.0@af42e4d6e3f54fb9b85cc9692d4e1bd6e4e91ed3";
+var HARFBUZZJS_BUILD_ID_V1 = `harfbuzzjs:1.6.0+harfbuzz:${HARFBUZZ_VERSION}@af42e4d6e3f54fb9b85cc9692d4e1bd6e4e91ed3`;
 var HARFBUZZJS_WASM_SHA256_V1 = "sha256:66f25d50cdf9942366498d0504d13096d567946cb1f6b5af6cdd87f392be99da";
 var SYNTHETIC_ITALIC_SHEAR = 0.25;
 function frozenColor(color2) {
@@ -17166,9 +17250,7 @@ function direction(hb, value2) {
 }
 async function createHarfBuzzJsEngineV1() {
   const hb = await init_dist().then(() => dist_exports);
-  if (hb.versionString() !== "14.3.0") {
-    throw new TypeError("bundled HarfBuzz version does not match the audited runtime lock");
-  }
+  assertHarfBuzzVersion(hb.versionString());
   const fontFaces = /* @__PURE__ */ new WeakMap();
   const fontFaceFor = (fontBytes) => {
     const existing = fontFaces.get(fontBytes);
@@ -17255,17 +17337,7 @@ async function createHarfBuzzJsEngineV1() {
     }),
     collectUnicodeRanges(fontBytes) {
       const { face } = fontFor(fontBytes);
-      const codePoints = face.collectUnicodes();
-      const ranges = [];
-      for (const codePoint of codePoints) {
-        const previous = ranges.at(-1);
-        if (previous && codePoint === previous[1] + 1) {
-          ranges[ranges.length - 1] = Object.freeze([previous[0], codePoint]);
-        } else {
-          ranges.push(Object.freeze([codePoint, codePoint]));
-        }
-      }
-      return Object.freeze(ranges);
+      return collectUnicodeRanges(face);
     },
     glyphOutline(fontBytes, glyphId, fontWeight = 400, syntheticItalic = false) {
       if (!Number.isSafeInteger(glyphId) || glyphId < 0) throw new TypeError("glyph id is invalid");
@@ -19531,7 +19603,10 @@ async function createDocumentFontRuntimeV1(document, base, readResource) {
           }
           if (!bytes) {
             reason = "embedded-font-budget";
-            decodedByResource.set(face.resourceId, new EmbeddedFontDecodeErrorV1("embedded-font-budget"));
+            decodedByResource.set(
+              face.resourceId,
+              new EmbeddedFontDecodeErrorV1("embedded-font-budget")
+            );
           } else {
             try {
               const fontId = `embedded-${sha2564.slice(7)}-${stableHashTextV1(`${family.family}:${face.style}`).slice(0, 16)}`;
@@ -19551,7 +19626,8 @@ async function createDocumentFontRuntimeV1(document, base, readResource) {
                 // redistributed member of the audited bundled font pack.
                 license: { spdx: "LicenseRef-Document-Embedded", noticePath: null }
               };
-              if (candidate.unicodeRanges.length === 0) throw new TypeError("empty embedded font cmap");
+              if (candidate.unicodeRanges.length === 0)
+                throw new TypeError("empty embedded font cmap");
               const validated = createFontEnvironmentV1({
                 version: "embedded-font-validation-v1",
                 auditStatus: "approved",
@@ -19566,11 +19642,14 @@ async function createDocumentFontRuntimeV1(document, base, readResource) {
           }
         }
       }
-      if (reason) diagnostics2.push(createPptDiagnosticV1({
-        code: SUBSTITUTED,
-        sourceAnchors: [face.sourceAnchor],
-        detail: { family: family.family, face: face.style, reason }
-      }));
+      if (reason)
+        diagnostics2.push(
+          createPptDiagnosticV1({
+            code: SUBSTITUTED,
+            sourceAnchors: [face.sourceAnchor],
+            detail: { family: family.family, face: face.style, reason }
+          })
+        );
     }
   }
   decodedByResource.clear();
@@ -19587,6 +19666,13 @@ async function createDocumentFontRuntimeV1(document, base, readResource) {
       fallbackPolicy: base.environment.fallbackPolicy
     }),
     textShaper: new HarfBuzzTextShaperV1(engine.engine, engine.lock),
+    async ensureFontLoaded(fontId, layoutStartedAt) {
+      assertOpen();
+      const embedded = bytesById.get(fontId);
+      if (embedded) return embedded;
+      if (base.ensureFontLoaded) return base.ensureFontLoaded(fontId, layoutStartedAt);
+      return base.fontBytes(fontId);
+    },
     fontBytes(fontId) {
       assertOpen();
       return bytesById.get(fontId) ?? base.fontBytes(fontId);
@@ -19602,26 +19688,14 @@ async function createDocumentFontRuntimeV1(document, base, readResource) {
       return bytes ? engine.glyphPaint(bytes, glyphId, weight, italic) : base.glyphPaint(fontId, glyphId, weight, italic);
     }
   });
-  return Object.freeze({ runtime, diagnostics: Object.freeze(diagnostics2), dispose() {
-    disposed = true;
-    bytesById.clear();
-  } });
-}
-
-// src/recovery/recovery-policy.ts
-function isPptxRecoveryForbiddenV1(error) {
-  if (error && typeof error === "object" && "code" in error && [
-    "cancelled",
-    "source_mutated",
-    "resource_limit_exceeded",
-    "source_too_large",
-    "component_verification_failed"
-  ].includes(String(error.code)))
-    return true;
-  if (!(error instanceof Error)) return false;
-  return error.name === "AbortError" || error.name === "RuntimeError" || /cancelled|canceled|source_mutated|source.*integrity|bytes do not match SourceGraph|resource_limit_exceeded|resource limit|exceeds.*budget|deadline.*exceeded|glyph outline provider is required|session.*(invalid|disposed)|Web Crypto SHA-256 is unavailable/iu.test(
-    error.message
-  );
+  return Object.freeze({
+    runtime,
+    diagnostics: Object.freeze(diagnostics2),
+    dispose() {
+      disposed = true;
+      bytesById.clear();
+    }
+  });
 }
 
 // src/layout/geometry/vendor/pptx-renderer-v1.2.4/shapeArc.ts
@@ -29314,7 +29388,11 @@ function powerPointTextAdvance(units, unitsPerEm, style) {
   const numerator = BigInt(units) * BigInt(style.authoredFontSizeEmu) * 8n;
   const denominator = BigInt(unitsPerEm) * BigInt(EMU_PER_POINT);
   const masterUnits = (numerator * 2n + denominator) / (denominator * 2n);
-  return mulDiv2(Number(masterUnits), EMU_PER_POINT * style.fontSizeEmu, 8 * style.authoredFontSizeEmu);
+  return mulDiv2(
+    Number(masterUnits),
+    EMU_PER_POINT * style.fontSizeEmu,
+    8 * style.authoredFontSizeEmu
+  );
 }
 function scriptFor(codePoint) {
   if (codePoint >= 1424 && codePoint <= 1535) return "Hebr";
@@ -29405,12 +29483,18 @@ function runStyle(properties, localMetricScale) {
   const authoredFontSizeEmu = mulDiv2(fontSize100, EMU_PER_POINT, 100);
   const characterSpacing100 = properties?.characterSpacing100 ?? 0;
   if (!Number.isSafeInteger(characterSpacing100) || Math.abs(characterSpacing100) > 4e5) {
-    throw new TextLayoutErrorV1("layout.text-character-spacing-invalid", "text character spacing is invalid");
+    throw new TextLayoutErrorV1(
+      "layout.text-character-spacing-invalid",
+      "text character spacing is invalid"
+    );
   }
   const localFontSizeEmu = fixedApply(authoredFontSizeEmu, localMetricScale);
   const kerningMinSize100 = properties?.kerningMinSize100;
   if (kerningMinSize100 != null && (!Number.isSafeInteger(kerningMinSize100) || kerningMinSize100 < 0 || kerningMinSize100 > 4e5)) {
-    throw new TextLayoutErrorV1("layout.text-kerning-invalid", "text kerning minimum size is invalid");
+    throw new TextLayoutErrorV1(
+      "layout.text-kerning-invalid",
+      "text kerning minimum size is invalid"
+    );
   }
   const baseline1000 = properties?.baseline1000 ?? 0;
   return Object.freeze({
@@ -29418,7 +29502,10 @@ function runStyle(properties, localMetricScale) {
     // MS-OI29500 2.1.1399: Office defaults to no kerning after style inheritance.
     // The threshold applies to authored point size, before group/viewport scaling.
     kerning: kerningMinSize100 != null && fontSize100 >= kerningMinSize100,
-    characterSpacingEmu: fixedApply(mulDiv2(characterSpacing100, EMU_PER_POINT, 100), localMetricScale),
+    characterSpacingEmu: fixedApply(
+      mulDiv2(characterSpacing100, EMU_PER_POINT, 100),
+      localMetricScale
+    ),
     fontSizeEmu: Math.abs(baseline1000) >= 2e4 ? mulDiv2(localFontSizeEmu, 65, 100) : localFontSizeEmu,
     baselineOffsetEmu: mulDiv2(localFontSizeEmu, baseline1000, 1e5),
     requestedFamilies: Object.freeze(properties?.fontFamily ? [properties.fontFamily] : []),
@@ -29433,8 +29520,29 @@ function runStyle(properties, localMetricScale) {
     ...properties?.stroke ? { stroke: properties.stroke } : {}
   });
 }
-function preparedFontMetrics(fontSizeEmu, unitsPerEm, metrics) {
+function isYaHei(family) {
+  const name = family?.toLowerCase();
+  return name === "\u5FAE\u8F6F\u96C5\u9ED1" || name === "microsoft yahei" || name === "microsoft yahei ui";
+}
+function isYaHeiCompanion(face, requestedFamily) {
+  const requested = requestedFamily?.toLowerCase();
+  if (!requested || face.family.toLowerCase() === requested) return false;
+  return face.family === "Carlito" || face.family === "Arimo" || !face.aliases.some((alias) => alias.toLowerCase() === requested);
+}
+function preparedFontMetrics(style, { unitsPerEm, fontMetrics: metrics }, face, requestedFamily, direction3) {
+  const { fontSizeEmu } = style;
+  const bundledHorizontal = direction3 === "ltr" && face.source.kind === "bundled";
+  if (bundledHorizontal && face.fontId === "noto-sans-sc-variable" && isYaHei(requestedFamily)) {
+    return Object.freeze({
+      yaHeiRole: "base",
+      ascenderEmu: mulDiv2(fontSizeEmu, 95, 100),
+      descenderEmu: mulDiv2(fontSizeEmu, 25, 100),
+      lineGapEmu: 0
+    });
+  }
+  const companion = bundledHorizontal && (isYaHei(style.scriptFamilies?.eastAsian) || isYaHei(requestedFamily)) && isYaHeiCompanion(face, requestedFamily);
   return Object.freeze({
+    yaHeiRole: companion ? "fallback" : null,
     ascenderEmu: mulDiv2(metrics.ascender, fontSizeEmu, unitsPerEm),
     descenderEmu: mulDiv2(Math.abs(metrics.descender), fontSizeEmu, unitsPerEm),
     lineGapEmu: mulDiv2(metrics.lineGap, fontSizeEmu, unitsPerEm)
@@ -29455,10 +29563,16 @@ function powerPointEmojiAdvanceUnits(fontId, text3, unitsPerEm, shapedAdvanceUni
 }
 async function shapeText(text3, globalStart, paragraphIndex, style, writingMode, runtime, hyperlinkRelationshipId = null) {
   const output = [];
-  for (const segment of segments(text3, writingMode).flatMap(
+  const resolvedSegments = segments(text3, writingMode).flatMap(
     (value2) => resolveTextSegmentFonts(value2, style, runtime)
-  )) {
+  );
+  if (runtime.ensureFontLoaded && resolvedSegments.length > 0) {
+    const uniqueFontIds = [...new Set(resolvedSegments.map((seg) => seg.resolution.face.fontId))];
+    await Promise.all(uniqueFontIds.map((id2) => runtime.ensureFontLoaded(id2)));
+  }
+  for (const segment of resolvedSegments) {
     const { families, resolution } = segment;
+    const fontBytes = runtime.ensureFontLoaded ? await runtime.ensureFontLoaded(resolution.face.fontId) : runtime.fontBytes(resolution.face.fontId);
     const shaped = await runtime.textShaper.shape({
       text: segment.text,
       direction: segment.direction,
@@ -29472,17 +29586,30 @@ async function shapeText(text3, globalStart, paragraphIndex, style, writingMode,
       ]),
       weight: resolution.weight,
       font: resolution.face,
-      fontBytes: runtime.fontBytes(resolution.face.fontId)
+      fontBytes
     });
     const fontMetrics = preparedFontMetrics(
-      style.fontSizeEmu,
-      shaped.unitsPerEm,
-      shaped.fontMetrics
+      style,
+      shaped,
+      resolution.face,
+      families[0],
+      segment.direction
     );
     const strikethrough = style.strike && style.strike !== "noStrike" ? Object.freeze({
       style: style.strike,
-      positionEmu: mulDiv2(shaped.fontMetrics.strikeoutPosition ?? Math.round(shaped.unitsPerEm * 0.3), style.fontSizeEmu, shaped.unitsPerEm),
-      thicknessEmu: Math.max(1, mulDiv2(shaped.fontMetrics.strikeoutSize ?? Math.round(shaped.unitsPerEm * 0.05), style.fontSizeEmu, shaped.unitsPerEm))
+      positionEmu: mulDiv2(
+        shaped.fontMetrics.strikeoutPosition ?? Math.round(shaped.unitsPerEm * 0.3),
+        style.fontSizeEmu,
+        shaped.unitsPerEm
+      ),
+      thicknessEmu: Math.max(
+        1,
+        mulDiv2(
+          shaped.fontMetrics.strikeoutSize ?? Math.round(shaped.unitsPerEm * 0.05),
+          style.fontSizeEmu,
+          shaped.unitsPerEm
+        )
+      )
     }) : void 0;
     const clusterValues = [...new Set(shaped.glyphs.map((glyph) => glyph.cluster))];
     for (const cluster of clusterValues) {
@@ -29539,16 +29666,21 @@ async function shapeText(text3, globalStart, paragraphIndex, style, writingMode,
   }
   return Object.freeze(output);
 }
-async function metricsForStyle(style, writingMode, runtime) {
+function resolveMetricsFontFace(style, runtime) {
   const script = "Latn";
-  const direction3 = directionFor(script, writingMode);
+  const families = requestedFamilies(style, script);
   const resolution = resolveFontFaceV1(runtime.environment, {
-    requestedFamilies: requestedFamilies(style, script),
+    requestedFamilies: families,
     style: style.style,
     weight: style.weight,
     script,
     codePoints: [32]
   });
+  return { script, families, resolution };
+}
+async function metricsForStyle(style, writingMode, runtime) {
+  const { script, families, resolution } = resolveMetricsFontFace(style, runtime);
+  const direction3 = directionFor(script, writingMode);
   if (resolution.kind === "missing") {
     throw new TextLayoutErrorV1(
       resolution.diagnosticCode,
@@ -29563,9 +29695,9 @@ async function metricsForStyle(style, writingMode, runtime) {
     features: Object.freeze([]),
     weight: resolution.weight,
     font: resolution.face,
-    fontBytes: runtime.fontBytes(resolution.face.fontId)
+    fontBytes: runtime.ensureFontLoaded ? await runtime.ensureFontLoaded(resolution.face.fontId) : runtime.fontBytes(resolution.face.fontId)
   });
-  return preparedFontMetrics(style.fontSizeEmu, shaped.unitsPerEm, shaped.fontMetrics);
+  return preparedFontMetrics(style, shaped, resolution.face, families[0], direction3);
 }
 function bulletText(paragraph, paragraphIndex) {
   if (paragraph.bullet.kind === "character") return paragraph.bullet.character;
@@ -29647,6 +29779,9 @@ function tabAdvance(paragraph, currentAdvance) {
   const size = Math.max(1, paragraph.defaultTabSize);
   return size - (currentAdvance % size || 0);
 }
+function isInlineControl(segment) {
+  return segment === "	" || segment === "\n" || segment === "\r" || segment === "\r\n";
+}
 async function prepare(body, runtime, localMetricScale, usePrimaryFontLineMetrics) {
   const clusters = [];
   let sourceOffset = 0;
@@ -29726,7 +29861,7 @@ async function prepare(body, runtime, localMetricScale, usePrimaryFontLineMetric
       for (const segment of text3.split(/(\r\n|[\r\n\t])/u)) {
         if (!segment) continue;
         const isTab = segment === "	";
-        if (isTab || segment === "\n" || segment === "\r" || segment === "\r\n") {
+        if (isInlineControl(segment)) {
           metrics ??= await metricsForStyle(style, body.writingMode, runtime);
           const advance = isTab ? tabAdvance(paragraph, paragraphAdvance) : 0;
           clusters.push(
@@ -29810,7 +29945,19 @@ async function prepare(body, runtime, localMetricScale, usePrimaryFontLineMetric
 function scaled(value2, scale) {
   return mulDiv2(value2, scale, 1e5);
 }
-function lineMetrics(clusters, scale, includeFontLineGap) {
+function lineMetricClusters(clusters) {
+  if (!clusters.some((cluster) => cluster.yaHeiRole === "fallback")) return clusters;
+  const sizes = /* @__PURE__ */ new Set();
+  for (const cluster of clusters) {
+    if (cluster.yaHeiRole === "base") sizes.add(cluster.fontSizeEmu);
+  }
+  if (sizes.size === 0) return clusters;
+  return clusters.filter(
+    (cluster) => cluster.yaHeiRole !== "fallback" || !sizes.has(cluster.fontSizeEmu)
+  );
+}
+function lineMetrics(line2, scale, includeFontLineGap) {
+  const clusters = lineMetricClusters(line2);
   const ascender = Math.max(1, ...clusters.map((cluster) => scaled(cluster.ascenderEmu, scale)));
   const descender = Math.max(0, ...clusters.map((cluster) => scaled(cluster.descenderEmu, scale)));
   const lineGap = includeFontLineGap ? Math.max(0, ...clusters.map((cluster) => scaled(cluster.lineGapEmu, scale))) : 0;
@@ -29824,10 +29971,70 @@ function lineMetrics(clusters, scale, includeFontLineGap) {
 function spacingAmount(spacing2, basis, scale, localMetricScale) {
   if (!spacing2) return 0;
   if (spacing2.kind === "percent") return mulDiv2(basis, spacing2.value1000, 1e5);
-  return scaled(
-    fixedApply(mulDiv2(spacing2.value100, EMU_PER_POINT, 100), localMetricScale),
-    scale
-  );
+  return scaled(fixedApply(mulDiv2(spacing2.value100, EMU_PER_POINT, 100), localMetricScale), scale);
+}
+function collectTextBodyFontIdsV1(body, runtime, into) {
+  if (!runtime.ensureFontLoaded) return;
+  if (body.plainText.length === 0 && body.paragraphs.every((paragraph) => paragraph.bullet.kind === "none")) {
+    return;
+  }
+  const addStyleMetrics = (style) => {
+    const { resolution } = resolveMetricsFontFace(style, runtime);
+    if (resolution.kind === "resolved") into.add(resolution.face.fontId);
+  };
+  const addText = (text3, style) => {
+    for (const seg of segments(text3, body.writingMode)) {
+      try {
+        for (const resolved of resolveTextSegmentFonts(seg, style, runtime)) {
+          into.add(resolved.resolution.face.fontId);
+        }
+      } catch {
+      }
+    }
+  };
+  for (let paragraphIndex = 0; paragraphIndex < body.paragraphs.length; paragraphIndex += 1) {
+    const paragraph = body.paragraphs[paragraphIndex];
+    let paragraphStyle;
+    try {
+      paragraphStyle = runStyle(paragraph.defaultRunProperties, FIXED_SCALE_V1);
+    } catch {
+      continue;
+    }
+    addStyleMetrics(paragraphStyle);
+    const bullet2 = bulletText(paragraph, paragraphIndex);
+    if (bullet2) {
+      try {
+        const bulletStyle = runStyle(bulletRunProperties(paragraph), FIXED_SCALE_V1);
+        addStyleMetrics(bulletStyle);
+        addText(bullet2, bulletStyle);
+      } catch {
+      }
+    }
+    for (const item of paragraph.items) {
+      const isText = item.kind === "run" || item.kind === "field";
+      const text3 = isText ? item.text : item.kind === "break" ? "\n" : "	";
+      const properties = isText ? item.properties ?? paragraph.defaultRunProperties : paragraph.defaultRunProperties;
+      let style = paragraphStyle;
+      if (isText) {
+        try {
+          style = runStyle(properties, FIXED_SCALE_V1);
+        } catch {
+          continue;
+        }
+      }
+      for (const segment of text3.split(/(\r\n|[\r\n\t])/u)) {
+        if (!segment) continue;
+        if (isInlineControl(segment)) addStyleMetrics(style);
+        else addText(segment, style);
+      }
+    }
+    if (paragraph.endRunProperties) {
+      try {
+        addStyleMetrics(runStyle(paragraph.endRunProperties, FIXED_SCALE_V1));
+      } catch {
+      }
+    }
+  }
 }
 async function layoutTextBodyV1(body, frame, runtime, options = {}) {
   const localMetricScale = options.localMetricScale ?? FIXED_SCALE_V1;
@@ -29871,7 +30078,12 @@ async function layoutTextBodyV1(body, frame, runtime, options = {}) {
       `text vertical anchor ${body.verticalAnchor} is not implemented`
     );
   }
-  const prepared = await prepare(body, runtime, localMetricScale, options.usePrimaryFontLineMetrics ?? false);
+  const prepared = await prepare(
+    body,
+    runtime,
+    localMetricScale,
+    options.usePrimaryFontLineMetrics ?? false
+  );
   const breakAt = (scale) => {
     const scaledClusters = prepared.map((cluster) => ({
       ...cluster,
@@ -29895,7 +30107,10 @@ async function layoutTextBodyV1(body, frame, runtime, options = {}) {
           const paragraphIndex = scaledClusters[start].paragraphIndex;
           const paragraph = body.paragraphs[paragraphIndex];
           const first = start === 0 || scaledClusters[start - 1].paragraphIndex !== paragraphIndex;
-          return Math.max(1, maxAdvance - Math.max(0, paragraph.marginLeft + (first ? paragraph.indent : 0)));
+          return Math.max(
+            1,
+            maxAdvance - Math.max(0, paragraph.marginLeft + (first ? paragraph.indent : 0))
+          );
         }
       }
     });
@@ -30097,12 +30312,14 @@ async function layoutTextBodyV1(body, frame, runtime, options = {}) {
     contentWidth,
     contentHeight
   );
-  const lineTop = Math.min(...lines.map(
-    (line2, index) => line2.bounds.y - (vertical ? 0 : lineSpecs[index].before)
-  ));
-  const lineBottom = Math.max(...lines.map(
-    (line2, index) => line2.bounds.y + line2.bounds.height + (vertical ? 0 : lineSpecs[index].after)
-  ));
+  const lineTop = Math.min(
+    ...lines.map((line2, index) => line2.bounds.y - (vertical ? 0 : lineSpecs[index].before))
+  );
+  const lineBottom = Math.max(
+    ...lines.map(
+      (line2, index) => line2.bounds.y + line2.bounds.height + (vertical ? 0 : lineSpecs[index].after)
+    )
+  );
   const lineHeightTotal = lineBottom - lineTop;
   const anchorOffset = vertical ? (
     // For east-Asian vertical text, body anchoring controls columns across
@@ -30212,10 +30429,9 @@ function mathAlphabet(text3, bold, italic) {
     return char;
   }).join("");
 }
-async function layoutMathEquationV1(shape2, frame, runtime) {
+function defaultEquationFill(shape2) {
   const equation = shape2.equation;
-  const baseSize = equation.properties.fontSize100 ?? 1800;
-  const defaultFill = equation.properties.fill.kind === "absent" ? {
+  return equation.properties.fill.kind === "absent" ? {
     kind: "solid",
     color: {
       kind: "srgb",
@@ -30225,40 +30441,106 @@ async function layoutMathEquationV1(shape2, frame, runtime) {
     },
     anchor: shape2.sourceAnchor
   } : equation.properties.fill;
+}
+function buildMathTextRunSpec(shape2, defaultFill, original, size, normal = false, authored) {
+  const equation = shape2.equation;
+  const fontSize100 = Math.max(100, Math.round(size));
+  const props = { ...equation.properties, ...authored };
+  const family = props.fontFamily;
+  const mathFont = !family || ["Cambria Math", "STIX Two Math"].includes(family);
+  const encode4 = (input) => normal || !mathFont ? input : mathAlphabet(input, Boolean(props.bold), props.italic !== false);
+  const value2 = encode4(original);
+  const fill2 = props.fill.kind === "absent" ? defaultFill : props.fill;
+  const properties = {
+    ...props,
+    fontFamily: mathFont ? "STIX Two Math" : family,
+    scriptFontFamilies: mathFont ? { latin: "STIX Two Math", eastAsian: null, complexScript: null } : props.scriptFontFamilies,
+    fontSize100,
+    italic: mathFont ? false : props.italic ?? !normal,
+    bold: mathFont ? false : props.bold,
+    fill: fill2
+  };
+  const template = readableTextBodyV1(value2, shape2.sourceAnchor, properties);
+  const body = {
+    ...template,
+    autofit: "none",
+    wrap: "none",
+    paragraphs: template.paragraphs.map((p) => ({
+      ...p,
+      defaultRunProperties: properties,
+      items: p.items.map((item) => item.kind === "run" ? { ...item, properties } : item)
+    }))
+  };
+  return { value: value2, properties, encode: encode4, body };
+}
+function collectMathEquationFontIdsV1(shape2, runtime, into) {
+  if (!runtime.ensureFontLoaded || !shape2.equation) return;
+  const equation = shape2.equation;
+  const baseSize = equation.properties.fontSize100 ?? 1800;
+  const defaultFill = defaultEquationFill(shape2);
+  const addText = (original, size, normal = false, authored) => {
+    if (!original) return;
+    const { body } = buildMathTextRunSpec(shape2, defaultFill, original, size, normal, authored);
+    collectTextBodyFontIdsV1(body, runtime, into);
+  };
+  const visit = (expr, size) => {
+    if (expr.kind === "text") {
+      addText(expr.text, size, expr.normal, expr.properties);
+      return;
+    }
+    if (expr.kind === "row") {
+      for (const child of expr.children) visit(child, size);
+      return;
+    }
+    if (expr.kind === "fraction") {
+      visit(expr.numerator, size);
+      visit(expr.denominator, size);
+      return;
+    }
+    if (expr.kind === "script") {
+      visit(expr.body, size);
+      if (expr.sup) visit(expr.sup, size * 0.65);
+      if (expr.sub) visit(expr.sub, size * 0.65);
+      return;
+    }
+    if (expr.kind === "radical") {
+      visit(expr.body, size);
+      addText("\u221A", size, true);
+      if (expr.degree) visit(expr.degree, size * 0.55);
+      return;
+    }
+    addText(expr.operator, size * 1.45, true);
+    visit(expr.body, size);
+    if (expr.sub) visit(expr.sub, size * 0.65);
+    if (expr.sup) visit(expr.sup, size * 0.65);
+  };
+  visit(equation.expression, baseSize);
+  const bullet2 = equation.textBody?.paragraphs[0]?.bullet;
+  if (bullet2 && bullet2.kind !== "none") {
+    addText(bullet2.kind === "character" ? bullet2.character : `${bullet2.startAt}.`, baseSize, true);
+  }
+}
+async function layoutMathEquationV1(shape2, frame, runtime) {
+  const equation = shape2.equation;
+  const baseSize = equation.properties.fontSize100 ?? 1800;
+  const defaultFill = defaultEquationFill(shape2);
   const cache = /* @__PURE__ */ new Map();
   const text3 = (original, size, normal = false, authored, hasLeftOperand = false) => {
-    const fontSize100 = Math.max(100, Math.round(size));
-    const props = { ...equation.properties, ...authored };
-    const family = props.fontFamily;
-    const mathFont = !family || ["Cambria Math", "STIX Two Math"].includes(family);
-    const encode4 = (value3) => normal || !mathFont ? value3 : mathAlphabet(value3, Boolean(props.bold), props.italic !== false);
-    const value2 = encode4(original);
-    const fill2 = props.fill.kind === "absent" ? defaultFill : props.fill;
-    const properties = {
-      ...props,
-      fontFamily: mathFont ? "STIX Two Math" : family,
-      scriptFontFamilies: mathFont ? { latin: "STIX Two Math", eastAsian: null, complexScript: null } : props.scriptFontFamilies,
-      fontSize100,
-      italic: mathFont ? false : props.italic ?? !normal,
-      bold: mathFont ? false : props.bold,
-      fill: fill2
-    };
+    const { value: value2, properties, encode: encode4, body } = buildMathTextRunSpec(
+      shape2,
+      defaultFill,
+      original,
+      size,
+      normal,
+      authored
+    );
     const key3 = JSON.stringify([value2, original, properties, normal, hasLeftOperand]);
     const previous = cache.get(key3);
     if (previous) return previous;
     const result = (async () => {
       if (!original) return empty();
-      const template = readableTextBodyV1(value2, shape2.sourceAnchor, properties);
-      const body = {
-        ...template,
-        paragraphs: template.paragraphs.map((p) => ({
-          ...p,
-          defaultRunProperties: properties,
-          items: p.items.map((item) => item.kind === "run" ? { ...item, properties } : item)
-        }))
-      };
       const laidOut = await layoutTextBodyV1(
-        { ...body, autofit: "none", wrap: "none" },
+        body,
         emuRect(0, 0, 1e8, 1e8),
         runtime
       );
@@ -30740,6 +31022,90 @@ function chartRotatedTextBounds(bounds, rotation60000) {
     bounds.width
   );
 }
+function chartAxisLabelBody(shape2, axis, value2, alignment = "l") {
+  return chartTextBody(
+    shape2,
+    value2,
+    axis.labelFontSize100,
+    false,
+    false,
+    alignment,
+    axis.labelTextFill,
+    axis.labelTextFont
+  );
+}
+function chartAxisTitleBody(shape2, axis, title) {
+  return chartTextBody(
+    shape2,
+    title,
+    axis.titleFontSize100,
+    false,
+    false,
+    "ctr",
+    axis.titleTextFill,
+    axis.titleTextFont
+  );
+}
+function* chartLegendText(shape2, legend) {
+  for (const entry of legend?.entries ?? []) {
+    yield {
+      entry,
+      body: chartTextBody(
+        shape2,
+        entry.label,
+        shape2.legendFontSize100,
+        false,
+        false,
+        "l",
+        shape2.legendTextFill,
+        shape2.legendTextFont
+      )
+    };
+  }
+}
+function* chartDataLabelText(shape2, chart) {
+  for (const label of chart.dataLabels) {
+    const fontSize100 = label.fontSize100 ?? shape2.defaultFontSize100;
+    const textBody2 = (text3, wrap2 = false) => chartTextBody(shape2, text3, fontSize100, false, wrap2, "ctr", label.textFill, label.textFont);
+    yield {
+      label,
+      fontSize100,
+      body: textBody2(label.text, label.wrap ?? true),
+      fields: label.wrap ? label.fieldTexts : void 0,
+      fieldBody: textBody2
+    };
+  }
+}
+function* chartLabelText(shape2, chart) {
+  for (const label of chart.labels) {
+    yield {
+      label,
+      body: chartTextBody(
+        shape2,
+        label.text,
+        label.fontSize100 ?? shape2.defaultFontSize100,
+        false,
+        false,
+        label.alignment ?? "ctr",
+        label.textFill,
+        label.textFont
+      )
+    };
+  }
+}
+function chartTitleBody(shape2, chart) {
+  if (!chart.titleBounds || !chart.titleText) return void 0;
+  return chartTextBody(
+    shape2,
+    chart.titleText,
+    shape2.defaultFontSize100,
+    true,
+    false,
+    "ctr",
+    shape2.titleTextFill,
+    shape2.titleTextFont
+  );
+}
 async function resolveChartText(shape2, provisionalChart, runtime, context) {
   const chart = await resolveChartGeometry(shape2, provisionalChart, runtime, context);
   const axes2 = [];
@@ -30751,16 +31117,7 @@ async function resolveChartText(shape2, provisionalChart, runtime, context) {
           ...tick,
           ...axis.tickLabelPosition === "none" || tick.labelHidden ? {} : {
             textLayout: await layoutTextWithContext(
-              chartTextBody(
-                shape2,
-                tick.value,
-                axis.labelFontSize100,
-                false,
-                false,
-                tick.labelAlignment ?? "ctr",
-                axis.labelTextFill,
-                axis.labelTextFont
-              ),
+              chartAxisLabelBody(shape2, axis, tick.value, tick.labelAlignment ?? "ctr"),
               tick.labelBounds,
               runtime,
               context
@@ -30770,16 +31127,7 @@ async function resolveChartText(shape2, provisionalChart, runtime, context) {
       );
     }
     const titleTextLayout2 = axis.titleBounds && axis.titleText ? await layoutTextWithContext(
-      chartTextBody(
-        shape2,
-        axis.titleText,
-        axis.titleFontSize100,
-        false,
-        false,
-        "ctr",
-        axis.titleTextFill,
-        axis.titleTextFont
-      ),
+      chartAxisTitleBody(shape2, axis, axis.titleText),
       chartRotatedTextBounds(axis.titleBounds, axis.titleRotation60000),
       runtime,
       context
@@ -30796,26 +31144,13 @@ async function resolveChartText(shape2, provisionalChart, runtime, context) {
   if (legend) {
     const horizontalLegend = shape2.legendPosition === "top" || shape2.legendPosition === "bottom";
     const entries = [];
-    for (const entry of legend.entries) {
+    for (const { entry, body } of chartLegendText(shape2, legend)) {
       entries.push(
         Object.freeze({
           ...entry,
-          textLayout: await layoutTextWithContext(
-            chartTextBody(
-              shape2,
-              entry.label,
-              shape2.legendFontSize100,
-              false,
-              false,
-              "l",
-              shape2.legendTextFill,
-              shape2.legendTextFont
-            ),
-            entry.labelBounds,
-            runtime,
-            context,
-            { usePrimaryFontLineMetrics: horizontalLegend }
-          )
+          textLayout: await layoutTextWithContext(body, entry.labelBounds, runtime, context, {
+            usePrimaryFontLineMetrics: horizontalLegend
+          })
         })
       );
     }
@@ -30823,41 +31158,16 @@ async function resolveChartText(shape2, provisionalChart, runtime, context) {
   }
   const dataLabels = [];
   const fieldWidths = /* @__PURE__ */ new Map();
-  for (const label of chart.dataLabels) {
-    const body = chartTextBody(
-      shape2,
-      label.text,
-      label.fontSize100 ?? shape2.defaultFontSize100,
-      false,
-      label.wrap ?? true,
-      "ctr",
-      label.textFill,
-      label.textFont
-    );
+  for (const { label, body, fields, fieldBody, fontSize100 } of chartDataLabelText(shape2, chart)) {
     let bounds = label.bounds;
     let legendKeyBounds = label.legendKeyBounds;
-    if (label.wrap && label.fieldTexts) {
+    if (fields) {
       let fieldWidth = 0;
-      for (const field of label.fieldTexts) {
-        const fontSize100 = label.fontSize100 ?? shape2.defaultFontSize100;
+      for (const field of fields) {
         const key3 = JSON.stringify([field, fontSize100, label.textFont]);
         let width2 = fieldWidths.get(key3);
         if (width2 === void 0) {
-          const measured = await layoutTextWithContext(
-            chartTextBody(
-              shape2,
-              field,
-              fontSize100,
-              false,
-              false,
-              "ctr",
-              label.textFill,
-              label.textFont
-            ),
-            bounds,
-            runtime,
-            context
-          );
+          const measured = await layoutTextWithContext(fieldBody(field), bounds, runtime, context);
           width2 = Math.max(0, ...measured.lines.map((line2) => line2.bounds.width));
           fieldWidths.set(key3, width2);
         }
@@ -30923,7 +31233,7 @@ async function resolveChartText(shape2, provisionalChart, runtime, context) {
       const first = textLayout.lines[0];
       const inverseScaleY = fixedRatio(FIXED_SCALE_V1, context.frameScaleY);
       const baseline = fixedApply(first.baseline, inverseScaleY);
-      const fontEm = (label.fontSize100 ?? shape2.defaultFontSize100) * 127;
+      const fontEm = fontSize100 * 127;
       legendKeyBounds = emuRect(
         legendKeyBounds.x,
         baseline - Math.trunc(fontEm / 3) - Math.trunc(legendKeyBounds.height / 2),
@@ -30947,43 +31257,16 @@ async function resolveChartText(shape2, provisionalChart, runtime, context) {
     );
   }
   const labels2 = [];
-  for (const label of chart.labels) {
+  for (const { label, body } of chartLabelText(shape2, chart)) {
     labels2.push(
       Object.freeze({
         ...label,
-        textLayout: await layoutTextWithContext(
-          chartTextBody(
-            shape2,
-            label.text,
-            label.fontSize100 ?? shape2.defaultFontSize100,
-            false,
-            false,
-            label.alignment ?? "ctr",
-            label.textFill,
-            label.textFont
-          ),
-          label.bounds,
-          runtime,
-          context
-        )
+        textLayout: await layoutTextWithContext(body, label.bounds, runtime, context)
       })
     );
   }
-  const titleTextLayout = chart.titleBounds && chart.titleText ? await layoutTextWithContext(
-    chartTextBody(
-      shape2,
-      chart.titleText,
-      shape2.defaultFontSize100,
-      true,
-      false,
-      "ctr",
-      shape2.titleTextFill,
-      shape2.titleTextFont
-    ),
-    chart.titleBounds,
-    runtime,
-    context
-  ) : void 0;
+  const title = chartTitleBody(shape2, chart);
+  const titleTextLayout = title && chart.titleBounds ? await layoutTextWithContext(title, chart.titleBounds, runtime, context) : void 0;
   return Object.freeze({
     ...chart,
     axes: Object.freeze(axes2),
@@ -30993,11 +31276,11 @@ async function resolveChartText(shape2, provisionalChart, runtime, context) {
     ...titleTextLayout ? { titleTextLayout } : {}
   });
 }
-async function measureChartDateAxisLabelWidth(shape2, chart, runtime, context) {
+function* chartDateAxisLabels(shape2) {
   const axis = shape2.axes.find(
     (candidate) => candidate.axisKind === "dateAx" && !candidate.deleted && (candidate.position === "bottom" || candidate.position === "top")
   );
-  if (!axis || axis.majorUnit !== null || shape2.chartFamily === "radar") return void 0;
+  if (!axis || axis.majorUnit !== null || shape2.chartFamily === "radar") return;
   const values = [
     axis.minimum,
     axis.maximum,
@@ -31006,23 +31289,12 @@ async function measureChartDateAxisLabelWidth(shape2, chart, runtime, context) {
   const samples = new Set(
     values.filter((value2) => value2 !== null).map((value2) => formatExcelSerialDate(value2, axis.numberFormatCode))
   );
+  for (const sample of samples) yield chartAxisLabelBody(shape2, axis, sample);
+}
+async function measureChartDateAxisLabelWidth(shape2, chart, runtime, context) {
   let width = 0;
-  for (const sample of samples) {
-    const text3 = await layoutTextWithContext(
-      chartTextBody(
-        shape2,
-        sample,
-        axis.labelFontSize100,
-        false,
-        false,
-        "l",
-        axis.labelTextFill,
-        axis.labelTextFont
-      ),
-      chart.frame,
-      runtime,
-      context
-    );
+  for (const body of chartDateAxisLabels(shape2)) {
+    const text3 = await layoutTextWithContext(body, chart.frame, runtime, context);
     width = Math.max(width, ...text3.lines.map((line2) => line2.bounds.width));
   }
   return width > 0 ? width : void 0;
@@ -31062,16 +31334,7 @@ async function resolveChartGeometry(shape2, chart, runtime, context) {
     }
     if (horizontal && axis.titleText && !axis.titleRotation60000) {
       const title = await layoutTextWithContext(
-        chartTextBody(
-          shape2,
-          axis.titleText,
-          axis.titleFontSize100,
-          false,
-          false,
-          "ctr",
-          axis.titleTextFill,
-          axis.titleTextFont
-        ),
+        chartAxisTitleBody(shape2, axis, axis.titleText),
         chart.frame,
         runtime,
         context
@@ -31080,16 +31343,7 @@ async function resolveChartGeometry(shape2, chart, runtime, context) {
     }
     if (verticalValue && axis.titleText && Math.abs(axis.titleRotation60000 ?? 0) === 54e5 && shape2.plots.every((plot) => plot.chartFamily === "bar" && plot.barDirection === "col")) {
       const title = await layoutTextWithContext(
-        chartTextBody(
-          shape2,
-          axis.titleText,
-          axis.titleFontSize100,
-          false,
-          false,
-          "ctr",
-          axis.titleTextFill,
-          axis.titleTextFont
-        ),
+        chartAxisTitleBody(shape2, axis, axis.titleText),
         chart.frame,
         runtime,
         context
@@ -31115,16 +31369,7 @@ async function resolveChartGeometry(shape2, chart, runtime, context) {
     const gapFrameScale = verticalValue ? context.frameScaleX : context.frameScaleY;
     for (const tick of laidOutAxis?.ticks ?? []) {
       const text3 = await layoutTextWithContext(
-        chartTextBody(
-          shape2,
-          tick.value,
-          axis.labelFontSize100,
-          false,
-          false,
-          "l",
-          axis.labelTextFill,
-          axis.labelTextFont
-        ),
+        chartAxisLabelBody(shape2, axis, tick.value),
         chart.frame,
         runtime,
         context
@@ -31153,45 +31398,18 @@ async function resolveChartGeometry(shape2, chart, runtime, context) {
   let horizontalLegendLineHeightEmu = 0;
   const horizontalLegendLabelWidthsEmu = [];
   if (legend && !verticalLegend)
-    for (const entry of legend.entries) {
-      const text3 = await layoutTextWithContext(
-        chartTextBody(
-          shape2,
-          entry.label,
-          shape2.legendFontSize100,
-          false,
-          false,
-          "l",
-          shape2.legendTextFill,
-          shape2.legendTextFont
-        ),
-        chart.frame,
-        runtime,
-        context,
-        { usePrimaryFontLineMetrics: true }
-      );
+    for (const { body } of chartLegendText(shape2, legend)) {
+      const text3 = await layoutTextWithContext(body, chart.frame, runtime, context, {
+        usePrimaryFontLineMetrics: true
+      });
       horizontalLegendLineHeightEmu = Math.max(horizontalLegendLineHeightEmu, textHeight(text3));
       horizontalLegendLabelWidthsEmu.push(
         fixedApply(Math.max(0, ...text3.lines.map((line2) => line2.bounds.width)), inverseScaleX) + 1
       );
     }
   let minimumWidth = verticalLegend?.bounds.width ?? 0;
-  for (const entry of verticalLegend?.entries ?? []) {
-    const text3 = await layoutTextWithContext(
-      chartTextBody(
-        shape2,
-        entry.label,
-        shape2.legendFontSize100,
-        false,
-        false,
-        "l",
-        shape2.legendTextFill,
-        shape2.legendTextFont
-      ),
-      entry.labelBounds,
-      runtime,
-      context
-    );
+  for (const { entry, body } of chartLegendText(shape2, verticalLegend)) {
+    const text3 = await layoutTextWithContext(body, entry.labelBounds, runtime, context);
     const textWidth = Math.max(0, ...text3.lines.map((line2) => line2.bounds.width));
     if (textWidth <= entry.labelBounds.width) continue;
     const markerSize = Math.max(
@@ -31833,7 +32051,59 @@ function diagnosticsByNode(diagnostics2) {
   }
   return values;
 }
+function collectSlideNodeFontIds(node2, shapes, runtime, into) {
+  if (node2.kind === "group") {
+    for (const child of node2.children) {
+      collectSlideNodeFontIds(child, shapes, runtime, into);
+    }
+    return;
+  }
+  const shape2 = shapes.get(node2.sourceNodeId);
+  if (!shape2) return;
+  if (shape2.kind === "textShape") {
+    collectTextBodyFontIdsV1(shape2.textBody, runtime, into);
+    return;
+  }
+  if (shape2.kind === "table") {
+    for (const row of shape2.rows) {
+      for (const cell of row.cells) {
+        if (cell.horizontalMerge || cell.verticalMerge) continue;
+        if (cell.textBody) collectTextBodyFontIdsV1(cell.textBody, runtime, into);
+      }
+    }
+    return;
+  }
+  if (shape2.kind === "chart") {
+    try {
+      const chart = layoutChartV1(shape2, localFrame(shape2), {
+        numberFormatLocale: runtime.numberFormatLocale
+      });
+      const collect = (body) => collectTextBodyFontIdsV1(body, runtime, into);
+      const title = chartTitleBody(shape2, chart);
+      if (title) collect(title);
+      for (const body of chartDateAxisLabels(shape2)) collect(body);
+      for (const axis of chart.axes) {
+        if (axis.titleBounds && axis.titleText)
+          collect(chartAxisTitleBody(shape2, axis, axis.titleText));
+        if (axis.tickLabelPosition === "none") continue;
+        for (const tick of axis.ticks) collect(chartAxisLabelBody(shape2, axis, tick.value));
+      }
+      for (const { body } of chartLegendText(shape2, chart.legend)) collect(body);
+      for (const { body, fields, fieldBody } of chartDataLabelText(shape2, chart)) {
+        collect(body);
+        for (const field of fields ?? []) collect(fieldBody(field));
+      }
+      for (const { body } of chartLabelText(shape2, chart)) collect(body);
+    } catch {
+    }
+    return;
+  }
+  if (shape2.kind === "formula" && shape2.equation) {
+    collectMathEquationFontIdsV1(shape2, runtime, into);
+  }
+}
 async function layoutSlideResolvedV1(document, slideId, runtime, options = {}) {
+  const layoutStartedAt = performance.now();
   const slide = document.slides.find((candidate) => candidate.nodeId === slideId);
   if (!slide) throw new TypeError("PPTX slide node does not exist");
   const layoutSlide = resolveSlideForLayoutV1(document, slide);
@@ -31844,10 +32114,35 @@ async function layoutSlideResolvedV1(document, slideId, runtime, options = {}) {
     )
   });
   const base = layoutSlideV1(layoutDocument, slideId, runtime.environment, options);
+  const shapes = shapeIndex(layoutSlide.shapes);
+  let effectiveRuntime = {
+    ...runtime,
+    recoverySlideSize: document.slideSize
+  };
+  if (runtime.ensureFontLoaded) {
+    const ensureFontLoaded = runtime.ensureFontLoaded.bind(runtime);
+    const slideFontLoads = /* @__PURE__ */ new Map();
+    const loadSlideFont = (fontId) => {
+      const existing = slideFontLoads.get(fontId);
+      if (existing) return existing;
+      const task = ensureFontLoaded(fontId, layoutStartedAt);
+      slideFontLoads.set(fontId, task);
+      return task;
+    };
+    const predictedFontIds = /* @__PURE__ */ new Set();
+    collectSlideNodeFontIds(base.root, shapes, runtime, predictedFontIds);
+    for (const fontId of predictedFontIds) {
+      void loadSlideFont(fontId).catch(() => void 0);
+    }
+    effectiveRuntime = {
+      ...effectiveRuntime,
+      ensureFontLoaded: loadSlideFont
+    };
+  }
   const resolved = await resolveNode(
     base.root,
-    shapeIndex(layoutSlide.shapes),
-    { ...runtime, recoverySlideSize: document.slideSize },
+    shapes,
+    effectiveRuntime,
     diagnosticsByNode(base.diagnostics)
   );
   const diagnostics2 = resolved.diagnostics;
@@ -33037,7 +33332,10 @@ function shapeBase(graph, part, root, options) {
   const styleElement = firstDirectChild(elementRows, root, "style");
   const fillReference = firstDirectChild(elementRows, styleElement, "fillRef");
   const lineReference = firstDirectChild(elementRows, styleElement, "lnRef");
-  const effectReference = firstDirectChild(elementRows, styleElement, "effectRef");
+  const authoredEffectList = firstDirectChild(elementRows, properties, "effectLst");
+  const authoredEffectDag = firstDirectChild(elementRows, properties, "effectDag");
+  const authoredEffects = authoredEffectList ?? authoredEffectDag;
+  const effectReference = authoredEffects ? void 0 : firstDirectChild(elementRows, styleElement, "effectRef");
   const diagnostics2 = [];
   const textWarp = root.anchor.localName === "sp" ? firstDescendant(elementRows, root, "prstTxWarp") : void 0;
   const textWarpPreset = attribute(textWarp, "prst");
@@ -33068,8 +33366,6 @@ function shapeBase(graph, part, root, options) {
     );
   }
   const unresolvedStyleReference = integerAttribute(fillReference, "idx", 0) > 0 && (!style || style.fill.kind === "absent") || integerAttribute(lineReference, "idx", 0) > 0 && (!style || style.line.fill.kind === "absent") || integerAttribute(effectReference, "idx", 0) > 0 && (!style || style.outerShadow === null) && style?.unsupportedEffect !== true;
-  const authoredEffectList = firstDirectChild(elementRows, properties, "effectLst");
-  const authoredEffectDag = firstDirectChild(elementRows, properties, "effectDag");
   const unsupportedAuthoredEffect = Boolean(
     authoredEffectDag || authoredEffectList && directChildren(elementRows, authoredEffectList).some(
       (effect) => effect.anchor.localName !== "outerShdw"
@@ -33086,14 +33382,12 @@ function shapeBase(graph, part, root, options) {
       })
     );
   }
-  if (style?.unsupportedEffect || unsupportedAuthoredEffect) {
+  if (!authoredEffects && style?.unsupportedEffect || unsupportedAuthoredEffect) {
     diagnostics2.push(
       createPptDiagnosticV1({
         code: "PPTX-S03-VISIBLE-NODE-OMITTED",
         nodeId,
-        sourceAnchors: deepFreeze(
-          effectReference ? [effectReference.anchor] : authoredEffectDag ? [authoredEffectDag.anchor] : authoredEffectList ? [authoredEffectList.anchor] : [root.anchor]
-        )
+        sourceAnchors: deepFreeze([(authoredEffects ?? effectReference ?? root).anchor])
       })
     );
   }
@@ -33109,7 +33403,7 @@ function shapeBase(graph, part, root, options) {
     name: attribute(nonVisual, "name") ?? `${root.anchor.localName} ${localIdentity}`,
     fill: authoredFill.kind === "absent" ? style?.fill ?? authoredFill : authoredFill,
     line: hasAuthoredLine ? authoredLine : style?.line ?? authoredLine,
-    outerShadow: authoredShadow ?? style?.outerShadow ?? null,
+    outerShadow: authoredEffects ? authoredShadow : style?.outerShadow ?? null,
     diagnostics: diagnostics2
   };
 }
@@ -33420,9 +33714,9 @@ function buildShapeExact(graph, part, root, options) {
     const tableProperties = firstDirectChild(elementRows, table, "tblPr");
     const tableStyleId = firstDirectChild(elementRows, tableProperties, "tableStyleId");
     const styleId = tableStyleId?.text ?? null;
-    const style = tableStyleRoot(graph, styleId);
-    const styleResolution = styleId === null ? "implicit-default" : style ? "resolved" : "missing";
     const resolveScheme = schemeColorResolver(graph, part.partUri);
+    const style = tableStyleRegions(graph, tableStyleId, resolveScheme);
+    const styleResolution = styleId === null ? "implicit-default" : style ? "resolved" : "missing";
     const styleOptions = {
       firstRow: attribute(tableProperties, "firstRow") === "1" || attribute(tableProperties, "firstRow") === "true",
       lastRow: attribute(tableProperties, "lastRow") === "1" || attribute(tableProperties, "lastRow") === "true",
@@ -33495,7 +33789,7 @@ function buildShapeExact(graph, part, root, options) {
       ...row,
       cells: row.cells.map(
         (cell, columnIndex) => resolveTableCellStyle(
-          graph,
+          resolveScheme,
           style,
           styleId,
           styleOptions,
@@ -33743,6 +34037,10 @@ function shapeChildren(elementRows, parent) {
     return branch ? shapeChildren(elementRows, branch) : [];
   });
 }
+function showsMasterShapes(part) {
+  const value2 = attribute(rows(part)[0], "showMasterSp")?.trim();
+  return value2 !== "0" && value2 !== "false";
+}
 function shapesForPart(graph, part, options) {
   const elementRows = rows(part);
   const shapeTree = elementRows.find((row) => row.anchor.localName === "spTree");
@@ -33938,6 +34236,7 @@ function buildPptDocumentV1(inputGraph, options = {}) {
         nodeId: partNodeId(graph, part.partUri, "slideLayout"),
         sourceAnchor: part.typedProjection.root,
         masterId: masterPart ? mastersByPart.get(masterPart)?.nodeId ?? null : null,
+        showMasterShapes: showsMasterShapes(part),
         background: authoredBackground(graph, part),
         shapes,
         placeholders: shapes.filter((shape2) => shape2.placeholderRef),
@@ -33990,6 +34289,7 @@ function buildPptDocumentV1(inputGraph, options = {}) {
       sourcePartUri: part.partUri,
       sourceAnchor: slideRef.anchor,
       layoutId: layoutPart ? layoutsByPart.get(layoutPart)?.nodeId ?? null : null,
+      showMasterShapes: showsMasterShapes(part),
       background: authoredBackground(graph, part),
       shapes,
       shapeTree: shapes.map((shape2) => shape2.nodeId),
@@ -43430,6 +43730,21 @@ function buildSlideSelectionModelV2(document, layout, slideIndex, graph) {
 }
 
 // src/layout/font/bundled-font-runtime.ts
+init_pptx_rendering();
+
+// ../shared/src/pptx-core-source-stream.ts
+init_pptx_rendering();
+var PPTX_CORE_RUNTIME_CSP_V1 = [
+  "default-src 'none'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "worker-src 'self'",
+  "connect-src 'self'"
+].join("; ");
+var PPTX_CORE_WEB_RUNTIME_PREFIX_V1 = "/_minimax/pptx-core";
+var PPTX_CORE_WEB_MAX_SOURCE_BYTES_V1 = 100 * 1024 * 1024;
+var PPTX_CORE_WEB_SLIDE_MAX_WAIT_MS_V1 = 12e4;
+
+// src/layout/font/bundled-font-runtime.ts
 var SHA2567 = /^sha256:[a-f0-9]{64}$/u;
 var SAFE_ASSET_PATH = /^fonts\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 var COLOR_EMOJI_FONT_ID2 = "noto-color-emoji-colrv1";
@@ -43462,7 +43777,8 @@ function normalizeColorEmojiPaint(fontId, program) {
 }
 async function digest2(bytes) {
   if (!globalThis.crypto?.subtle) throw new Error("Web Crypto SHA-256 is unavailable");
-  const hash = await globalThis.crypto.subtle.digest("SHA-256", bytes.slice().buffer);
+  const view = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
+  const hash = await globalThis.crypto.subtle.digest("SHA-256", view);
   return `sha256:${[...new Uint8Array(hash)].map((value2) => value2.toString(16).padStart(2, "0")).join("")}`;
 }
 function assertManifest(manifest) {
@@ -43475,18 +43791,47 @@ function assertManifest(manifest) {
     }
   }
 }
-async function createBundledFontRuntimeV1(manifest, readAsset) {
+async function createBundledFontRuntimeV1(manifest, readAsset, options) {
   assertManifest(manifest);
   const harfBuzz = await createHarfBuzzJsEngineV1();
+  const rowsById = /* @__PURE__ */ new Map();
   const bytesById = /* @__PURE__ */ new Map();
-  const faces = [];
-  for (const row of manifest.fonts) {
-    const bytes = (await readAsset(row.assetPath)).slice();
-    if (bytes.byteLength !== row.byteLength || await digest2(bytes) !== row.sha256) {
-      throw new TypeError(`bundled font ${row.fontId} does not match the approved audit`);
-    }
-    bytesById.set(row.fontId, bytes);
-    faces.push({
+  const inflightById = /* @__PURE__ */ new Map();
+  const loadVerifiedFont = (row, layoutStartedAt) => {
+    const cached = bytesById.get(row.fontId);
+    if (cached) return Promise.resolve(cached);
+    const existing = inflightById.get(row.fontId);
+    if (existing) return existing;
+    const task = (async () => {
+      const raw = await readAsset(row.assetPath, row.sha256, row.byteLength, layoutStartedAt);
+      const bytes = raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength ? raw : raw.slice();
+      if (bytes.byteLength !== row.byteLength || await digest2(bytes) !== row.sha256) {
+        throw new TypeError(`bundled font ${row.fontId} does not match the approved audit`);
+      }
+      bytesById.set(row.fontId, bytes);
+      inflightById.delete(row.fontId);
+      return bytes;
+    })().catch((err) => {
+      inflightById.delete(row.fontId);
+      throw new PptxFontAssetError("Required PPTX font is unavailable or failed verification", {
+        cause: err
+      });
+    });
+    inflightById.set(row.fontId, task);
+    return task;
+  };
+  const allowLazy = options?.lazy === true;
+  const eagerRows = manifest.fonts.filter(
+    (row) => !allowLazy || !Array.isArray(row.unicodeRanges) || row.unicodeRanges.length === 0
+  );
+  if (eagerRows.length > 0) {
+    await Promise.all(eagerRows.map((row) => loadVerifiedFont(row)));
+  }
+  const faces = manifest.fonts.map((row) => {
+    rowsById.set(row.fontId, row);
+    const precomputed = Array.isArray(row.unicodeRanges) && row.unicodeRanges.length > 0 ? row.unicodeRanges : null;
+    const unicodeRanges = precomputed ?? harfBuzz.collectUnicodeRanges(bytesById.get(row.fontId));
+    return {
       fontId: row.fontId,
       family: row.family,
       aliases: row.aliases,
@@ -43498,10 +43843,10 @@ async function createBundledFontRuntimeV1(manifest, readAsset) {
       byteLength: row.byteLength,
       source: { kind: "bundled", assetPath: row.assetPath },
       scripts: row.scripts,
-      unicodeRanges: harfBuzz.collectUnicodeRanges(bytes),
+      unicodeRanges,
       license: { spdx: row.licenseSpdx, noticePath: row.licenseNoticePath ?? "fonts/OFL.txt" }
-    });
-  }
+    };
+  });
   const environment = createFontEnvironmentV1({
     version: manifest.manifestVersion,
     auditStatus: manifest.auditStatus,
@@ -43515,6 +43860,13 @@ async function createBundledFontRuntimeV1(manifest, readAsset) {
   return Object.freeze({
     environment,
     textShaper: new HarfBuzzTextShaperV1(harfBuzz.engine, harfBuzz.lock),
+    async ensureFontLoaded(fontId, layoutStartedAt) {
+      const existing = bytesById.get(fontId);
+      if (existing) return existing;
+      const row = rowsById.get(fontId);
+      if (!row) throw new TypeError(`font ${fontId} is not present in the approved font pack`);
+      return loadVerifiedFont(row, layoutStartedAt);
+    },
     fontBytes(fontId) {
       const bytes = bytesById.get(fontId);
       if (!bytes) throw new TypeError(`font ${fontId} is not present in the approved font pack`);
@@ -43528,11 +43880,26 @@ async function createBundledFontRuntimeV1(manifest, readAsset) {
     glyphPaint(fontId, glyphId, fontWeight = 400, syntheticItalic = false) {
       const bytes = bytesById.get(fontId);
       if (!bytes) throw new TypeError(`font ${fontId} is not present in the approved font pack`);
-      return normalizeColorEmojiPaint(fontId, harfBuzz.glyphPaint(bytes, glyphId, fontWeight, syntheticItalic));
+      return normalizeColorEmojiPaint(
+        fontId,
+        harfBuzz.glyphPaint(bytes, glyphId, fontWeight, syntheticItalic)
+      );
     }
   });
 }
-async function loadBundledFontRuntimeV1(runtimeBaseUrl, fetcher = globalThis.fetch) {
+async function prefetchBundledFontV1(runtime, family, codePoint, bold, italic) {
+  const result = resolveFontFaceV1(runtime.environment, {
+    requestedFamilies: [family],
+    codePoints: [codePoint],
+    script: codePoint < 128 ? "Latn" : "Hani",
+    style: italic ? "italic" : "normal",
+    weight: bold ? 700 : 400
+  });
+  if (result.kind === "resolved" && !result.substituted) {
+    await runtime.ensureFontLoaded?.(result.face.fontId);
+  }
+}
+async function loadBundledFontRuntimeV1(runtimeBaseUrl, fetcher = globalThis.fetch, firstRenderRequestedAt, onWebFontProgress) {
   const currentLocation = globalThis.location;
   if (runtimeBaseUrl.protocol !== "file:" && currentLocation && runtimeBaseUrl.origin !== currentLocation.origin) {
     throw new TypeError("PPTX font runtime must be loaded from the worker origin");
@@ -43541,14 +43908,79 @@ async function loadBundledFontRuntimeV1(runtimeBaseUrl, fetcher = globalThis.fet
   const response = await fetcher(manifestUrl);
   if (!response.ok) throw new Error("bundled font pack manifest is unavailable");
   const manifest = await response.json();
-  return createBundledFontRuntimeV1(manifest, async (assetPath) => {
-    const assetUrl = new URL(assetPath, runtimeBaseUrl);
-    if (assetUrl.origin !== manifestUrl.origin)
-      throw new TypeError("font asset must be same-origin");
-    const asset = await fetcher(assetUrl);
-    if (!asset.ok) throw new Error(`bundled font asset ${assetPath} is unavailable`);
-    return new Uint8Array(await asset.arrayBuffer());
-  });
+  const web = runtimeBaseUrl.pathname.startsWith(`${PPTX_CORE_WEB_RUNTIME_PREFIX_V1}/`);
+  return createBundledFontRuntimeV1(
+    manifest,
+    async (assetPath, sha2564, byteLength, layoutStartedAt) => {
+      const assetUrl = new URL(assetPath, runtimeBaseUrl);
+      if (assetUrl.origin !== manifestUrl.origin)
+        throw new TypeError("font asset must be same-origin");
+      const controller = new AbortController();
+      const budget = PPTX_PREVIEW_LIMITS_V1.renderRequestTimeoutMs - 5e3;
+      const start = performance.now();
+      const origin = web ? layoutStartedAt ?? start : start;
+      const limit = origin + PPTX_CORE_WEB_SLIDE_MAX_WAIT_MS_V1 - 5e3;
+      let lastProgress = start;
+      const deadline = () => Math.min(
+        limit,
+        Math.max(lastProgress, (web ? firstRenderRequestedAt?.() : void 0) ?? start) + budget
+      );
+      const check = () => {
+        const remaining = deadline() - performance.now();
+        if (remaining > 0) timer = setTimeout(check, Math.ceil(remaining));
+        else controller.abort();
+      };
+      const initialWaitMs = web ? Math.max(0, Math.ceil(deadline() - start)) : budget;
+      let timer = setTimeout(web ? check : () => controller.abort(), initialWaitMs);
+      try {
+        const init2 = { signal: controller.signal };
+        const url = web ? new URL(
+          `${PPTX_CORE_WEB_RUNTIME_PREFIX_V1}/fonts/${sha2564.slice("sha256:".length)}`,
+          runtimeBaseUrl
+        ) : assetUrl;
+        let asset = await fetcher(url, init2);
+        if (web && asset.status === 404) {
+          await asset.body?.cancel().catch(() => {
+          });
+          asset = await fetcher(assetUrl, init2);
+        }
+        if (!asset.ok) throw new Error(`bundled font asset ${assetPath} is unavailable`);
+        if (!web || !asset.body) return new Uint8Array(await asset.arrayBuffer());
+        if (byteLength > 64 * 1024 * 1024) {
+          controller.abort();
+          throw new TypeError("PPTX font exceeds the Web font limit");
+        }
+        const bytes = new Uint8Array(byteLength);
+        const reader = asset.body.getReader();
+        let offset = 0;
+        try {
+          while (offset <= bytes.length) {
+            const { value: value2, done } = await reader.read();
+            const now = performance.now();
+            if (now >= deadline()) controller.abort();
+            controller.signal.throwIfAborted();
+            if (done) break;
+            if (!value2.byteLength) continue;
+            if (value2.byteLength > bytes.length - offset) {
+              controller.abort();
+              throw new TypeError("PPTX font exceeds audited size");
+            }
+            bytes.set(value2, offset);
+            offset += value2.byteLength;
+            lastProgress = now;
+            onWebFontProgress?.();
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        if (offset !== byteLength) throw new TypeError("Truncated PPTX font");
+        return bytes;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    { lazy: true }
+  );
 }
 
 // src/import/importer-batch-decoder.ts
@@ -43833,14 +44265,41 @@ function summarizeSlideTerminalReasonsV1(causes, describeNode) {
     ).slice(0, MAX_SLIDE_TERMINAL_REASONS_V1).map((entry) => Object.freeze({ ...entry, count: Math.min(entry.count, 1e5) }))
   );
 }
+var FIRST_SLIDE_RESOURCE_BYTES_V1 = 8 * 1024 * 1024;
+function createFirstSlidePartReaderV1(parts, read) {
+  const lengths = /* @__PURE__ */ new Map();
+  for (const { rawPart } of parts) lengths.set(rawPart.handle, rawPart.length);
+  const pending = /* @__PURE__ */ new Map();
+  let remaining = FIRST_SLIDE_RESOURCE_BYTES_V1;
+  let exceeded = false;
+  return {
+    get exceeded() {
+      return exceeded;
+    },
+    async readRawPart(handle) {
+      const existing = pending.get(handle);
+      if (existing) return existing;
+      const length = lengths.get(handle);
+      if (exceeded || length === void 0 || length > remaining) {
+        exceeded = true;
+        throw new RangeError("PPTX first slide resource budget exceeded");
+      }
+      remaining -= length;
+      const bytes = read(handle);
+      pending.set(handle, bytes);
+      return bytes;
+    }
+  };
+}
 async function digestSha2562(bytes) {
   if (!globalThis.crypto?.subtle) throw new Error("Web Crypto SHA-256 is unavailable");
-  const digest4 = await globalThis.crypto.subtle.digest("SHA-256", bytes.slice().buffer);
+  const input = bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : new Uint8Array(bytes).buffer;
+  const digest4 = await globalThis.crypto.subtle.digest("SHA-256", input);
   return `sha256:${[...new Uint8Array(digest4)].map((value2) => value2.toString(16).padStart(2, "0")).join("")}`;
 }
 function isDeckTerminalLayoutError(error) {
   if (!(error instanceof Error)) return false;
-  return error.message === "Web Crypto SHA-256 is unavailable" || error.message === "PPTX resource bytes do not match SourceGraph";
+  return error instanceof PptxFontAssetError || error.message === "Web Crypto SHA-256 is unavailable" || error.message === "PPTX resource bytes do not match SourceGraph";
 }
 async function createPptxCoreDocumentSessionFromSourceGraphJson(graphJson, dependencies) {
   if (typeof graphJson !== "string") throw new TypeError("SourceGraph JSON must be a string");
@@ -45183,11 +45642,16 @@ async function buildPptDeckSummaryFromSourceGraphJson(graphJson, dependencies) {
   return summary;
 }
 export {
+  FIRST_SLIDE_RESOURCE_BYTES_V1,
+  PPTX_CORE_WEB_RUNTIME_PREFIX_V1,
   PptxSlideStageTerminalErrorV1,
   SourceGraphBatchDecoderV1,
   buildPptDeckSummaryFromSourceGraphJson,
+  createFirstSlidePartReaderV1,
   createPptxCoreDocumentSessionFromSourceGraph,
   createPptxCoreDocumentSessionFromSourceGraphJson,
+  digestSha2562 as digestSha256,
   loadBundledFontRuntimeV1,
-  pptxErrorTraceV1
+  pptxErrorTraceV1,
+  prefetchBundledFontV1
 };

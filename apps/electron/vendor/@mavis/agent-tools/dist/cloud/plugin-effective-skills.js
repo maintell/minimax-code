@@ -15,7 +15,11 @@ export function buildEffectiveSkillView(hostedSkills, pluginSkills) {
         if (selections.has(key))
             continue;
         skills.push(hosted);
-        selections.set(key, { source: 'hosted', name: hosted.name });
+        selections.set(key, {
+            source: 'hosted',
+            name: hosted.name,
+            ...(hosted.mutable === true ? { mutable: true } : {}),
+        });
     }
     const orderedPlugins = [...pluginSkills].sort((left, right) => left.pluginName.localeCompare(right.pluginName) ||
         left.pluginVersion.localeCompare(right.pluginVersion) ||

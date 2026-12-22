@@ -1,6 +1,7 @@
 /**
  * Wire shapes of `agent.*` event frames and the field checks they share with the result
- * decoders: what the Host may send for a run and for an observer, copied by exact keys.
+ * decoders: what the Host may send for a run, an observer and a `session.run`, copied by exact
+ * keys.
  */
 import { isMiniAppAgentQuestionMode } from '@mavis/shared/miniapp-surface';
 import { readMiniAppAgentModelSelection } from '../../../agent/model-selection.js';
@@ -9,11 +10,18 @@ import { hasExactKeys, isBoundedIdentifier, isRecord } from '../host-connector-w
 export function isModelSelection(value) {
     return readMiniAppAgentModelSelection(value) !== null;
 }
-export function decodeAgentRunEvent(value, observed = false) {
-    const event = copyAgentRunEvent(value, observed);
+/**
+ * Child side: unknown `type`s (a newer Host) are ignored; a known type with a bad shape is a
+ * protocol error.
+ */
+export function decodeAgentRunEvent(value, kind) {
+    const eventKind = kind ?? 'run';
+    const event = copyAgentRunEvent(value, eventKind);
     if (event)
         return event;
-    if (isRecord(value) && typeof value.type === 'string' && !agentEventShape(value.type, observed)) {
+    if (isRecord(value) &&
+        typeof value.type === 'string' &&
+        !isKnownEventType(value.type, eventKind)) {
         return undefined;
     }
     throw new HostConnectorProtocolError('Mini App Agent event is invalid');
@@ -88,6 +96,30 @@ const OBSERVED_EVENT_SHAPES = {
     'tool.finished': AGENT_EVENT_SHAPES['tool.finished'],
     'turn.finished': withTitle(AGENT_EVENT_SHAPES['turn.finished']),
 };
+/**
+ * A `session.run`'s events: the run vocabulary without the asks, which the Host UI answers, and
+ * `turn.started` names the session's model only when the Host could read it.
+ */
+const SESSION_RUN_EVENT_SHAPES = {
+    'run.queued': AGENT_EVENT_SHAPES['run.queued'],
+    'message.pending': AGENT_EVENT_SHAPES['message.pending'],
+    'message.steered': AGENT_EVENT_SHAPES['message.steered'],
+    'turn.started': {
+        required: [],
+        optional: ['model'],
+        valid: (value) => isOptional(value, 'model', isModelSelection),
+    },
+    'text.delta': AGENT_EVENT_SHAPES['text.delta'],
+    'message.committed': AGENT_EVENT_SHAPES['message.committed'],
+    'tool.started': AGENT_EVENT_SHAPES['tool.started'],
+    'tool.finished': AGENT_EVENT_SHAPES['tool.finished'],
+    'turn.finished': AGENT_EVENT_SHAPES['turn.finished'],
+};
+const EVENT_SHAPES = {
+    run: AGENT_EVENT_SHAPES,
+    observed: OBSERVED_EVENT_SHAPES,
+    'session-run': SESSION_RUN_EVENT_SHAPES,
+};
 function hasAgentEventEnvelope(value, shape) {
     const sessionKey = shape.sessionIdOptional ? 'optional' : 'required';
     const turnKey = shape.turnId ?? 'required';
@@ -106,17 +138,27 @@ function hasAgentEventEnvelope(value, shape) {
         isOptional(value, 'turnId', isBoundedIdentifier) &&
         hasOptionalKeys(value, required, optional));
 }
-function agentEventShape(type, observed) {
-    const shapes = observed
-        ? OBSERVED_EVENT_SHAPES
-        : AGENT_EVENT_SHAPES;
+/**
+ * A type a newer Host may add is ignored. An ask on a `session.run` stream is no such type: the
+ * Host never forwards one there, so receiving it is a protocol error.
+ */
+function isKnownEventType(type, kind) {
+    return (agentEventShape(type, kind) !== undefined ||
+        (kind === 'session-run' && agentEventShape(type, 'run') !== undefined));
+}
+function agentEventShape(type, kind) {
+    const shapes = EVENT_SHAPES[kind];
     return Object.prototype.hasOwnProperty.call(shapes, type) ? shapes[type] : undefined;
 }
-export function copyAgentRunEvent(raw, observed = false) {
+/**
+ * Exact-key copy of a known event; anything else is `undefined` so the Host never sends it.
+ * An `undefined` field counts as absent, as it would after JSON encoding.
+ */
+export function copyAgentRunEvent(raw, kind) {
     if (!isRecord(raw) || typeof raw.type !== 'string')
         return undefined;
     const value = Object.fromEntries(Object.entries(raw).filter(([, field]) => field !== undefined));
-    const shape = agentEventShape(raw.type, observed);
+    const shape = agentEventShape(raw.type, kind ?? 'run');
     if (!shape || !hasAgentEventEnvelope(value, shape) || !shape.valid(value))
         return undefined;
     // Every field is now a validated primitive except `error`, whose exact keys were checked,

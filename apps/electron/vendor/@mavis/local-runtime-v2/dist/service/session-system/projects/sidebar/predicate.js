@@ -1,5 +1,5 @@
 import { projectConversationRootPredicate } from '../../sessions/repo/filters.js';
-import { and, eq, inArray, isNull, ne, notInArray, or, sql, } from 'drizzle-orm';
+import { and, eq, exists as sqlExists, isNull, ne, notInArray, or, sql, } from 'drizzle-orm';
 import { explicitWorkspaceProjectPredicate } from '../repo/activity.js';
 import { sessions as s, sessionAgentState as a } from '../../../../infra/db/schema/sessions.js';
 import { projects as p } from '../../../../infra/db/schema/projects.js';
@@ -25,24 +25,28 @@ export function eligible(includeHiddenProject = false, internalRootIds = [], inc
         : undefined, and(eq(s.sessionType, 'branch'), ne(s.visibility, 'hidden'), notInArray(s.sessionKind, ['peek', 'task', 'channel'])), and(eq(s.sessionType, 'branch'), eq(s.sessionKind, 'channel')), and(ne(s.visibility, 'hidden'), projectConversationRootPredicate())));
 }
 /**
- * Whether a Project is in the sidebar list. A workspace project stays listed after all of its
- * conversations are archived; only an explicit removal (hidden) takes it out of the sidebar. The
- * default "no project" bucket still needs an active conversation, and a project the user created
- * is listed before its first conversation. Existence includes pinned sessions but never internal
- * ones. The sidebar query and the Session repository (which lists a returning project first)
- * share it; `excludedSessionId` asks how it stood before that Session was created.
+ * Row predicate on `local_runtime_projects` (the enclosing query's `FROM` must bind
+ * `local_runtime_projects` as unaliased `projects` / `p`, matching `sidebarProjectPredicate` and
+ * `explicitWorkspaceProjectPredicate`): whether that Project row is in the sidebar list.
+ *
+ * A workspace project stays listed after all of its conversations are archived; only an explicit
+ * removal (hidden) takes it out of the sidebar. The default "no project" bucket still needs an
+ * active conversation, and a project the user created is listed before its first conversation.
+ * Existence includes pinned sessions but never internal ones. The sidebar query and the Session
+ * repository (which lists a returning project first) share it; `excludedSessionId` asks how it
+ * stood before that Session was created, and `projectId` scopes the outer `projects` row as well
+ * as the correlated Session probe to that single Project ID.
  */
 export function listedProjectPredicate(db, { internalRootIds, query, excludedSessionId, projectId, }) {
-    // 一次求出有匹配会话的项目。单项目的重新列出检查直接限定项目 ID。
-    const hasEligibleSession = (includeArchived) => {
-        const candidates = db
-            .select({ id: s.projectId })
-            .from(s)
-            .innerJoin(p, eq(p.projectId, s.projectId))
-            .where(and(projectId === undefined ? undefined : eq(s.projectId, projectId), excludedSessionId === undefined ? undefined : ne(s.sessionId, excludedSessionId), eligible(false, internalRootIds, includeArchived, query), ordinarySidebarSession));
-        return inArray(p.projectId, projectId === undefined ? candidates : candidates.limit(1));
-    };
-    return or(hasEligibleSession(false), and(eq(p.projectKind, 'workspace'), hasEligibleSession(true)), explicitWorkspaceProjectPredicate);
+    const targetProjectConstraint = projectId === undefined ? undefined : eq(p.projectId, projectId);
+    // Correlate directly against the enclosing `local_runtime_projects` row (`p`) without an inner
+    // self-join (which would shadow `p`), probing `project_id` index entries and stopping at 1 row.
+    const hasEligibleSession = (includeArchived) => sqlExists(db
+        .select({ one: sql `1` })
+        .from(s)
+        .where(and(eq(s.projectId, p.projectId), targetProjectConstraint, excludedSessionId === undefined ? undefined : ne(s.sessionId, excludedSessionId), eligible(false, internalRootIds, includeArchived, query), ordinarySidebarSession))
+        .limit(1));
+    return and(targetProjectConstraint, or(hasEligibleSession(false), and(eq(p.projectKind, 'workspace'), hasEligibleSession(true)), explicitWorkspaceProjectPredicate));
 }
 export function sidebarProjectPredicate(q, includePinnedProject = false) {
     return and(eq(p.hidden, 0), includePinnedProject ? undefined : eq(p.pinned, 0), membership(p.projectId, q.excludedProjectIds, true));

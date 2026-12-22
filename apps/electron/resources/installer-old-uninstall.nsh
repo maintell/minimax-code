@@ -24,6 +24,22 @@
   Call MCodePrepareOldUninstall
 !macroend
 
+!macro customCheckOldUninstallCompletedAfterError OLD_INSTALL_DIR ROOT_KEY EXIT_CODE_VAR ATTEMPT_VALUE
+  StrCpy $MCodePostCheckUninstallStr ""
+  !insertmacro readReg $MCodePostCheckUninstallStr "${ROOT_KEY}" "${UNINSTALL_REGISTRY_KEY}" UninstallString
+  !ifdef UNINSTALL_REGISTRY_KEY_2
+    ${If} $MCodePostCheckUninstallStr == ""
+      !insertmacro readReg $MCodePostCheckUninstallStr "${ROOT_KEY}" "${UNINSTALL_REGISTRY_KEY_2}" UninstallString
+    ${EndIf}
+  !endif
+  ClearErrors
+  StrCpy $MCodePostCheckAttempt "${ATTEMPT_VALUE}"
+  Push "${OLD_INSTALL_DIR}"
+  Push ${EXIT_CODE_VAR}
+  Call MCodeCheckOldUninstallCompletedAfterError
+  Pop ${EXIT_CODE_VAR}
+!macroend
+
 !macro customAfterOldUninstall OLD_INSTALL_DIR
   Push "${OLD_INSTALL_DIR}"
   Call MCodeCleanupAfterOldUninstall
@@ -37,6 +53,9 @@
 !macroend
 
 !macro customOldUninstallFunctions
+  Var /GLOBAL MCodePostCheckUninstallStr
+  Var /GLOBAL MCodePostCheckAttempt
+  Var /GLOBAL MCodeSavedInstallLocation
   Var /GLOBAL MCodeSameVolTempDir
   Var /GLOBAL MCodeHasSavedTmp
   Var /GLOBAL MCodeSavedEnvTmp
@@ -509,10 +528,22 @@
     StrCpy $MCodeSavedEnvTmp ""
     StrCpy $MCodeHasSavedTemp "0"
     StrCpy $MCodeSavedEnvTemp ""
+    StrCpy $MCodeSavedInstallLocation ""
 
     Push $0
     Call MCodeNormalizeWin32DirPath
     Pop $1
+
+    StrLen $2 $1
+    ${If} $2 > 3
+      StrCpy $MCodeSavedInstallLocation "$1"
+    ${EndIf}
+
+    ; 0. Read-only guard: refuse to invoke legacy old-uninstaller.exe when user data
+    ; (.minimax / .minimax-* / .mavis) lives inside $1, prompting the user to relocate
+    ; their data directory first rather than letting old-uninstaller sweep it.
+    Push $1
+    Call MCodeGuardColocatedUserDataBeforeOldUninstall
 
     ; 1. Clear read-only attribute on core files under non-reparse directories.
     Push $1
@@ -672,6 +703,22 @@
       StrCpy $MCodeSavedEnvTemp ""
     ${EndIf}
 
+    ; old-uninstaller.exe deletes HKCU\${INSTALL_REGISTRY_KEY} at the end of its section.
+    ; If the upgrade is still failing ($R0 != 0) and about to abort before installSection
+    ; writes InstallLocation back, restore InstallLocation in per-user mode so manual
+    ; recovery reinstall still defaults to the user's chosen directory.
+    ${If} $MCodeSavedInstallLocation != ""
+    ${AndIf} $R0 != 0
+    ${AndIf} $installMode == "CurrentUser"
+      SetRegView 64
+      ReadRegStr $1 HKCU "${INSTALL_REGISTRY_KEY}" "InstallLocation"
+      ${If} $1 == ""
+        WriteRegExpandStr HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation "$MCodeSavedInstallLocation"
+        !insertmacro customInstallerLog "event=old_uninstaller_restored_install_location install_dir=$MCodeSavedInstallLocation"
+      ${EndIf}
+    ${EndIf}
+    StrCpy $MCodeSavedInstallLocation ""
+
     StrCmp $3 1 0 +3
       SetErrors
       Goto +2
@@ -680,6 +727,121 @@
     Pop $2
     Pop $1
     Pop $0
+  FunctionEnd
+
+  ; Returns "1" iff an extended Win32 path (\\?\) is strictly confirmed absent
+  ; (GetFileAttributesW == -1 with ERROR_FILE_NOT_FOUND=2 or ERROR_PATH_NOT_FOUND=3).
+  Function MCodeIsPathConfirmedAbsent
+    Exch $0
+    Push $1
+    Push $2
+
+    System::Call 'kernel32::GetFileAttributesW(w r0) i.r1 ?e'
+    Pop $2
+    ${If} $1 == -1
+    ${AndIf} $2 == 2
+      StrCpy $0 "1"
+    ${ElseIf} $1 == -1
+    ${AndIf} $2 == 3
+      StrCpy $0 "1"
+    ${Else}
+      StrCpy $0 "0"
+    ${EndIf}
+
+    Pop $2
+    Pop $1
+    Exch $0
+  FunctionEnd
+
+  ; Verifies whether old-uninstaller.exe already finished removing the previous
+  ; installation and its Uninstall registry entry before crashing during ExitProcess
+  ; teardown (e.g. 0xC0000374 in an injected WOW64 DLL). Replaces EXIT_CODE with "0"
+  ; only when registry UninstallString is cleared, no process runs in OLD_INSTALL_DIR,
+  ; and core payload files plus the on-disk uninstaller are all confirmed absent.
+  Function MCodeCheckOldUninstallCompletedAfterError
+    Exch $0 ; EXIT_CODE
+    Exch
+    Exch $1 ; OLD_INSTALL_DIR
+    Push $2
+    Push $3
+    Push $4
+    Push $5
+
+    IfErrors 0 +3
+      StrCpy $5 1
+      Goto +2
+    StrCpy $5 0
+    ClearErrors
+
+    ${If} $0 == 0
+    ${OrIf} $MCodePostCheckUninstallStr != ""
+      Goto _mcode_post_check_done
+    ${EndIf}
+
+    Push "$1"
+    Call MCodeNormalizeWin32DirPath
+    Pop $2
+    StrLen $3 $2
+    ${If} $3 <= 3
+      Goto _mcode_post_check_done
+    ${EndIf}
+
+    Push "$2"
+    Call MCodeToExtendedWin32Path
+    Pop $3
+    ${If} $3 == ""
+      Goto _mcode_post_check_done
+    ${EndIf}
+
+    Push "$3\${APP_EXECUTABLE_FILENAME}"
+    Call MCodeIsPathConfirmedAbsent
+    Pop $4
+    ${If} $4 != "1"
+      Goto _mcode_post_check_done
+    ${EndIf}
+
+    Push "$3\resources\app.asar"
+    Call MCodeIsPathConfirmedAbsent
+    Pop $4
+    ${If} $4 != "1"
+      Goto _mcode_post_check_done
+    ${EndIf}
+
+    Push "$3\chrome_100_percent.pak"
+    Call MCodeIsPathConfirmedAbsent
+    Pop $4
+    ${If} $4 != "1"
+      Goto _mcode_post_check_done
+    ${EndIf}
+
+    Push "$3\${UNINSTALL_FILENAME}"
+    Call MCodeIsPathConfirmedAbsent
+    Pop $4
+    ${If} $4 != "1"
+      Goto _mcode_post_check_done
+    ${EndIf}
+
+    Push "$2"
+    Call MCodeProbeInstDirProcessRunning
+    Pop $4
+    ${If} $4 != "1"
+      Goto _mcode_post_check_done
+    ${EndIf}
+
+    !insertmacro customInstallerLog "event=old_uninstaller_completed_after_nonzero_exit exit_code=$0 attempt=$MCodePostCheckAttempt old_dir=$2"
+    StrCpy $0 "0"
+
+    _mcode_post_check_done:
+    StrCmp $5 1 0 +3
+      SetErrors
+      Goto +2
+    ClearErrors
+    Pop $5
+    Pop $4
+    Pop $3
+    Pop $2
+    Pop $1
+    Exch $0
   FunctionEnd
 
   ; Checks whether any live process has its executable image inside <oldInstallDir>\
@@ -852,19 +1014,23 @@
 
     StrCpy $1 -1
     StrCpy $2 ""
-    System::Call 'rstrtmgr::RmStartSession(*i .r1, i 0, w .r2) i.r3'
+    System::Call 'rstrtmgr::RmStartSession(*i .r1, i 0, w .r2) i.r6'
     StrCpy $2 "0"
     StrCpy $3 ""
-    ${If} $1 == -1
+    ${If} $6 != 0
+    ${OrIf} $1 == -1
       Goto _mcode_rm_out
     ${EndIf}
 
-    System::Alloc 528
+    StrLen $8 $0
+    IntOp $8 $8 + 1
+    IntOp $9 $8 * 2
+    System::Alloc $9
     Pop $5
     ${If} $5 == 0
       Goto _mcode_rm_end_session
     ${EndIf}
-    System::Call 'kernel32::lstrcpynW(p r5, w r0, i 260) p.r9'
+    System::Call 'kernel32::lstrcpynW(p r5, w r0, i r8) p.r9'
 
     System::Alloc 4
     Pop $4
@@ -1035,17 +1201,38 @@ $2$\n$\n\
       Goto _mcode_diag_done
     ${EndIf}
 
-    !if "${BUILD_LOCALE}" == "en"
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \
-      "${PRODUCT_NAME} has exited, but files in the installation folder are still locked by another program or security software:$\n$\n\
+    ; Branch 4: App has exited and core files failed DELETE probe (e.g. sharing/lock violation),
+    ; even when Restart Manager could not attribute a specific holder process name.
+    ${If} $4 != "0"
+      !if "${BUILD_LOCALE}" == "en"
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \
+        "${PRODUCT_NAME} has exited, but files in the installation folder are still locked by another program or security software:$\n$\n\
 $2$\n$\n\
 Wait briefly or close programs using this folder and click Retry, or reinstall using the latest installer from the official website." \
+        /SD IDCANCEL IDRETRY _mcode_diag_retry
+      !else
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \
+        "${PRODUCT_NAME} 已退出，但安装目录中的文件仍被其他程序或安全软件占用，暂时无法替换：$\n$\n\
+$2$\n$\n\
+请稍候或关闭占用该目录的程序后点击“重试”，或前往官网下载最新版安装包覆盖安装。" \
+        /SD IDCANCEL IDRETRY _mcode_diag_retry
+      !endif
+      Goto _mcode_diag_done
+    ${EndIf}
+
+    ; Branch 5: App has exited and core files are NOT locked (probe_error=0),
+    ; yet old-uninstaller.exe exited with a non-zero code before completing uninstall.
+    !if "${BUILD_LOCALE}" == "en"
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \
+      "The previous ${PRODUCT_NAME} uninstaller exited unexpectedly (code: $0) and could not complete the update in:$\n$\n\
+$2$\n$\n\
+Click Retry, or click Cancel and reinstall using the latest installer from the official website." \
       /SD IDCANCEL IDRETRY _mcode_diag_retry
     !else
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \
-      "${PRODUCT_NAME} 已退出，但安装目录中的文件仍被其他程序或安全软件占用，暂时无法替换：$\n$\n\
+      "${PRODUCT_NAME} 旧版本卸载程序异常退出（错误码：$0），未能完成覆盖更新：$\n$\n\
 $2$\n$\n\
-请稍候或关闭占用该目录的程序后点击“重试”，或前往官网下载最新版安装包覆盖安装。" \
+请点击“重试”，或点击“取消”后前往官网下载最新版安装包覆盖安装。" \
       /SD IDCANCEL IDRETRY _mcode_diag_retry
     !endif
     Goto _mcode_diag_done

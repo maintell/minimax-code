@@ -1,16 +1,19 @@
-import { RETAINED_FINAL_REPLY, RETAINED_FINAL_REPLY_EN, RETAINED_FINAL_TEXT_PREFIX_EN, RETAINED_FINAL_TEXT_PREFIX_ZH, resolveRetainedFinalReply, resolveRetainedUserMessage, retainedFinalText, retainedOmission, retainedPreview, retainedUserWords, } from '../../../../coordinator-text/index.js';
+import { RETAINED_FINAL_REPLY, RETAINED_FINAL_REPLY_EN, RETAINED_FINAL_TEXT_PREFIX_EN, RETAINED_FINAL_TEXT_PREFIX_ZH, resolveRetainedFinalReply, resolveRetainedUserMessage, retainedFinalText, retainedOlderUserWordsNote, parseRetainedOlderUserWordsNote, retainedOmission, retainedPreview, } from '../../../../coordinator-text/index.js';
 import { failedToolCallIds, coordinatorVisibleTexts, cardConclusions, userText, userWordsText, } from './transcript.js';
-/** Hidden host record type for text the rebuild rewrote (previews, reports, media). */
+/** Hidden host record type for text the rebuild rewrote (previews, reports, media, older user words). */
 const SEGMENT_NOTE_TYPE = 'bunny_segment_note';
+const USER_PASTED_CONTEXT_BLOCKS = /<(user-provided-context|mavis-chat-context|html-selection-context|deployed-website-context)\b[^>]*>[\s\S]*?<\/\1>/giu;
+const EPHEMERAL_HOST_BLOCKS = /<EPHEMERAL_MESSAGE\b[^>]*>[\s\S]*?<\/EPHEMERAL_MESSAGE>/giu;
+const INLINE_ATTACHMENT_TAGS = /<attachment\s+name="[^"]*"\s+mime="[^"]*"\s+path="[^"]*"[^>]*>/giu;
 const PREVIEW_START_CHARS = 600;
 const PREVIEW_MIN_CHARS = 24;
 /**
- * Retention rules of a Bunny segment rebuild (12.4, 12.5, 12.6, 12.8, 9.1):
+ * Retention rules of a Bunny segment rebuild:
  * the most recent complete turns within their share (tool calls and results
  * stay together, delta blocks are removed, reports shrink to their
  * conclusion), at least the last turn, and older user words newest first
- * within their share. Kept user messages are referenced by source index so
- * their identity and bytes stay exactly as they were.
+ * within their share merged in chronological order into a single
+ * `bunny_segment_note` host record with paste blocks stripped.
  */
 export function planRetention(input) {
     const turns = groupTurns(input.records);
@@ -40,7 +43,7 @@ export function planRetention(input) {
     return {
         items: [...older.items, ...recent.flat()],
         recentTurnCount: recent.length,
-        olderUserWordCount: older.items.length,
+        olderUserWordCount: older.count,
         lastTurnReduced,
         recentTokens,
         userWordsTokens: older.tokens,
@@ -49,8 +52,10 @@ export function planRetention(input) {
 function groupTurns(records) {
     const turns = [];
     records.forEach((record, index) => {
-        if (index === 0 && record.message.role === 'compactionSummary')
+        if ((index === 0 && record.message.role === 'compactionSummary') ||
+            isOlderUserWordsNote(record.message)) {
             return;
+        }
         const current = turns.at(-1);
         if (current && current.turnId === record.turnId)
             current.indexes.push(index);
@@ -174,11 +179,6 @@ export function previewBody(text, chars = PREVIEW_START_CHARS) {
         ? trimmed
         : retainedOmission(trimmed.slice(0, chars), trimmed.length - chars * 2, trimmed.slice(-chars));
 }
-/**
- * A note this retention wrote for the coordinator's last visible words of a
- * reduced turn, verbatim or as a preview: it stands for the coordinator having
- * spoken there.
- */
 export function isRetainedFinalReply(message) {
     if (message.role !== 'custom' || Reflect.get(message, 'customType') !== SEGMENT_NOTE_TYPE)
         return false;
@@ -188,39 +188,92 @@ export function isRetainedFinalReply(message) {
         text.startsWith(`${RETAINED_FINAL_REPLY}过长`) ||
         text.startsWith(`${RETAINED_FINAL_REPLY_EN} is too long`));
 }
-function planOlderUserWords(input, recentIndexes) {
-    const picked = [];
-    let tokens = 0;
-    for (let index = input.records.length - 1; index >= 0; index -= 1) {
-        if (recentIndexes.has(index))
-            continue;
-        const record = input.records[index];
-        if (!isUserWords(input, record))
-            continue;
-        const item = olderUserItem(input, record, index);
-        const cost = input.counter.countMessages([item.message]);
-        if (tokens + cost > input.userWordsTokens)
-            break;
-        picked.unshift(item);
-        tokens += cost;
-    }
-    return { items: picked, tokens };
+function isOlderUserWordsNote(message) {
+    return (message.role === 'custom' &&
+        Reflect.get(message, 'customType') === SEGMENT_NOTE_TYPE &&
+        parseRetainedOlderUserWordsNote(userText(message)) !== undefined);
 }
-/**
- * An older user message is kept verbatim when its text is the user's words
- * alone. Inline media is replaced by asset ID and description (12.6), and host
- * text in front of the words (reminder blocks, the per-turn tool-calling note)
- * is left out so that the share holds the user's words instead (12.4); either
- * way the copy is a new host record carrying the display message ID, and the
- * original record leaves the segment.
- */
-function olderUserItem(input, record, index) {
-    const content = Reflect.get(record.message, 'content');
-    const hasMedia = Array.isArray(content) &&
-        content.some((block) => block && typeof block === 'object' && Reflect.get(block, 'type') !== 'text');
-    const ownWordsOnly = userWordsText(record.message) === userText(record.message).trim();
-    if (!hasMedia && ownWordsOnly)
-        return { kind: 'source', index, message: record.message };
+function carriedOlderEntries(input, record, index) {
+    if (record.message.role !== 'custom' ||
+        Reflect.get(record.message, 'customType') !== SEGMENT_NOTE_TYPE) {
+        return undefined;
+    }
+    const parsed = parseRetainedOlderUserWordsNote(userText(record.message));
+    if (!parsed)
+        return undefined;
+    const timestamp = readTime(record.message, input);
+    return parsed.map((entry) => ({
+        index,
+        timestamp,
+        entry: {
+            ...entry,
+            attachments: entry.attachments.map((asset) => {
+                const description = asset.description ?? input.mediaDescriptions.get(asset.assetId);
+                return {
+                    assetId: asset.assetId,
+                    name: asset.name,
+                    ...(description === undefined ? {} : { description }),
+                };
+            }),
+        },
+    }));
+}
+function collectCandidateOlderEntries(input, recentIndexes) {
+    const candidates = [];
+    for (let index = input.records.length - 1; index >= 0; index -= 1) {
+        const record = input.records[index];
+        const carried = carriedOlderEntries(input, record, index);
+        if (carried) {
+            for (let i = carried.length - 1; i >= 0; i -= 1)
+                candidates.push(carried[i]);
+            continue;
+        }
+        if (recentIndexes.has(index) || !isUserWords(input, record))
+            continue;
+        const entry = olderUserEntry(input, record, index);
+        if (entry)
+            candidates.push(entry);
+    }
+    return candidates;
+}
+function planOlderUserWords(input, recentIndexes) {
+    if (input.userWordsTokens <= 0)
+        return { items: [], count: 0, tokens: 0 };
+    const selected = [];
+    let mergedMessage;
+    let tokens = 0;
+    for (const candidate of collectCandidateOlderEntries(input, recentIndexes)) {
+        const nextEntries = [candidate, ...selected];
+        const timestamp = nextEntries.at(-1).timestamp;
+        const nextMessage = noteMessage(retainedOlderUserWordsNote(nextEntries.map((item) => item.entry)), timestamp);
+        const nextTokens = input.counter.countMessages([nextMessage]);
+        if (nextTokens > input.userWordsTokens)
+            break;
+        selected.unshift(candidate);
+        mergedMessage = nextMessage;
+        tokens = nextTokens;
+    }
+    if (selected.length === 0 || !mergedMessage) {
+        return { items: [], count: 0, tokens: 0 };
+    }
+    return {
+        items: [{ kind: 'new', from: selected[0].index, message: mergedMessage }],
+        count: selected.length,
+        tokens,
+    };
+}
+function cleanOlderWords(text) {
+    return text
+        .replace(EPHEMERAL_HOST_BLOCKS, '')
+        .replace(USER_PASTED_CONTEXT_BLOCKS, '')
+        .replace(INLINE_ATTACHMENT_TAGS, '')
+        .trim();
+}
+function defaultFormatTimestamp(ms) {
+    return `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+}
+function olderUserEntry(input, record, index) {
+    const words = cleanOlderWords(userWordsText(record.message));
     const attachments = input.facts.assetsOf(record).map((asset) => {
         const description = input.mediaDescriptions.get(asset.assetId);
         return {
@@ -229,10 +282,19 @@ function olderUserItem(input, record, index) {
             ...(description === undefined ? {} : { description }),
         };
     });
+    if (!words && attachments.length === 0)
+        return undefined;
+    const timestamp = readTime(record.message, input);
+    const format = input.formatTime ?? defaultFormatTimestamp;
     return {
-        kind: 'new',
-        from: index,
-        message: noteMessage(retainedUserWords(input.facts.displayMessageId(record), userWordsText(record.message), attachments), readTime(record.message, input)),
+        index,
+        timestamp,
+        entry: {
+            displayMessageId: input.facts.displayMessageId(record),
+            time: format(timestamp),
+            words,
+            attachments,
+        },
     };
 }
 function isUserWords(input, record) {

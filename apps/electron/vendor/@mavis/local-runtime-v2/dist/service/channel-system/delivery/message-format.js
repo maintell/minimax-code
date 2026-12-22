@@ -24,8 +24,47 @@ import { stripBunnyLinks } from '@mavis/shared/bunny-links';
  */
 import { parseMediaTags, placeholderMediaTags } from '@mavis/shared';
 import { ToolCallStatus } from '@mavis/agent-core/protocol/agent-message';
-import { isChannelEnglishLocale } from './receipt-locale.js';
+import { isChannelEnglishLocale, isChineseLocale, resolveLocalRuntimeLocale, } from './receipt-locale.js';
+export const SHOW_WIDGET_TOOL_NAME = 'show_widget';
+export const READ_WIDGET_GUIDE_TOOL_NAME = 'read_widget_guide';
 const STRUCTURED_TAG_START_RE = /<(media|genui|deliver-assets)\b[^>]*(?:>|$)/giu;
+function parseJsonRecord(raw) {
+    const trimmed = raw?.trim();
+    if (!trimmed)
+        return undefined;
+    try {
+        const parsed = JSON.parse(trimmed);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed
+            : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function isShowWidgetFinishedSuccess(tc) {
+    if (tc.tool_name !== SHOW_WIDGET_TOOL_NAME || tc.tool_call_status !== ToolCallStatus.Finished) {
+        return false;
+    }
+    const result = parseJsonRecord(tc.tool_call_result_data);
+    return result?.ok !== false && result?.isError !== true;
+}
+/**
+ * Format a finished `show_widget` tool call as an IM-readable text card
+ * (`title + desktop hint`). Returns `undefined` while pending/running or failed.
+ */
+export function formatShowWidgetChannelCard(tc, locale) {
+    if (!isShowWidgetFinishedSuccess(tc))
+        return undefined;
+    const args = parseJsonRecord(tc.tool_call_args) ?? {};
+    const isZh = isChineseLocale(locale ?? resolveLocalRuntimeLocale());
+    const rawTitle = typeof args.title === 'string'
+        ? sanitizeChannelReplyText(args.title).replace(/\s+/g, ' ').trim()
+        : '';
+    const title = rawTitle || (isZh ? '可视化' : 'Visual');
+    const hint = isZh ? '（可在电脑端查看完整卡片）' : '(View the full card on desktop)';
+    return `**${title}**\n${hint}`;
+}
 /**
  * Format tool calls into a readable summary.
  *
@@ -37,7 +76,7 @@ const STRUCTURED_TAG_START_RE = /<(media|genui|deliver-assets)\b[^>]*(?:>|$)/giu
 export function formatToolSummary(toolCalls) {
     const lines = [isChannelEnglishLocale() ? '🔧 Tool calls' : '🔧 工具调用'];
     for (const tc of toolCalls.values()) {
-        if (tc.tool_name === 'wrap_up')
+        if (tc.tool_name === 'wrap_up' || tc.tool_name === READ_WIDGET_GUIDE_TOOL_NAME)
             continue;
         let icon = '…';
         if (tc.tool_call_status === ToolCallStatus.Finished)
@@ -89,6 +128,14 @@ function isInteractiveTerminateTool(tc) {
 export function formatToolResultFallback(toolCalls) {
     const lines = [];
     for (const tc of toolCalls.values()) {
+        if (tc.tool_name === READ_WIDGET_GUIDE_TOOL_NAME)
+            continue;
+        if (tc.tool_name === SHOW_WIDGET_TOOL_NAME) {
+            const card = formatShowWidgetChannelCard(tc);
+            if (card)
+                lines.push(card);
+            continue;
+        }
         if (isInteractiveTerminateTool(tc))
             continue;
         if (tc.tool_call_status !== ToolCallStatus.Finished)
@@ -145,6 +192,7 @@ export function extractToolDetail(toolName, argsJson) {
         const args = JSON.parse(argsJson);
         const name = toolName.toLowerCase();
         return (programToolDetail(name, args) ??
+            showWidgetToolDetail(name, args) ??
             urlToolDetail(name, args) ??
             fileToolDetail(name, args) ??
             shellToolDetail(name, args) ??
@@ -156,6 +204,15 @@ export function extractToolDetail(toolName, argsJson) {
         // malformed JSON
     }
     return '';
+}
+/**
+ * `show_widget` carries large HTML strings in `args.html`; return `args.title`
+ * (or empty string when absent) so tool summaries never leak raw HTML markup.
+ */
+function showWidgetToolDetail(name, args) {
+    if (name !== SHOW_WIDGET_TOOL_NAME)
+        return undefined;
+    return typeof args.title === 'string' ? args.title.replace(/\n/g, ' ').trim() : '';
 }
 /**
  * run_code's first argument is the program source, so the generic first-string

@@ -284,6 +284,9 @@ function decodePluginSource(value) {
         (value.origin !== undefined && !Object.hasOwn(PLUGIN_SOURCE_ORIGINS, String(value.origin)))) {
         throw new Error('Frozen Session Agent Plugin source is invalid.');
     }
+    const displayName = optionalNonEmptyString(value.displayName, 'pluginSource.displayName');
+    const iconUrl = optionalNonEmptyString(value.iconUrl, 'pluginSource.iconUrl');
+    const darkIconUrl = optionalNonEmptyString(value.darkIconUrl, 'pluginSource.darkIconUrl');
     return {
         kind: 'plugin',
         pluginName: requiredNonEmptyString(value.pluginName, 'pluginSource.pluginName'),
@@ -292,6 +295,9 @@ function decodePluginSource(value) {
         scopedName: requiredNonEmptyString(value.scopedName, 'pluginSource.scopedName'),
         packageDigest: requiredNonEmptyString(value.packageDigest, 'pluginSource.packageDigest'),
         ...(value.origin === undefined ? {} : { origin: value.origin }),
+        ...(displayName === undefined ? {} : { displayName }),
+        ...(iconUrl === undefined ? {} : { iconUrl }),
+        ...(darkIconUrl === undefined ? {} : { darkIconUrl }),
     };
 }
 function validateProject(project) {

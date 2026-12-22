@@ -30,9 +30,28 @@ function ensureAppearanceBroadcasting() {
     onDesktopLanguageCommitted(broadcastDesktopLanguage);
     appearanceBroadcastingInitialized = true;
 }
+// Keep in sync with the renderer's Island srcdoc builder.
+const ISLAND_IFRAME_NAME = 'mcode-extension-island';
+const ALLOWED_SUBFRAME_URL_PATTERN = /^about:(?:srcdoc|blank)(?:[?#]|$)/i;
 function registerDesktopRenderer(window, kind, capabilities) {
     const { webContents } = window;
     registeredDesktopRenderers.set(webContents.id, { webContents, kind, capabilities });
+    // Pin Island identity across navigations, without restricting other subframes (e.g. previews).
+    const islandFrameTreeNodeIds = new Set();
+    webContents.on('will-frame-navigate', (details) => {
+        if (details.isMainFrame)
+            return;
+        const frame = details.frame;
+        if (frame?.name === ISLAND_IFRAME_NAME) {
+            islandFrameTreeNodeIds.add(frame.frameTreeNodeId);
+        }
+        if ((frame?.name === ISLAND_IFRAME_NAME ||
+            (typeof frame?.frameTreeNodeId === 'number' &&
+                islandFrameTreeNodeIds.has(frame.frameTreeNodeId))) &&
+            !ALLOWED_SUBFRAME_URL_PATTERN.test(details.url)) {
+            details.preventDefault();
+        }
+    });
     webContents.once('destroyed', () => {
         const registered = registeredDesktopRenderers.get(webContents.id);
         if (registered?.webContents === webContents) {

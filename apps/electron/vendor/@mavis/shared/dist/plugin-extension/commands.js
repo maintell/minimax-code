@@ -35,6 +35,7 @@ const RESERVED_COMMAND_NAMES = new Set([
     'new-bunny',
     'plan',
     'review',
+    'side',
     'sidechat',
     'turn-to-session',
 ]);
@@ -150,6 +151,8 @@ export function skillCommandKeys(skill) {
     const keys = new Set([commandNameKey(skill.name)]);
     if (skill.displayName !== undefined)
         keys.add(commandNameKey(skill.displayName));
+    for (const alias of skill.aliases ?? [])
+        keys.add(commandNameKey(alias));
     return [...keys];
 }
 const SLASH_COMMAND_INPUT = new RegExp(`^/(${COMMAND_NAME_SOURCE})(?:\\s(.*))?$`, 'su');

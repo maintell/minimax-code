@@ -1,13 +1,5 @@
 import { assertAgentHostCapabilityAvailable } from '../empty-dependencies.js';
 import { AgentEventAssociationError } from '../local-agent-host.js';
-export function validateRoutedTurnTools(tools) {
-    return tools.reduce((catalog, tool) => {
-        if (catalog.some((candidate) => candidate.def.name === tool.def.name)) {
-            throw new Error(`Duplicate tool name '${tool.def.name}' after v2 tool routing.`);
-        }
-        return [...catalog, tool];
-    }, []);
-}
 export function validateOptions(options) {
     assertAgentHostCapabilityAvailable('local-runtime-turn-runner', typeof options.runtime?.runTurn === 'function');
     assertAgentHostCapabilityAvailable('turn-execution-preparation', typeof options.executionPreparation?.prepare === 'function');

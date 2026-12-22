@@ -1,8 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
 import { getConfig } from '@mavis/config';
 import { LocalRuntimeApiHost } from './host.js';
 import { copyV2LayoutMigrationReceipt } from '../../infra/legacy-db/v2-migration.js';
 import { withEffectiveAdvisorConfig } from '../../infra/config/effective-advisor.js';
 import { withEffectiveBunnyConfig } from '../../infra/config/effective-bunny.js';
+import { withEffectiveGenUiConfig } from '../../infra/config/effective-gen-ui.js';
 import { withEffectiveMiniAppSuggestionConfig } from '../../infra/config/effective-miniapp-suggestion.js';
 import { withEffectivePromptSuggestionConfig } from '../../infra/config/effective-prompt-suggestion.js';
 import { updateLocalConfigFile } from '../../infra/config/update.js';
@@ -105,6 +107,7 @@ export function createLocalRuntimeHost(options) {
         configUpdater,
         hostDiagnosticsProvider: options.hostDiagnosticsProvider,
         remoteSessionHost: options.remoteSessionHost,
+        peerRuntimeHost: options.peerRuntimeHost,
         skillRegistryDiagnostics: options.skillRegistryDiagnostics,
         skillEnabledState: options.skillEnabledState,
         skillRuntime: options.skillRuntime,
@@ -187,15 +190,110 @@ function composeAccountHold(options, nowMs) {
 function gatewayAccountHoldStatusQuery(client) {
     return async (signal) => readAccountHoldStatusAnswer(await client.getGatewayJson(ACCOUNT_HOLD_STATUS_PATH, signal, ACCOUNT_HOLD_QUERY_TIMEOUT_MS));
 }
+function isPlainConfigObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+function readConfigPath(target, pathParts) {
+    let cursor = target;
+    for (const segment of pathParts) {
+        if (!isPlainConfigObject(cursor))
+            return undefined;
+        cursor = Reflect.get(cursor, segment);
+    }
+    return cursor;
+}
+function setConfigPath(base, pathParts, value) {
+    const [head, ...rest] = pathParts;
+    if (!head)
+        return base;
+    const clone = { ...base };
+    if (rest.length === 0) {
+        if (value === undefined)
+            Reflect.deleteProperty(clone, head);
+        else
+            Reflect.set(clone, head, value);
+        return clone;
+    }
+    const existingChild = Reflect.get(clone, head);
+    const childBase = isPlainConfigObject(existingChild) ? existingChild : {};
+    Reflect.set(clone, head, setConfigPath(childBase, rest, value));
+    return clone;
+}
+function extractUpdatedConfigPaths(body, preparedCommitPayload) {
+    const rawPaths = typeof body.field === 'string' && body.field.trim()
+        ? [body.field.trim()]
+        : Object.keys(preparedCommitPayload ?? body).filter((key) => key !== 'field' && key !== 'set' && key !== 'unset' && key !== 'merge');
+    const paths = [];
+    for (const rawPath of rawPaths) {
+        const parts = rawPath
+            .split('.')
+            .map((part) => part.trim())
+            .filter(Boolean);
+        const root = parts[0];
+        if (!root || root === 'dataDir' || root === 'provider')
+            continue;
+        paths.push(parts);
+    }
+    return paths;
+}
+function withCommittedFileConfigOverlay(rawGetter, rawUpdater) {
+    const overlaidPaths = new Map();
+    return {
+        configGetter: () => {
+            const base = rawGetter();
+            if (overlaidPaths.size === 0)
+                return base;
+            const liveDisk = getConfig();
+            let merged = { ...base };
+            for (const parts of overlaidPaths.values()) {
+                merged = setConfigPath(merged, parts, readConfigPath(liveDisk, parts));
+            }
+            return merged;
+        },
+        configUpdater: async (body, extraMutableRoots, preparedCommitPayload) => {
+            const result = await rawUpdater(body, extraMutableRoots, preparedCommitPayload);
+            const afterBase = rawGetter();
+            const afterIssues = Reflect.get(afterBase, 'configIssues');
+            const committedIssues = Reflect.get(result.config, 'configIssues');
+            const readsLiveFileConfig = Array.isArray(afterIssues) && afterIssues === committedIssues;
+            if (readsLiveFileConfig) {
+                // Hosts that already read getConfig() live (TUI, Electron) pick up file writes and
+                // external hot-reloads on their own while keeping process-scoped launch projections
+                // as the final boundary.
+                overlaidPaths.clear();
+                return result;
+            }
+            for (const parts of extractUpdatedConfigPaths(body, preparedCommitPayload)) {
+                const key = parts.join('.');
+                if (!isDeepStrictEqual(readConfigPath(afterBase, parts), readConfigPath(result.config, parts))) {
+                    overlaidPaths.set(key, parts);
+                }
+                else {
+                    overlaidPaths.delete(key);
+                }
+            }
+            return result;
+        },
+    };
+}
+function resolveBaseConfigBoundary(options) {
+    if (options.configGetter && !options.configUpdater) {
+        return withCommittedFileConfigOverlay(options.configGetter, updateLocalConfigFile);
+    }
+    return {
+        configGetter: options.configGetter ?? (() => getConfig()),
+        configUpdater: options.configUpdater ?? updateLocalConfigFile,
+    };
+}
 function resolveHostConfig(options, metricsClient) {
     // Every config this host hands out carries the effective prompt-suggestion
     // and Next Step opt-ins, the Bunny and advisor switches, the advisor's join
     // mode and review interval, and the signed-in account's MiniApp suggestion
     // switch.
+    const baseBoundary = resolveBaseConfigBoundary(options);
     const bunnyConfig = withEffectiveBunnyConfig({
         ...withEffectivePromptSuggestionConfig({
-            configGetter: options.configGetter ?? (() => getConfig()),
-            configUpdater: options.configUpdater ?? updateLocalConfigFile,
+            ...baseBoundary,
             getPromptSuggestionPolicy: options.getPromptSuggestionPolicy,
         }),
         getBunnyPolicy: options.getBunnyPolicy,
@@ -211,9 +309,13 @@ function resolveHostConfig(options, metricsClient) {
             ? { accountPreference: options.miniAppSuggestionAccountPreference }
             : {}),
     });
-    const config = withEffectiveAdvisorConfig({
+    const advisorConfig = withEffectiveAdvisorConfig({
         ...effective,
         getAdvisorPolicy: options.getAdvisorPolicy,
+    });
+    const config = withEffectiveGenUiConfig({
+        ...advisorConfig,
+        getGenUiPolicy: options.getGenUiPolicy,
     });
     // Read the warnings off the config this host actually runs on, not off the
     // global `getConfig()`. Both product entries derive their getter from

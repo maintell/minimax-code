@@ -65,6 +65,7 @@ async function runProgram(message, signalOwner) {
         maxToolCalls: message.limits.maxToolCalls,
         signal: signalOwner.signal,
         scriptRoots: message.scriptRoots,
+        ...(message.inputsJson === undefined ? {} : { inputsJson: message.inputsJson }),
         onScriptLoaded: (source) => post({ type: 'script_loaded', source }),
         onScriptRejected: (status) => post({ type: 'script_rejected', status }),
         onActivityChange: (active) => post({ type: 'activity', active }),

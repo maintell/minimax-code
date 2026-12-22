@@ -4,8 +4,9 @@ import { LocalModelProviderError, resolveRequestedSessionModel, } from '../../..
 import { MINIAPP_AGENT_NAME, MINIAPP_AGENT_PURPOSE_PREFIX, MiniAppAgentError, } from '../contracts.js';
 import { modelSelectionFromRecord, sessionModelFields } from '../model-selection.js';
 import { ABORT_SETTLE_TIMEOUT_MS, ABORTED, beforeDispatch, confirmCancelled, errorFields, finish, followOwnedTurn, nextTurnFrame, outcomeUnknown, pendingQuestionOf, prepend, readNumber, readString, settleAbortedTurn, TIMED_OUT, timeoutPromise, withTurnStream, } from './turn-follow.js';
-import { runWhenBusy, startIfIdle } from './when-busy.js';
-import { findObservableSession, lastAssistantText, listObservableSessions, observeAllSessions, observeOneSession, } from './session-observe.js';
+import { watchTurnTerminals } from './turn-terminals.js';
+import { reportOwnTurn, runWhenBusy, startIfIdle } from './when-busy.js';
+import { findObservableSession, isListed, lastAssistantText, listObservableSessions, observeAllSessions, observeOneSession, } from './session-observe.js';
 /** Upper bound on delegated-session hops walked to find a Mini App root. */
 const MAX_MINIAPP_ROOT_HOPS = 16;
 /** Binds the Mini App Agent gateway to SessionSystem records/stream and TurnSystem steering. */
@@ -68,6 +69,10 @@ export function createMiniAppAgentSessionPorts(options) {
             };
         }),
         runTurn: (input) => runMiniAppAgentTurn(options, input),
+        resolveWritableUserSession: (sessionId) => beforeDispatch(options, { stage: 'resolve-user-session', sessionId }, async () => {
+            requireWritableUserSession(await options.repository.get(sessionId));
+        }),
+        runHostTurn: (input) => runMiniAppHostTurn(options, input),
         answerQuestion: (input) => answerMiniAppAgentQuestion(options, input),
         replyPermission: (input) => replyMiniAppAgentPermission(options, input),
         subscribePermissionAsks: (listener) => options.eventBus.subscribe({
@@ -82,6 +87,14 @@ export function createMiniAppAgentSessionPorts(options) {
         observeSession: (input) => observeOneSession(options, input),
         observeSessions: (input) => observeAllSessions(options, input),
     };
+}
+/**
+ * The follow helpers report the union of both contracts; each entry only ever produces its own
+ * caller's events: a Mini App session's run always knows its model, and a user's session never
+ * reports an ask to the Mini App.
+ */
+function followEvents(onEvent) {
+    return onEvent ? { onEvent: onEvent } : {};
 }
 async function listModelOptions(options) {
     return (await options.models.list())
@@ -180,6 +193,48 @@ async function modelBeforeDispatch(options, sessionId) {
             return (await resolveDefaultSessionModel(options)).selection;
         }));
 }
+function requireWritableUserSession(record) {
+    if (!record || !isListed(record) || record.archived) {
+        throw new MiniAppAgentError('SESSION_NOT_FOUND', 'Mini App session not found');
+    }
+    return record;
+}
+/** Re-verifies at delivery gates that the session was not archived or removed after earlier awaits. */
+function recheckWritableUserSession(options, sessionId) {
+    return beforeDispatch(options, { stage: 'recheck-user-session', sessionId }, async () => {
+        requireWritableUserSession(await options.repository.get(sessionId));
+    });
+}
+/**
+ * The model a turn of a user's session reports: its own, else the runtime default it would run
+ * on. Only for reporting: a model read failure leaves it unknown rather than keeping the text from
+ * the session, while an archived or deleted record seen along the way still rejects.
+ */
+async function optionalModelBeforeDispatch(options, sessionId) {
+    let record;
+    try {
+        record = await options.repository.get(sessionId);
+    }
+    catch (error) {
+        options.logger.warn({ stage: 'read-session-model', sessionId, ...errorFields(error) }, 'Mini App session run could not read the session model');
+        return undefined;
+    }
+    const writable = requireWritableUserSession(record);
+    // A channel session resolves its bound Agent's model at Turn admission, so the session row's
+    // recorded effectiveModel from an earlier turn can be stale until the next turn commits.
+    if (writable.sessionKind === 'channel')
+        return undefined;
+    const recorded = modelSelectionFromRecord(writable);
+    if (recorded)
+        return recorded;
+    try {
+        return (await resolveDefaultSessionModel(options)).selection;
+    }
+    catch (error) {
+        options.logger.warn({ stage: 'resolve-default-model', sessionId, ...errorFields(error) }, 'Mini App session run could not tell the model the turn runs on');
+        return undefined;
+    }
+}
 /** Walks delegated child sessions up to the Mini App session that owns them (bounded, cycle-safe). */
 export async function resolveMiniAppRoot(options, sessionId) {
     const seen = new Set();
@@ -202,16 +257,50 @@ export async function resolveMiniAppRoot(options, sessionId) {
 const CONTINUATION_START_TIMEOUT_MS = 15_000;
 async function runMiniAppAgentTurn(options, input) {
     const model = await modelBeforeDispatch(options, input.sessionId);
-    const follow = { ...input, model };
+    const { onEvent, ...rest } = input;
+    const follow = { ...rest, model, ...followEvents(onEvent) };
     // Subscribe before delivering; the iterator buffers frames until the turnId is known.
     return withTurnStream(options, input, async (source, aborted) => {
         const startedAtMs = options.nowMs();
         if (input.whenBusy !== undefined) {
             return runWhenBusy(options, follow, { source, aborted, startedAtMs });
         }
-        const turnId = await activateTurn(options, input);
+        const turnId = await activateTurn(options, follow);
         return followOwnedTurn(options, follow, { source, turnId, aborted, startedAtMs });
     });
+}
+/**
+ * `session.run`: `runTurn` in a user's session, which keeps its model and answers its own asks.
+ * A detach (the caller went away) ends the follow, never the turn.
+ */
+async function runMiniAppHostTurn(options, input) {
+    const { sessionId, signal, detachSignal } = input;
+    // Before any delivery, so the end of a turn the text joins cannot go unseen.
+    const terminals = watchTurnTerminals(options, sessionId);
+    const { onEvent, ...rest } = input;
+    const stops = [signal, detachSignal].filter((entry) => !!entry);
+    try {
+        return await withTurnStream(options, { sessionId, ...(stops.length > 0 ? { signal: AbortSignal.any(stops) } : {}) }, async (source, aborted) => {
+            const model = await optionalModelBeforeDispatch(options, sessionId);
+            const follow = {
+                ...rest,
+                model,
+                ...followEvents(onEvent),
+                includePendingQuestion: false,
+                terminals,
+                recheckTarget: () => recheckWritableUserSession(options, sessionId),
+            };
+            const startedAtMs = options.nowMs();
+            if (input.whenBusy !== undefined) {
+                return runWhenBusy(options, follow, { source, aborted, startedAtMs });
+            }
+            const turnId = await activateTurn(options, follow);
+            return followOwnedTurn(options, follow, { source, turnId, aborted, startedAtMs });
+        });
+    }
+    finally {
+        terminals.dispose();
+    }
 }
 /**
  * Answers the questionnaire the session paused on and follows the continuation turn the
@@ -234,7 +323,8 @@ async function answerMiniAppAgentQuestion(options, input) {
         throw new MiniAppAgentError('REQUEST_NOT_FOUND', 'Mini App Agent question is not pending');
     }
     const model = await modelBeforeDispatch(options, sessionId);
-    const follow = { ...input, model };
+    const { onEvent, ...rest } = input;
+    const follow = { ...rest, model, ...followEvents(onEvent) };
     return withTurnStream(options, input, async (source, aborted) => {
         const startedAtMs = options.nowMs();
         input.beforeDelivery?.();
@@ -339,10 +429,13 @@ function projectPermissionAsk(payload) {
 async function activateTurn(options, input) {
     const started = await startIfIdle(options, input);
     if (started.kind === 'busy') {
-        // A call cancelled or switched off meanwhile reports that refusal rather than a busy session.
+        // A call cancelled, switched off or targeting a session archived meanwhile reports that refusal rather than busy.
+        input.beforeDelivery?.();
+        await input.recheckTarget?.();
         input.beforeDelivery?.();
         throw new MiniAppAgentError('BUSY', 'Mini App Agent session is busy', true, 'session_busy');
     }
+    reportOwnTurn(options, input, started);
     return started.turnId;
 }
 /**

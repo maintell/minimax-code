@@ -78,11 +78,12 @@ const renderer = BUNNY_AGENT_RENDERER_ENTRY[1];
 /** The files beside `system-prompt.md` that the renderer reads. */
 const COMPANION_FILES = ['memory-policy.md', 'runtime-facts.md', 'verdict-discipline.md'];
 /** @internal Exported only for focused tests. */
-export const BUNNY_PROMPT_SWITCHES = [false, true].flatMap((bunnyHelperAgents) => [false, true].flatMap((bunnyMemory) => [false, true].map((bunnyVerdictGate) => ({
-    bunnyHelperAgents,
-    bunnyMemory,
-    bunnyVerdictGate,
-}))));
+export const BUNNY_PROMPT_SWITCHES = Array.from({ length: 16 }, (_, mask) => ({
+    bunnyHelperAgents: Boolean(mask & 8),
+    bunnyMemory: Boolean(mask & 4),
+    bunnyVerdictGate: Boolean(mask & 2),
+    bunnyNonZhLocale: Boolean(mask & 1),
+}));
 /** A companion file the bundle may not ship is simply left out. */
 async function copyIfPresent(from, to, name) {
     try {

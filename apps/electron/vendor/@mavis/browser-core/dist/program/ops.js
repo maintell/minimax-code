@@ -1,5 +1,5 @@
 import { platformModifier, splitKeyCombo } from '../browser-action-helpers.js';
-import { MainFrameNavigationPending, pendingLoadFacts, pendingNavigationResult, } from '../browser-main-frame-load.js';
+import { MainFrameNavigationPending, pendingLoadFacts, pendingNavigationReport, pendingNavigationResult, } from '../browser-main-frame-load.js';
 import { selectMutationFailure, SELECT_MUTATION_FUNCTION } from '../browser-extended-actions.js';
 import { ensureMainFrameKnown, sendMainFrameNavigationCommand, watchMainFrameNavigation, } from '../browser-navigation-watch.js';
 import { deliverInputRelease } from '../browser-held-input.js';
@@ -66,6 +66,8 @@ export class BrowserProgramOps {
                 return this.click(op.target, op.op === 'dblclick' ? 2 : 1, this.actionTimeout(op));
             case 'hover':
                 return this.hover(op.target, this.actionTimeout(op));
+            case 'scrollIntoView':
+                return this.scrollIntoView(op.target, this.actionTimeout(op));
             case 'check':
             case 'uncheck':
                 return this.setChecked(op.target, op.op === 'check', this.actionTimeout(op));
@@ -345,6 +347,17 @@ export class BrowserProgramOps {
         this.host.invalidateObservation();
         return { success: true, value: {}, effect: { dispatched: true } };
     }
+    /**
+     * locator.scrollIntoViewIfNeeded(): waits for the element to be visible and
+     * scrolls it to the middle of the viewport unless it is already in view, as
+     * Playwright's does; covered or moving elements are fine. Bench: 20 programs
+     * failed calling it (lazy review sections, a screenshot of one block).
+     */
+    async scrollIntoView(target, timeoutMs) {
+        await retryUntilOk(this.state, target, { kind: 'probe', checks: { scroll: true } }, timeoutMs);
+        this.host.invalidateObservation();
+        return { success: true, value: {} };
+    }
     async setChecked(target, checked, timeoutMs) {
         const before = await retryUntilOk(this.state, target, { kind: 'checkState' }, timeoutMs);
         if (before.checkable !== true) {
@@ -516,10 +529,16 @@ export class BrowserProgramOps {
         if ((await at({ kind: 'focused' })).focused !== true) {
             throw notActionable(describeProgramLocator(target), 'not_focusable', timeoutMs);
         }
+        // A code editor selects all on its own key and takes the text as a paste:
+        // inserted text is typed, and Monaco indents each new line.
+        const codeEditor = prepared.mode === 'codeEditor';
+        if (codeEditor)
+            await this.host.dispatchKey('a', ['Control']);
         if (value === '')
             await this.host.dispatchKey('Backspace', []);
-        else
+        else if (!codeEditor || (await at({ kind: 'pasteCodeEditor', value })).pasted !== true) {
             await cdp(this.state, 'Input.insertText', { text: value });
+        }
         return this.verifyFill(value, generation, at);
     }
     /** A controlled field may apply the value a tick later, so a mismatch is read again twice. */
@@ -547,9 +566,20 @@ export class BrowserProgramOps {
         };
     }
     async type(target, value, timeoutMs) {
-        if (target)
-            await retryUntilOk(this.state, target, { kind: 'focus' }, timeoutMs);
-        await cdp(this.state, 'Input.insertText', { text: value });
+        const focused = target
+            ? await retryUntilOk(this.state, target, { kind: 'focus' }, timeoutMs)
+            : undefined;
+        // A code editor takes the text as a paste, kept as it is (see fill),
+        // whether addressed by locator or typed at the currently focused editor.
+        const pasted = value !== '' &&
+            (target !== undefined
+                ? focused?.codeEditor === true &&
+                    (await callAtLocator(this.state, target, { kind: 'pasteCodeEditor', value })).pasted ===
+                        true
+                : (await callProgramPage(this.state, { kind: 'pasteFocusedCodeEditor', value })).pasted ===
+                    true);
+        if (!pasted)
+            await cdp(this.state, 'Input.insertText', { text: value });
         this.host.invalidateObservation();
         return { success: true, value: {}, effect: { dispatched: true } };
     }
@@ -826,8 +856,29 @@ export class BrowserProgramOps {
             },
         };
     }
+    /**
+     * page.url() and page.title() answer even while a new document is still
+     * loading (as Playwright's do): after waiting for the commit within the op
+     * timeout, a load still pending gets the committed entry from the browser's
+     * history, which needs no renderer, and the step says the page shown is the
+     * one from before that load. Bench: 23 programs failed on page.url() after
+     * a forum submit whose next page took 40 s.
+     */
     async pageFact(fact, timeoutMs) {
-        await awaitMainFrameCommit(this.state, Date.now() + timeoutMs);
+        const load = this.state.mainFrameLoad;
+        if (load?.pending)
+            await load.waitForCommit(timeoutMs, this.state.commandSignal);
+        const pending = load?.pending;
+        if (pending) {
+            const history = await cdp(this.state, 'Page.getNavigationHistory');
+            const entry = history.entries[history.currentIndex];
+            return {
+                success: true,
+                url: entry?.url ?? '',
+                value: (fact === 'url' ? entry?.url : entry?.title) ?? '',
+                pendingNavigation: pendingNavigationReport(pending),
+            };
+        }
         const page = await callProgramPage(this.state, { kind: 'page' });
         return { success: true, url: asString(page.url), value: asString(page[fact]) };
     }

@@ -504,6 +504,13 @@ function applyMutations(current, mutations, updatedAtMs) {
     };
     for (const mutation of mutations)
         applyMutation(draft, mutation);
+    // Replacing an asset removes and re-adds the same node in one operation. Array order
+    // breaks zIndex ties, so keep existing nodes in place and append only genuinely new ids.
+    if (mutations.some((mutation) => mutation.kind === 'remove_node') &&
+        mutations.some((mutation) => mutation.kind === 'add_file')) {
+        const order = new Map(current.nodes.map(({ id }, index) => [id, index]));
+        draft.nodes.sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
+    }
     // Membership is checked once on the final state: UI history diffs remove, update and
     // add related layers in that order inside one operation.
     validateCanvasHierarchy(draft);

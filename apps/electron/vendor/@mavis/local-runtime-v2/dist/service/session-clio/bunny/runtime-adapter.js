@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
 import { EvalTurnStatus } from '@mavis/shared/session-clio';
 import { bunnyAssignmentTasks, bunnySpaces, bunnySpaceSessions, } from '../../../infra/db/schema/bunny-store.js';
 import { messageRows } from '../../../infra/db/schema/messages.js';
@@ -7,7 +7,11 @@ import { attributeBunnyMainTurn, isBunnyHumanSource, normalizeQuoteText, } from 
 const ACTIVE_SESSION_STATUSES = new Set(['started', 'running', 'queued']);
 function createBunnySpaceLookupFromDb(bunnyDb) {
     const spaceSet = new Set();
-    for (const row of bunnyDb.select({ id: bunnySpaces.id }).from(bunnySpaces).all()) {
+    for (const row of bunnyDb
+        .select({ id: bunnySpaces.id })
+        .from(bunnySpaces)
+        .where(isNull(bunnySpaces.deletedAtMs))
+        .all()) {
         spaceSet.add(row.id);
     }
     const sessionToSpace = new Map();
@@ -43,6 +47,14 @@ function isPendingAssignmentTask(task) {
 export function createBunnySpaceActivityPort(input) {
     return {
         getSpaceActivity(spaceId) {
+            const spaceRow = input.bunnyDb
+                .select({ deletedAtMs: bunnySpaces.deletedAtMs })
+                .from(bunnySpaces)
+                .where(eq(bunnySpaces.id, spaceId))
+                .get();
+            if (spaceRow?.deletedAtMs != null) {
+                return { hasPendingTasks: false, lastTaskActiveAtMs: spaceRow.deletedAtMs };
+            }
             const boundSessions = input.bunnyDb
                 .select({ sessionId: bunnySpaceSessions.sessionId })
                 .from(bunnySpaceSessions)
@@ -367,6 +379,13 @@ export function createBunnySessionClioTurnObserver(input) {
                     .where(eq(bunnySpaceSessions.sessionId, sessionId))
                     .get();
                 if (boundSpace) {
+                    const activeSpace = input.bunnyDb
+                        .select({ id: bunnySpaces.id })
+                        .from(bunnySpaces)
+                        .where(and(eq(bunnySpaces.id, boundSpace.spaceId), isNull(bunnySpaces.deletedAtMs)))
+                        .get();
+                    if (!activeSpace)
+                        return;
                     await settleTaskSessionTurn({
                         ...input,
                         spaceId: boundSpace.spaceId,

@@ -107,35 +107,4 @@ export function returnValueDrops(message) {
         : paths.length;
     return count > 0 ? { droppedUndefinedPaths: paths, droppedUndefinedCount: count } : {};
 }
-/**
- * @internal Exported only for focused tests; callers use guestFailureHint.
- *
- * `tools.mcp__mcode-browser__group_status(...)` is valid JavaScript that reads as
- * `tools.mcp__mcode - browser__group_status(...)`, so the program fails with
- * "'browser__group_status' is not defined" and the model cannot tell why. Plugin MCP
- * servers are mostly named with "-" (mcode-browser, chrome-devtools, email-workbench), and
- * a model that had just read the plugin Skill still wrote the dot form. When a failed
- * program used dot access on such a tool name, name the bracket form in the error.
- */
-export function hyphenatedToolNameHint(code, toolNames) {
-    const used = [];
-    for (const name of toolNames) {
-        if (name.includes('-') && dotAccess(name).test(code))
-            used.push(name);
-    }
-    if (used.length === 0)
-        return undefined;
-    const shown = used.slice(0, 3);
-    return `A tool name containing "-" needs bracket access: JavaScript reads tools.${shown[0]} as a subtraction. Write ${shown.map((name) => `tools["${name}"]`).join(', ')} instead.`;
-}
-/** The hint for a program that failed inside the guest, or undefined. */
-export function guestFailureHint(result, code, tools) {
-    if (result.status === 'completed' || result.error?.code !== 'guest_error')
-        return undefined;
-    return hyphenatedToolNameHint(code, tools.map((tool) => tool.name));
-}
-function dotAccess(name) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`\\.\\s*${escaped}(?![\\w$-])`);
-}
 //# sourceMappingURL=outer-result-text.js.map

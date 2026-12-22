@@ -9,8 +9,11 @@ import { createCanonicalAgentHostSteeringInput } from '../../canonical-user-inpu
 import { escapeXmlAttribute } from '../../xml-attribute.js';
 import { buildSpaceReferenceAttachmentBody, isNativeAssetNodeId, } from '../../preparation/system-prompt/prompt-blocks.js';
 import { peerSessionEnvelope } from './peer-session-envelope.js';
+function hasLocalWorkspaceCopy(prepared) {
+    return prepared.hasLocalCopy !== false && !prepared.spaceReference;
+}
 export function toBrowserAssets(attachments) {
-    return attachments.flatMap(({ prepared }) => prepared
+    return attachments.flatMap(({ prepared }) => prepared && hasLocalWorkspaceCopy(prepared)
         ? [{ filePath: prepared.filePath, fileName: prepared.fileName, mimeType: prepared.mimeType }]
         : []);
 }
@@ -46,7 +49,18 @@ export function validatePreparedAttachment(attachment) {
     if (!hasValidInlineMedia(attachment.inlineMedia)) {
         throw new TypeError('Attachment materializer returned invalid v2 media facts.');
     }
+    if (!hasValidSpaceReference(attachment.spaceReference)) {
+        throw new TypeError('Attachment materializer returned invalid v2 Space reference facts.');
+    }
     return attachment;
+}
+function hasValidSpaceReference(ref) {
+    if (!ref)
+        return true;
+    return (typeof ref.driveNodeId === 'string' &&
+        Boolean(ref.driveNodeId.trim()) &&
+        (ref.drivePath === undefined || typeof ref.drivePath === 'string') &&
+        (ref.sizeBytes === undefined || (Number.isFinite(ref.sizeBytes) && ref.sizeBytes >= 0)));
 }
 function hasValidPreparedAttachmentFields(attachment) {
     return (Boolean(attachment) &&
@@ -94,10 +108,16 @@ function renderAttachmentElement(entry, context) {
     return referenceOnlyAttachmentElement(entry);
 }
 function attachmentReminderLeadLines(entries) {
-    if (entries.some((entry) => entry.prepared)) {
+    if (entries.some((entry) => entry.prepared && hasLocalWorkspaceCopy(entry.prepared))) {
         return [
             'The user provided local attachments for this turn. Use the exact file paths below and do not guess filenames.',
             'Attachments marked inline="true" are also attached to this message as media, in the order listed.',
+        ];
+    }
+    if (entries.some((entry) => entry.prepared && !hasLocalWorkspaceCopy(entry.prepared))) {
+        return [
+            'The user provided attachments for this turn that have no local workspace copies; do not guess file paths.',
+            'Attachments marked inline="true" are attached to this message as media, in the order listed.',
         ];
     }
     if (entries.some((entry) => isReferenceOnlyAttachment(entry.attachment))) {
@@ -144,6 +164,53 @@ function unavailableAttachmentLines(attachment, mimeType, kind) {
         'This attachment was not retrieved properly and has no local or Space copy. Do not guess or fabricate its contents. Let the user know that the attachment was not received properly and suggest uploading it again.',
     ];
 }
+function preparedSpaceReferenceLine(prepared) {
+    const ref = prepared.spaceReference;
+    if (!ref || !isNativeAssetNodeId(ref.driveNodeId))
+        return undefined;
+    const body = buildSpaceReferenceAttachmentBody({
+        folder: false,
+        mimeType: prepared.mimeType,
+        image: prepared.kind === 'image',
+        driveNodeId: ref.driveNodeId,
+        drivePath: ref.drivePath,
+        sizeBytes: ref.sizeBytes,
+    });
+    const first = body.lines[0];
+    return first?.startsWith('[space:') ? first : undefined;
+}
+function noLocalCopyInlineLine(kind, inlineIndex, hasSpaceRef) {
+    const resizeNote = kind === 'image' ? ' The inline copy may be resized or re-encoded.' : '';
+    const tail = hasSpaceRef
+        ? 'It was not written to the local workspace; if you need to process the original file in the workspace with scripts or tools, download it from Space via space_download using its node_id.'
+        : 'It has no local workspace copy; do not guess local file paths.';
+    return `This media attachment is provided inline as media item ${inlineIndex} of this message.${resizeNote} ${tail}`;
+}
+function noLocalCopyWorkflowLines(prepared, inlineIndex, rejectedReason) {
+    const spaceRefLine = preparedSpaceReferenceLine(prepared);
+    const prefix = spaceRefLine ? [spaceRefLine] : [];
+    if (inlineIndex !== undefined) {
+        return [...prefix, noLocalCopyInlineLine(prepared.kind, inlineIndex, Boolean(spaceRefLine))];
+    }
+    if (rejectedReason !== undefined) {
+        const tail = spaceRefLine
+            ? 'Use space_download with its node_id if you need to download it and create a corrected copy in the workspace.'
+            : 'Ask the user for a corrected file if needed.';
+        return [
+            ...prefix,
+            `This ${prepared.kind} is not provided inline because the model provider would reject it: ${rejectedReason}. It has no local workspace copy. ${tail}`,
+        ];
+    }
+    if (spaceRefLine) {
+        return [
+            ...prefix,
+            'This media attachment was not provided inline and has no local workspace copy. Use space_download with its node_id when you need to inspect or process it in the workspace.',
+        ];
+    }
+    return [
+        'This media attachment could not be loaded inline and has no local or Space copy. Do not guess its contents; suggest uploading it again if needed.',
+    ];
+}
 function preparedAttachmentElement(entry, prepared, context) {
     const key = attachmentKey(entry.messageIndex, prepared);
     const inlined = context.inlinedKeys.has(key);
@@ -153,6 +220,14 @@ function preparedAttachmentElement(entry, prepared, context) {
     const dimensionNote = context.dimensionNotes.get(key);
     const rejectedReason = inlined ? undefined : context.rejectedReasons.get(key);
     const inlineIndex = inlined ? context.inlineCount : undefined;
+    if (!hasLocalWorkspaceCopy(prepared)) {
+        return [
+            `<attachment name="${escapeXmlAttribute(prepared.fileName)}" mime="${escapeXmlAttribute(prepared.mimeType)}" message_index="${entry.messageIndex + 1}" kind="${prepared.kind}" inline="${inline}">`,
+            ...noLocalCopyWorkflowLines(prepared, inlineIndex, rejectedReason),
+            ...(dimensionNote ? [dimensionNote] : []),
+            '</attachment>',
+        ].join('\n');
+    }
     return [
         `<attachment name="${escapeXmlAttribute(prepared.fileName)}" mime="${escapeXmlAttribute(prepared.mimeType)}" path="${escapeXmlAttribute(prepared.filePath)}" message_index="${entry.messageIndex + 1}" kind="${prepared.kind}" inline="${inline}">`,
         rejectedReason === undefined

@@ -143,6 +143,9 @@ export class SubscriberRegistry {
     close() {
         [...this.subscribers.values()].forEach((subscriber) => subscriber.close());
     }
+    get size() {
+        return this.subscribers.size;
+    }
     remove(id) {
         this.subscribers.delete(id);
     }

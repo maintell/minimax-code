@@ -117,7 +117,7 @@ let CloudSkillTool = (() => {
             if (content === null) {
                 return notFound(ctx.sessionId, hostedName);
             }
-            return skillFound(hostedName, content, join(skillsDir, hostedName), 'hosted');
+            return skillFound(hostedName, content, join(skillsDir, hostedName), 'hosted', selected?.source === 'hosted' && selected.mutable === true ? { mutable: true } : undefined);
         }
     };
     return CloudSkillTool = _classThis;

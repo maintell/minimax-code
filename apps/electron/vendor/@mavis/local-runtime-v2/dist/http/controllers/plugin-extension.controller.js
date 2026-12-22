@@ -1,4 +1,4 @@
-import { COMMAND_ARGS_MAX, COMMAND_NAME_PATTERN, COMMAND_OUTCOMES, commandRunOutcome, } from '@mavis/shared/plugin-extension';
+import { COMMAND_ARGS_MAX, COMMAND_NAME_PATTERN, COMMAND_OUTCOMES, commandRunOutcome, ISLAND_LIMITS, } from '@mavis/shared/plugin-extension';
 import { AppError } from '../errors.js';
 import { PluginExtensionControllerBase } from '../generated/plugin-extension-controller-base.gen.js';
 /**
@@ -10,6 +10,8 @@ export const EXTENSION_FACADE_ERROR_STATUS = {
     EXTENSION_REQUEST_INVALID: 400,
     /** An answer that came after the query settled; the renderer has nothing left to do. */
     EXTENSION_QUERY_UNKNOWN: 404,
+    /** The session published no Island of the plugin with that bundle, or its grace ran out. */
+    EXTENSION_ISLAND_BUNDLE_NOT_FOUND: 404,
     EXTENSION_DISABLED: 409,
     ACTIVATION_RETIRED: 409,
     INVOCATION_SETTLED: 409,
@@ -135,6 +137,38 @@ class PluginExtensionController extends PluginExtensionControllerBase {
         const { text } = await mapFacadeError(() => facade.runCommand({ sessionId, command, args }));
         return text === undefined ? {} : { text };
     }
+    async getExtensionIslandBundle(_ctx, req) {
+        const facade = this.requireFacade();
+        const input = {
+            sessionId: requireText(req.sessionId, 'session_id'),
+            pluginId: requireText(req.pluginId, 'plugin_id'),
+            hash: requireText(req.hash, 'hash'),
+        };
+        const bundle = await mapFacadeError(() => facade.islandBundle(input));
+        return { hash: bundle.hash, modulePaths: [...bundle.modulePaths], code: bundle.code };
+    }
+    /** `surface.post` of a mounted Island; `props_json` is the first valid `{ props }` answered. */
+    async sendExtensionIslandMessage(_ctx, req) {
+        const facade = this.requireFacade();
+        const dataJson = requireString(req.dataJson, 'data_json');
+        if (dataJson.length > ISLAND_LIMITS.maxPostChars) {
+            throw invalidRequest(`data_json must be at most ${ISLAND_LIMITS.maxPostChars} characters.`);
+        }
+        const input = { ...toIslandRef(req), dataJson };
+        const result = await mapFacadeError(() => facade.islandMessage(input));
+        return result.propsJson === undefined
+            ? { handled: result.handled }
+            : { handled: result.handled, propsJson: result.propsJson };
+    }
+    async reportExtensionIslandFault(_ctx, req) {
+        const facade = this.requireFacade();
+        const input = {
+            ...toIslandRef(req),
+            phase: toFaultPhase(req.phase),
+            reason: requireString(req.reason, 'reason'),
+        };
+        return mapFacadeError(() => facade.islandFault(input));
+    }
     async subscribeExtensionStream(ctx, req) {
         if (!this.facade) {
             return {
@@ -172,6 +206,29 @@ function toSiteRef(req) {
         key: requireText(req.key, 'key'),
     };
 }
+function toIslandRef(req) {
+    const site = toSiteRef(req);
+    const { incarnation } = req;
+    if (typeof incarnation !== 'number' || !Number.isSafeInteger(incarnation) || incarnation < 1) {
+        throw invalidRequest('incarnation must be a positive integer.');
+    }
+    const islandKey = requireString(req.islandKey, 'island_key');
+    if (islandKey.length < 1 || islandKey.length > ISLAND_LIMITS.maxKeyLength) {
+        throw invalidRequest(`island_key must contain 1 to ${ISLAND_LIMITS.maxKeyLength} characters.`);
+    }
+    return {
+        ...site,
+        incarnation,
+        pluginId: requireText(req.pluginId, 'plugin_id'),
+        islandKey,
+        modulePath: requireText(req.modulePath, 'module_path'),
+    };
+}
+function toFaultPhase(phase) {
+    if (phase === 'load' || phase === 'render' || phase === 'run')
+        return phase;
+    throw invalidRequest('phase must be load, render or run.');
+}
 function toGestureInput(kind, req) {
     const base = { ...toSiteRef(req), kind, plugin: requireText(req.plugin, 'plugin') };
     if (req.renderSeq === undefined || req.handle === undefined) {
@@ -205,6 +262,12 @@ function toWireSnapshot(snapshot) {
             ...(entry.slot !== undefined ? { slot: entry.slot } : {}),
             ...(entry.entry !== undefined ? { entry: entry.entry } : {}),
         })),
+        renderHooks: snapshot.renderHooks.map((hook) => ({
+            slot: hook.slot,
+            ...(hook.matcher !== undefined ? { matcher: { ...hook.matcher } } : {}),
+            ...(hook.paused ? { paused: true } : {}),
+            pluginOrd: hook.pluginOrd,
+        })),
     };
 }
 function toWireRender(result) {
@@ -217,6 +280,7 @@ function toWireRender(result) {
                 ...(result.coreProps !== undefined
                     ? { corePropsJson: JSON.stringify(result.coreProps) }
                     : {}),
+                ...(result.islandBundles ? { islandBundles: { ...result.islandBundles } } : {}),
             };
         case 'hostDefault':
             return {

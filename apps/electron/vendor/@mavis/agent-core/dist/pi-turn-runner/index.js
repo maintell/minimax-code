@@ -30,8 +30,8 @@ export { createNetworkWaitWindow, refusalCooldownMs } from './llm-retry-support.
 export { createLLMCallPreemption, LLM_CALL_PREEMPTED_CUSTOM_TYPE, LLM_CALL_PREEMPTED_NOTICE, } from './llm-preemption.js';
 export { createPiTurnHistogramBucketsByName, recordPiLLMCallMetrics } from './metrics.js';
 export { TURN_REQUEST_PHASE, createTurnVisibleTextMark, parseGatewayServerTiming, readTurnRequestPhase, withTurnRequestPhase, } from './turn-timing.js';
-export { findDegenerateImageReason, normalizeOutboundMessagesForModel, projectAgentMessagesForModel, removeOrphanToolResults, thinkingToPortableText, } from './outbound-message-normalizer.js';
-export { DEFAULT_MAX_IMAGES_PER_REQUEST, limitRequestImages, listRequestImages, knownMaxImagesPerRequestForBaseUrl, normalizeMaxImagesPerRequest, replaceRequestImages, resolveMaxImagesPerRequest, } from './request-image-limit.js';
+export { findDegenerateImageReason, immediateSendBatchId, normalizeOutboundMessagesForModel, projectAgentMessagesForModel, removeOrphanToolResults, thinkingToPortableText, } from './outbound-message-normalizer.js';
+export { canResolveGatewayFileUploadEndpoint, DEFAULT_MAX_IMAGES_PER_REQUEST, resolveGatewayFileUploadEndpoint, hasExternalRequestMediaRefs, limitRequestImages, listRequestImages, knownMaxImagesPerRequestForBaseUrl, normalizeMaxImagesPerRequest, replaceRequestImages, resolveMaxImagesPerRequest, } from './request-image-limit.js';
 export { describeVideoContainerProblem, findVideoContainerProblem } from './video-container.js';
 export { findProviderVideoProblem, omitUnsampleableVideosForModel, } from './video-sampling-guard.js';
 export { resolveRequestMediaSupport } from './request-media-support.js';

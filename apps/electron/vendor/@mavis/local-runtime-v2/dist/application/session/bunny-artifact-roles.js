@@ -7,24 +7,31 @@ import { artifactRoleContextFor, isAssignedByBunny, } from '../../service/sessio
  *
  * @internal Exported only for focused tests.
  */
-export async function bunnyArtifactRoleContext(delivered, sessionSystem, sessionId) {
+export async function bunnyArtifactRoleContext(delivered, sessionSystem, sessionId, externalTaskMarks) {
     const session = await sessionSystem.repositories.sessions.get(sessionId);
     if (!session)
         return undefined;
     if (isBunnyAgentName(session.agentName))
         return { coordinator: true, attachedByBunny: [] };
-    const assignment = await sessionSystem.repositories.assignmentTasks.get(sessionId);
-    if (!assignment || !isAssignedByBunny(assignment))
+    const local = await sessionSystem.repositories.assignmentTasks.get(sessionId);
+    const assignment = local ?? externalTaskMarks?.([sessionId])?.get(sessionId);
+    if (!assignment) {
+        return sessionSystem.artifactCatalog?.library.sessionSpace(sessionId)
+            ? { coordinator: true, attachedByBunny: [] }
+            : undefined;
+    }
+    if (!isAssignedByBunny(assignment))
         return undefined;
     const assets = delivered(sessionId);
-    const context = await artifactRoleContextFor(assignment.completion, assets, () => delivered(assignment.assignerSessionId));
-    const taskDeclarations = new Map(assets.flatMap(({ path, role }) => role ? [[path, role]] : []));
+    // An external coordinator's attachments belong to another Runtime, even for the same ID.
+    const context = await artifactRoleContextFor(assignment.completion, assets, () => local ? delivered(local.assignerSessionId) : []);
+    const taskDeclarations = new Map(assets.flatMap(({ path, role }) => (role ? [[path, role]] : [])));
     return taskDeclarations.size ? { ...context, taskDeclarations } : context;
 }
 /** Binds the file lists' role reader once the assignment store exists. */
-export function bindBunnyArtifactRoles(delivered, sessionSystem) {
+export function bindBunnyArtifactRoles(delivered, sessionSystem, externalTaskMarks) {
     sessionSystem.artifactCatalog.roles.bind({
-        context: (sessionId) => bunnyArtifactRoleContext(delivered, sessionSystem, sessionId),
+        context: (sessionId) => bunnyArtifactRoleContext(delivered, sessionSystem, sessionId, externalTaskMarks),
     });
 }
 //# sourceMappingURL=bunny-artifact-roles.js.map

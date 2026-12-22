@@ -1,21 +1,18 @@
+import { isMiniAppSendOrigin } from '@mavis/shared/miniapp-send-origin';
 import { initializeMiniAppSuggestion } from '../../service/miniapp-suggestion/index.js';
 import { miniAppAccountId } from './miniapp-launchpad-application.js';
-import path from 'node:path';
 import { withPptPreviewTaskStop } from './ppt-task-stop-cascade.js';
-import { bunnyMemoryRoot, createBunnyFirstLookupDispatchCheck, createBunnyMediaDescriptionRepository, createBunnyRoundBudgetExtension, } from '../../service/bunny/index.js';
-import { createAssignmentPermissionDecisions } from '../../service/assignment/index.js';
-import { createProtectedRootDecisions, readLocalPermissionMode, runtimeStateProtectedRoots, } from '../../service/permission/index.js';
+import { createBunnyFirstLookupDispatchCheck, createBunnyMediaDescriptionRepository, createBunnyRoundBudgetExtension, } from '../../service/bunny/index.js';
+import { createBunnySshReminderExtension } from '../../service/assignment/index.js';
 import { createRuntimeAssignmentExecutionExtension } from './assignment-snapshot-product.js';
 import { withAssignmentTurnSettlement } from './assignment-turn-settlement.js';
-import { createTurnAgentKindResolver } from './turn-agent-kind.js';
+import { withCoordinatorCapabilities } from './turn-coordinator-capabilities.js';
 import { ptcScriptHostOptions, ptcScriptsSwitch } from './ptc-script-host-options.js';
-import { agentHomeDirectories } from './agent-homes.js';
 import { getRuntimeBuildEnv, getRuntimeRegion, isLocalSourceProvenanceEnabled, } from '@mavis/config';
-import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
 import { createRuntimeAuthSubmissionPreparation } from './runtime-execution-auth.js';
 import { resolveSafetyApiBase, SAFETY_SCENE } from '../../service/content-safety/index.js';
 import { settleInBackground } from '../../service/plugin-system/index.js';
-import { BUNNY_DATABASE_DIR, BUNNY_TRASH_DIR, sessionIsCoordinator, } from '../../service/session-system/index.js';
+import { sessionIsCoordinator } from '../../service/session-system/index.js';
 import { isCommandLineRuntimeOwner } from '../agent/profile-source.js';
 import { combineLocalTurnToolPolicyGuards, createGoalBudgetToolPolicyGuard, } from '../agent/goal-budget-tool-policy.js';
 import { createGoalFinalReply } from '../agent/goal-final-reply.js';
@@ -118,47 +115,20 @@ function createRuntimePromptSuggestions(input, miniAppRecommendationEnabled) {
  * decisions over the ordinary policy. The app's own state (databases,
  * credentials, session history) is denied to every Session's writes first.
  */
-function withCoordinatorCapabilities(input) {
-    const { roster } = input.sessionSystem.coordinatorOwnership;
-    return {
-        ...input.product,
-        inputPreparation: {
-            ...input.product.inputPreparation,
-            resolveAgentKind: createTurnAgentKindResolver(input.sessionSystem.coordinatorOwnership),
-        },
-        // Bunny reads its own home (worklines, memory, notes) without asking.
-        agentHomeDirectories: (agentName) => agentHomeDirectories(roster, input.options.dataDir, agentName),
-        permission: {
-            ...input.product.permission,
-            decisions: createProtectedRootDecisions({
-                sessions: input.sessionSystem.repositories.sessions,
-                roots: runtimeStateProtectedRoots(input.options.dataDir),
-            }, createAssignmentPermissionDecisions({
-                sessions: input.sessionSystem.repositories.sessions,
-                tasks: input.sessionSystem.repositories.assignmentTasks,
-                ownership: input.sessionSystem.coordinatorOwnership,
-                resolveAssignmentProject: input.resolveAssignmentProject,
-                // The same live view the hosted facade reads, so both see one mode.
-                localPermissionMode: async () => readLocalPermissionMode(input.product.preparation.configBuilder.config().permissionMode),
-            }, input.product.permission.decisions, input.bunnyPermissionMode, {
-                memory: bunnyMemoryRoot(input.options.dataDir),
-                spaces: path.join(resolveBunnyHomeDir(input.options.dataDir), 'spaces'),
-                runtime: [
-                    path.join(resolveBunnyHomeDir(input.options.dataDir), BUNNY_DATABASE_DIR),
-                    path.join(resolveBunnyHomeDir(input.options.dataDir), BUNNY_TRASH_DIR),
-                ],
-            })),
-        },
-    };
-}
 /** Bunny's Turn extensions, mounted only on the Turns of the Sessions they are for. */
-function createCoordinatorTurnExtensions(input) {
+function createCoordinatorTurnExtensions(input, turnInspection) {
     const firstLookup = createBunnyFirstLookupDispatchCheck();
-    return scopeCoordinatorTurnExtensions(input.sessionSystem.coordinatorOwnership, {
-        executionReminder: createRuntimeAssignmentExecutionExtension(input),
+    const base = scopeCoordinatorTurnExtensions(input.sessionSystem.coordinatorOwnership, {
+        executionReminder: createRuntimeAssignmentExecutionExtension(input, turnInspection),
         roundBudget: createRuntimeBunnyRoundBudget(input, firstLookup),
         firstLookupDispatchCheck: firstLookup.extension,
+        ...(input.externalAssignmentTasks
+            ? { isExternalAssignedTask: (id) => input.externalAssignmentTasks.hasSync(id) }
+            : {}),
     });
+    return input.sshAssignmentGate
+        ? [...base, createBunnySshReminderExtension(input.sshAssignmentGate)]
+        : base;
 }
 /** Bunny-only round budget; the refusal is opt-in, count, reminder and summary always run. */
 function createRuntimeBunnyRoundBudget(input, firstLookup) {
@@ -169,6 +139,12 @@ function createRuntimeBunnyRoundBudget(input, firstLookup) {
         ...(input.bunnyReviewRound ? { reviewRound: input.bunnyReviewRound } : {}),
         ...(input.bunnyReferencedSessionRead
             ? { referencedSessionRead: input.bunnyReferencedSessionRead }
+            : {}),
+        ...(input.bunnySubscribeUserSteering
+            ? { subscribeUserSteering: input.bunnySubscribeUserSteering }
+            : {}),
+        ...(input.bunnyHasConsumedUserSteering
+            ? { hasConsumedUserSteering: input.bunnyHasConsumedUserSteering }
             : {}),
     });
 }
@@ -256,6 +232,7 @@ function createRuntimeLlmRetry(input) {
             ...(event.waitingFor ? { waiting_for: event.waitingFor } : {}),
             ...(event.exhaustedReason ? { exhausted_reason: event.exhaustedReason } : {}),
             ...(event.error ? { reason: event.error.reason } : {}),
+            ...(event.error?.code === undefined ? {} : { error_code: event.error.code }),
         }, '[llm-retry]');
         return publish(event);
     };
@@ -441,7 +418,7 @@ export async function initializeRuntimeTurnSystem(input, dependencies) {
                 // 服务端审核开关：默认交给模型网关审核；key 回滚成 false 的轮次在本地送审。
                 gatewayReviewEnabled: input.safety.serverReviewEnabled,
                 normalExtensions: [
-                    ...createCoordinatorTurnExtensions(input),
+                    ...createCoordinatorTurnExtensions(input, () => queueResume.inspection()),
                     ...(!isLocalSourceProvenanceEnabled(input.options.runtimeOwnerKind)
                         ? []
                         : [
@@ -537,6 +514,7 @@ function createQueueTaskChildResume(input) {
             inspection: () => inspection,
             isSessionDeleting: (sessionId) => input.sessionSystem.sessions.deletion.isDeleting(sessionId),
         }),
+        inspection: () => inspection,
         bindInspection: (next) => {
             inspection = next;
         },
@@ -599,21 +577,44 @@ function prepareTurnBeforeStart(input, prepareMiniAppTurn) {
         return guard;
     };
 }
-/** A session a Mini App started must not cold-start other Mini Apps by mentioning them. */
+/**
+ * Text a Mini App wrote must not cold-start other Mini Apps by mentioning them: not in a session
+ * a Mini App started, and not when it sent the text into the user's session (`session.run`). A
+ * batch that merged such text with people's messages scans only the people's.
+ */
 function prepareMentionedMiniApps(input, prepareMiniAppTurn) {
-    return async ({ input: message, sessionId, turnId, source, signal }) => {
+    return async (turn) => {
+        const { input: message, sessionId, turnId, source, signal } = turn;
+        const members = [message, ...(message.queuedMessages ?? [])];
+        const texts = mentionableTexts(turn, members);
+        if (texts.length === 0)
+            return;
         const record = await input.sessionSystem.sessions.repository.get(sessionId);
         if (record?.miniAppOrigin)
             return;
-        const members = [message, ...(message.queuedMessages ?? [])];
         return prepareMiniAppTurn({
             sessionId,
             turnId,
             initiator: mentionInitiator(source, members),
-            messages: members.map(({ text }) => ({ content: text })),
+            messages: texts.map((content) => ({ content })),
             signal,
         });
     };
+}
+/**
+ * The turn's texts a person wrote; a merged batch names each member's own provenance. A single
+ * `session.run` steer put back by the queue runs as `api` but keeps its Mini App origin.
+ */
+function mentionableTexts(turn, members) {
+    if (turn.immediateSendBatch) {
+        return turn.immediateSendBatch.members
+            .filter(({ provenance }) => !isMiniAppText(provenance))
+            .map((member) => member.input.text);
+    }
+    return isMiniAppText(turn) ? [] : members.map(({ text }) => text);
+}
+function isMiniAppText(provenance) {
+    return provenance.source === 'miniapp' || isMiniAppSendOrigin(provenance.sourceContext?.origin);
 }
 /**
  * An @ mention counts as the local user's (and may put another Mini App to sleep) only when the

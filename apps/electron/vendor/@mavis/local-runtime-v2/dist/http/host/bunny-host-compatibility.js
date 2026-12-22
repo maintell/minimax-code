@@ -4,6 +4,9 @@ export function createV1BunnyHostBindings(api) {
         bindAssignmentTools: (tools) => {
             api.assignmentTools = tools;
         },
+        bindBunnySshTools: (ports) => {
+            api.bunnySshToolPorts = ports;
+        },
         bindQuestionnaireTaskChannel: (resolve) => {
             api.questionnaireTaskChannel = resolve;
         },

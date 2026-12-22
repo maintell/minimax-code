@@ -5,15 +5,18 @@ import { WriteReviewBlockedError } from '../../service/write-review/index.js';
 import { isCloudSessionRead, readCloudSession } from './session-read-source.js';
 import { toDriveNode } from './session-file-drive-projection.js';
 import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
+import { isMiniAppSendOrigin } from '@mavis/shared/miniapp-send-origin';
 import { isSideChatSendOrigin } from '@mavis/shared/sidechat-send-origin';
 import { InstalledPluginSource, PluginCapabilityType, } from '@mavis/thrift-gen/generated/desktop-service/types';
-import { ArtifactCatalogError, SpaceContextConflictError, MessageQueryServiceError, PeekContextServiceError, SessionFileSyncServiceError, SessionInputSummaryServiceError, SessionUsageServiceError, SessionSourceQueryServiceError, isInlineDisplayDataUrl, withoutConversationActions, } from '../../service/session-system/index.js';
+import { ArtifactCatalogError, SpaceContextConflictError, MessageQueryServiceError, PeekContextServiceError, SessionFileSyncServiceError, SessionInputSummaryServiceError, SessionUsageServiceError, SessionSourceQueryServiceError, withoutConversationActions, } from '../../service/session-system/index.js';
 import { AppError } from '../errors.js';
 import { messageApplicationError, fileSyncApplicationError, inputSummaryApplicationError, sourceHistoryApplicationError, } from './content-errors.js';
 import { queryCollapseSteeringProjection } from '../conversation/query-collapse-identity.js';
 import { projectPeerMessageOrigin } from '../conversation/peer-message-origin.js';
 import { isUndeliveredRetryCopy } from '../conversation/undelivered-side-messages.js';
 import { projectToolResultForWire, stripRawJsonToolResultsForWire, toolResultInlineBytes, } from '../conversation/tool-result-wire-projection.js';
+import { toAttachmentView } from './content-attachment-view.js';
+import { enrichLegacySubagentExecutionMessage, readLegacySubagentPluginSources, } from './legacy-subagent-execution-projection.js';
 /** Owns generated Session content mapping and the message repair-fence workflow. */
 export class SessionContentApplication {
     options;
@@ -123,7 +126,10 @@ export class SessionContentApplication {
         return this.artifactMutation(() => this.options.artifactCatalog.library.getSpace(request.id));
     }
     async linkArtifactSpaceSession(_context, request) {
-        return this.artifactMutation(() => this.options.artifactCatalog.library.linkSession(request));
+        return this.artifactMutation(async () => {
+            await this.options.artifactCatalog.library.linkSession(request);
+            return {};
+        });
     }
     async getArtifactSpaceContext(_context, request) {
         return this.artifactMutation(() => this.options.artifactCatalog.library.readContext(request.id));
@@ -140,7 +146,10 @@ export class SessionContentApplication {
         return this.artifactMutation(() => this.options.artifactCatalog.library.saveSpace(request));
     }
     async deleteArtifactSpace(_context, request) {
-        return this.artifactMutation(() => this.options.artifactCatalog.library.deleteSpace(request.id));
+        return this.artifactMutation(async () => {
+            await this.options.artifactCatalog.library.deleteSpace(request.id);
+            return {};
+        });
     }
     async importArtifact(_context, request) {
         return this.artifactMutation(() => this.options.artifactCatalog.library.importFile(request));
@@ -155,8 +164,9 @@ export class SessionContentApplication {
             // The message names field and length only, never the refused text.
             if (error instanceof WriteReviewBlockedError)
                 throw new AppError(422, error.code, error.message);
-            if (error instanceof ArtifactCatalogError)
-                throw new AppError(error.status, 'INVALID_ARTIFACT_OPERATION', error.message);
+            if (error instanceof ArtifactCatalogError) {
+                throw new AppError(error.status, error.code ?? 'INVALID_ARTIFACT_OPERATION', error.message);
+            }
             throw error;
         }
     }
@@ -353,12 +363,14 @@ export class SessionContentApplication {
             ? await this.options.forkOriginSessions.getMany(sourceSessionIds)
             : [];
         const sourceTitles = new Map(sourceSessions.flatMap((session) => session ? [[session.sessionId, session.title ?? session.sessionId]] : []));
+        const pluginSources = await readLegacySubagentPluginSources(this.options.sessionAgentDefinitions, messages);
         return Promise.all(messages.map(async (message, index) => {
-            const sourceSessionId = forkOriginSourceSessionId(message);
+            const enriched = enrichLegacySubagentExecutionMessage(message, pluginSources);
+            const sourceSessionId = forkOriginSourceSessionId(enriched);
             if (!sourceSessionId)
-                return toSessionMessageView(message, undefined, wireOptions);
+                return toSessionMessageView(enriched, undefined, wireOptions);
             const sourceMessageId = await this.resolveForkSourceMessageId(sessionId, messages, index);
-            return toSessionMessageView(message, {
+            return toSessionMessageView(enriched, {
                 sourceMessageId,
                 sourceTitle: sourceTitles.get(sourceSessionId) ?? sourceSessionId,
             }, wireOptions);
@@ -488,6 +500,7 @@ export function toSessionMessageView(message, forkOriginPresentation, wireOption
 function hasProjectedRawMetadata(message) {
     const usage = message.usage;
     return (isRecord(firstDefined([message.contextUsage, message.context_usage])) ||
+        isRecord(message.preparation_error) ||
         isRecord(sessionMessageCompactionFailure(message)) ||
         (isRecord(usage) &&
             (usage.request_duration_ms !== undefined || usage.decode_duration_ms !== undefined)));
@@ -623,6 +636,7 @@ function carriesSourceContextOrigin(message, sourceContext) {
         return false;
     return (maybeString(message.source) === 'background-task' ||
         isSideChatSendOrigin(sourceContext.origin) ||
+        isMiniAppSendOrigin(sourceContext.origin) ||
         isAssignmentOrigin(sourceContext.origin) ||
         (message.source === 'questionnaire' &&
             isOrdinaryQuestionnaireResponseOrigin(sourceContext.origin)));
@@ -732,76 +746,6 @@ function toSessionMessageUsageView(value) {
         cacheRead: maybeNumber(firstDefined([value.cacheRead, value.cache_read])),
         cacheWrite: maybeNumber(firstDefined([value.cacheWrite, value.cache_write])),
     };
-}
-function toAttachmentView(value) {
-    const attachment = asRecord(value);
-    const meta = asRecord(attachment.meta);
-    const local = asRecord(attachment.local);
-    const cloud = asRecord(attachment.cloud);
-    const filePath = firstDefined([
-        attachment.filePath,
-        attachment.file_path,
-        local.filePath,
-        local.file_path,
-    ]);
-    const dataUrl = firstDefined([
-        attachment.dataUrl,
-        attachment.data_url,
-        local.dataUrl,
-        local.data_url,
-    ]);
-    const assetId = firstDefined([
-        attachment.assetId,
-        attachment.asset_id,
-        local.assetId,
-        local.asset_id,
-    ]);
-    const desktopPath = firstDefined([
-        attachment.desktopPath,
-        attachment.desktop_path,
-        local.desktopPath,
-        local.desktop_path,
-    ]);
-    const fileName = firstDefined([
-        attachment.fileName,
-        attachment.file_name,
-        meta.fileName,
-        meta.file_name,
-    ]);
-    const mimeType = firstDefined([
-        attachment.mimeType,
-        attachment.mime_type,
-        meta.mimeType,
-        meta.mime_type,
-    ]);
-    return {
-        meta: {
-            attachmentType: maybeString(firstDefined([attachment.type, meta.attachmentType, meta.attachment_type])),
-            fileName: maybeString(fileName),
-            mimeType: maybeString(mimeType),
-            sizeBytes: maybeNumber(firstDefined([meta.sizeBytes, meta.size_bytes])),
-        },
-        local: {
-            assetId: maybeString(assetId),
-            filePath: maybeString(filePath),
-            desktopPath: maybeString(desktopPath),
-            dataUrl: displayUrl(dataUrl),
-            driveNodeId: maybeString(firstDefined([local.driveNodeId, local.drive_node_id])),
-            drivePath: maybeString(firstDefined([local.drivePath, local.drive_path])),
-        },
-        cloud: {
-            uploadId: maybeString(firstDefined([cloud.uploadId, cloud.upload_id])),
-            driveNodeId: maybeString(firstDefined([cloud.driveNodeId, cloud.drive_node_id])),
-            url: maybeString(cloud.url),
-            dataUrl: displayUrl(firstDefined([cloud.dataUrl, cloud.data_url])),
-        },
-        previewUrl: displayUrl(firstDefined([attachment.previewUrl, attachment.preview_url])),
-        status: maybeString(attachment.status),
-    };
-}
-function displayUrl(value) {
-    const url = maybeString(value);
-    return isInlineDisplayDataUrl(url) ? undefined : url;
 }
 function toUsageView(row) {
     return {

@@ -1,5 +1,5 @@
 import { streamSimple, } from '@earendil-works/pi-ai';
-import { classifyLLMErrorToCode, LLM_ERROR_CODES } from '@mavis/shared/llm-error-classifier';
+import { classifyLLMErrorToCode, LLM_ERROR_CODES, readMiniMaxUsageLimitCode, } from '@mavis/shared/llm-error-classifier';
 import { BYOK_UPSTREAM_ERROR_SOURCE, formatByokErrorAttribution, isByokErrorAttribution, parseByokErrorAttribution, } from '@mavis/shared/byok-error-attribution';
 import { redactSecretText } from '@mavis/shared/logging/redact-log-secret';
 const MAX_ERROR_MESSAGE_LENGTH = 1_200;
@@ -58,12 +58,23 @@ function formatByokErrorMessage(raw, providerId, status) {
         : undefined;
     const text = statusText ?? rawMessage;
     const classified = classifyLLMErrorToCode(statusText ?? raw);
+    const errorCode = classified?.status_code ?? LLM_ERROR_CODES.LLM_UPSTREAM_ERROR;
     const detail = redactByokErrorMessage(withHttpStatus(classified?.message ?? text, text) || 'LLM provider request failed');
     return formatByokErrorAttribution({
-        errorCode: classified?.status_code ?? LLM_ERROR_CODES.LLM_UPSTREAM_ERROR,
+        errorCode,
         providerId,
-        detail,
+        detail: withMiniMaxUsageLimitCode(detail, raw, providerId, errorCode),
     });
+}
+/** Flattening JSON drops status_code. Preserve it in the numeric slot used by SDK errors. */
+function withMiniMaxUsageLimitCode(detail, raw, providerId, errorCode) {
+    if (providerId !== 'minimax_api' || errorCode !== LLM_ERROR_CODES.USAGE_LIMIT_EXCEEDED)
+        return detail;
+    const code = readMiniMaxUsageLimitCode(raw);
+    if (code === undefined || readMiniMaxUsageLimitCode(detail) === code)
+        return detail;
+    const suffix = ` (${code})`;
+    return detail.slice(0, MAX_ERROR_MESSAGE_LENGTH - suffix.length) + suffix;
 }
 /**
  * A JSON error body reduces to its inner `message`, which drops the HTTP status

@@ -310,6 +310,7 @@ function toDesktopConfiguredDefinition(input) {
         description: input.description,
         ...(input.model === undefined ? {} : { model: input.model }),
         ...(input.effort === undefined ? {} : { effort: input.effort }),
+        ...(input.modelMode === undefined ? {} : { modelMode: input.modelMode }),
         ...(input.tools === undefined ? {} : { tools: [...input.tools] }),
         ...(input.disallowedTools === undefined ? {} : { disallowedTools: [...input.disallowedTools] }),
         ...(input.mcpServers === undefined ? {} : { mcpServers: [...input.mcpServers] }),
@@ -331,6 +332,7 @@ function fromDesktopDefinitionFields(input) {
     return {
         ...(input.model === undefined ? {} : { model: input.model }),
         ...(input.effort === undefined ? {} : { effort: input.effort }),
+        ...(input.modelMode === undefined ? {} : { modelMode: input.modelMode }),
         ...(input.tools === undefined ? {} : { tools: [...input.tools] }),
         ...(input.disallowedTools === undefined ? {} : { disallowedTools: [...input.disallowedTools] }),
         ...(input.mcpServers === undefined ? {} : { mcpServers: [...input.mcpServers] }),

@@ -11,6 +11,7 @@
  * when the memory files change, so it is part of the cached system prefix.
  */
 import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
+import { toNavigationPlainText } from '@mavis/shared/navigation-text';
 // The block's sections and its own lines.
 export const STATE_SECTIONS = {
     get tasks() {
@@ -81,6 +82,78 @@ export function stateTimeLine(nowMs, previousStartMs) {
     }
     const since = previousStartMs === undefined ? '' : `，距上一轮 ${stateAge(nowMs - previousStartMs)}`;
     return `现在：${stateLocalTime(nowMs)}${since}`;
+}
+const FENCED_CODE_BLOCK_RE = /(?:^|\n)[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]{0,3}\1[ \t]*(?=\n|$)|$)/gu;
+const BLOCKQUOTE_OR_PROTOCOL_QUOTE_LINE_RE = /^[ \t]{0,3}(?:>[^\n]*|Quoted message\s*\(message [^\n]*)$/gmu;
+const URL_OR_CODE_RE = /https?:\/\/\S+|`[^`]*`/gu;
+const HAN_RE = /\p{Script=Han}/gu;
+const KANA_RE = /[\p{Script=Hiragana}\p{Script=Katakana}]/gu;
+const HANGUL_RE = /\p{Script=Hangul}/gu;
+const CYRILLIC_RE = /\p{Script=Cyrillic}/gu;
+const ARABIC_RE = /\p{Script=Arabic}/gu;
+const ASCII_LATIN_RE = /[A-Za-z]/gu;
+const EXTENDED_LATIN_RE = /[\u00C0-\u024F]/gu;
+const LATIN_WORD_RE = /[A-Za-z\u00C0-\u024F]{2,}/gu;
+/**
+ * Best-effort script-based language hint for the user's current message.
+ * Strips quoted context blocks (retaining user-authored selection comments),
+ * Markdown blockquotes, fenced/inline code, and URLs before counting scripts,
+ * and returns undefined for very short / ambiguous inputs (e.g. "ok", "stop", code-only).
+ */
+function extractUserAuthoredProse(userText) {
+    if (!userText)
+        return '';
+    const withoutCodeAndQuotes = userText
+        .replace(/\r\n?/gu, '\n')
+        .replace(FENCED_CODE_BLOCK_RE, '\n')
+        .replace(BLOCKQUOTE_OR_PROTOCOL_QUOTE_LINE_RE, ' ')
+        .replace(URL_OR_CODE_RE, ' ');
+    return toNavigationPlainText(withoutCodeAndQuotes).replace(URL_OR_CODE_RE, ' ').trim();
+}
+function countMatches(text, re) {
+    return text.match(re)?.length ?? 0;
+}
+function detectLatinLanguageHint(cleaned, asciiLatin) {
+    const extLatin = countMatches(cleaned, EXTENDED_LATIN_RE);
+    if (asciiLatin + extLatin < 12)
+        return undefined;
+    if (countMatches(cleaned, LATIN_WORD_RE) < 2)
+        return undefined;
+    return 'the same Latin-script language as the user message (e.g. English)';
+}
+function detectUserMessageLanguageHint(userText) {
+    const cleaned = extractUserAuthoredProse(userText);
+    if (!cleaned)
+        return undefined;
+    const kana = countMatches(cleaned, KANA_RE);
+    if (kana >= 2)
+        return 'Japanese';
+    const hangul = countMatches(cleaned, HANGUL_RE);
+    if (hangul >= 2)
+        return 'Korean';
+    const han = countMatches(cleaned, HAN_RE);
+    if (han >= 2)
+        return 'Chinese';
+    if (han >= 1 || kana >= 1 || hangul >= 1)
+        return undefined;
+    const asciiLatin = countMatches(cleaned, ASCII_LATIN_RE);
+    if (countMatches(cleaned, CYRILLIC_RE) >= 4)
+        return 'Russian / Cyrillic';
+    if (countMatches(cleaned, ARABIC_RE) >= 4)
+        return 'Arabic';
+    return detectLatinLanguageHint(cleaned, asciiLatin);
+}
+/**
+ * Explicit per-turn user message language hint for <mcode-state>.
+ * Only injected under non-Chinese app locales so Chinese-locale state blocks remain untouched.
+ */
+export function userMessageLanguageLine(userText) {
+    if (!isBunnyEnglishLocale())
+        return undefined;
+    const lang = detectUserMessageLanguageHint(userText);
+    if (!lang)
+        return undefined;
+    return `User message language: ${lang} (reply, space names, and task names should match this language rather than appLocale or prompt examples, unless the user explicitly asks for another output language)`;
 }
 export function panelViewLine(view, nowMs) {
     if (isBunnyEnglishLocale()) {

@@ -22,6 +22,9 @@ export function createProjectHistoryRepairOptions(input) {
         archivedProjectSidebarBaselineDiagnostics: createArchivedProjectSidebarBaselineDiagnostics({
             logger: input.logger,
         }),
+        staleEmptySessionSweepDiagnostics: createStaleEmptySessionSweepDiagnostics({
+            logger: input.logger,
+        }),
         getAgentOwnerIdentity: createAgentOwnerIdentityReader(input.agentService),
     };
 }
@@ -83,6 +86,20 @@ function createArchivedProjectSidebarBaselineDiagnostics(input) {
             input.logger.info({ hiddenProjectIds: summary.hiddenProjectIds }, 'startup_archived_project_sidebar_baseline_applied');
         },
         reportFailure: (error) => input.logger.warn({ error }, 'startup_archived_project_sidebar_baseline_failed'),
+    };
+}
+function createStaleEmptySessionSweepDiagnostics(input) {
+    return {
+        reportSummary: (summary) => {
+            if (summary.status !== 'swept' || summary.archived === 0)
+                return;
+            input.logger.info({
+                scanned: summary.scanned,
+                archived: summary.archived,
+                archivedSessionIds: summary.archivedSessionIds,
+            }, 'startup_stale_empty_session_sweep_summary');
+        },
+        reportFailure: (error) => input.logger.warn({ error }, 'startup_stale_empty_session_sweep_failed'),
     };
 }
 //# sourceMappingURL=session-startup-diagnostics.js.map

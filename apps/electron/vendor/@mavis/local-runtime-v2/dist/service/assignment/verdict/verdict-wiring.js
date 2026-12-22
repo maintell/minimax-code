@@ -1,6 +1,7 @@
 import { VERDICT_REVIEW_GAVE_UP, verdictReviewTimedOut, verdictUnreadTimedOut, } from '../../coordinator-text/index.js';
 import { parseVerdict, } from '../../session-system/index.js';
 import { deliveredArtifacts, } from '../contracts.js';
+import { resolveAssignmentTaskSession } from '../boundary/index.js';
 import { underReviewBy } from '../state/assignment-status-facts.js';
 import { claimStoredVerdict, conclusionNotRecorded, recordVerdict, startVerdictReview, verdictGateBlock, } from './verdict-gate.js';
 import { giveUpReason } from './review-give-up.js';
@@ -265,7 +266,7 @@ export class AssignmentVerdictWiring {
                     reason: 'review_passed',
                     ...(underReview ? {} : { reReviewed: true }),
                     summary: result.summary,
-                    ...(await deliveredArtifacts(this.host.options.assets, sessionId, result.deliverables)),
+                    ...(await deliveredArtifacts(this.host.options.assets, sessionId, result.deliverables, result)),
                 },
                 clearReportedKey: false,
                 result: 'passed',
@@ -333,7 +334,7 @@ export class AssignmentVerdictWiring {
                     at: this.host.options.nowMs(),
                     reason: 'review_passed',
                     summary: result.summary,
-                    ...(await deliveredArtifacts(this.host.options.assets, sessionId, result.deliverables)),
+                    ...(await deliveredArtifacts(this.host.options.assets, sessionId, result.deliverables, result)),
                 },
                 clearReportedKey: false,
                 result: 'passed',
@@ -549,10 +550,11 @@ export class ReportVerdictWiring {
     }
     /** Why this review will not report at all, or undefined while it still might. */
     async reviewWillNotReport(reviewTaskId) {
-        const review = await this.host.options.sessions.get(reviewTaskId);
+        const reviewAssignment = await this.host.options.tasks.get(reviewTaskId);
+        const review = await resolveAssignmentTaskSession(this.host.options, reviewTaskId, reviewAssignment);
         if (!review || review.archived)
             return 'missing';
-        const completion = (await this.host.options.tasks.get(reviewTaskId))?.completion;
+        const completion = reviewAssignment?.completion;
         if (completion?.state === 'cancelled')
             return 'closed';
         const last = await this.host.options.facts.lastTurn(reviewTaskId);

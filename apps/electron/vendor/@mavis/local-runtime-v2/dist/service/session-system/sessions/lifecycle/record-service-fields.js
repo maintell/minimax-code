@@ -14,10 +14,16 @@ function bunnyPlanAfterModelChange(current, fields) {
         JSON.stringify(fields[key] ?? null) !== JSON.stringify(current[key] ?? null));
     return modelChanged ? { bunnyModelPlan: { task: current.bunnyModelPlan.task } } : {};
 }
+function restoredSweptVisibilityFields(current, fields) {
+    if (current.staleEmptyHidden !== true || fields.archived !== false)
+        return {};
+    return { visibility: fields.visibility ?? 'visible', staleEmptyHidden: undefined };
+}
 export function normalizeSessionMutation(current, fields) {
     const { memoryPolicy, preserveBunnyModelPlan, ...rest } = fields;
     const normalized = {
         ...rest,
+        ...restoredSweptVisibilityFields(current, fields),
         ...(preserveBunnyModelPlan ? {} : bunnyPlanAfterModelChange(current, fields)),
         ...(fields.title !== undefined ? { titleSource: fields.titleSource ?? 'manual' } : {}),
     };

@@ -369,6 +369,7 @@ function programNotes(report) {
     return {
         ...(report.stopNote ? { stopNote: report.stopNote } : {}),
         ...(report.stateNote ? { stateNote: report.stateNote } : {}),
+        ...(report.stateNotSaved ? { stateNotSaved: report.stateNotSaved } : {}),
         ...(report.autoReleased ? { autoReleased: report.autoReleased } : {}),
         ...(report.releaseNote ? { releaseNote: report.releaseNote } : {}),
     };

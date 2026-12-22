@@ -1,24 +1,28 @@
 /**
- * Outbound proxy support for the Remote Control main-process WebSocket.
+ * Outbound HTTP(S) and SOCKS4/4a/5/5h proxy resolution and Node `http.Agent`
+ * implementations for main-process streaming requests (e.g. OSS presigned PUT)
+ * and explicit env-var WebSocket proxy overrides.
  *
- * Pairing and attachment HTTP requests use Electron's `net.fetch` (Chromium
- * network stack), whereas the long-lived gateway WebSocket runs on Node's `ws`
- * package. Without an HTTP CONNECT agent, mandatory-proxy corporate networks
- * drop direct TCP `:443` and every handshake times out at 15s.
+ * Remote Control's primary WebSocket transport runs on Electron's Chromium
+ * `net.WebSocket` stack (see `./net-ws.ts`) and re-exports
+ * `createRemoteControlWebSocketFactory` from here for callers.
  *
- * Resolution order per connection attempt:
+ * Resolution order:
  *   1. Loopback (`localhost`, `127.0.0.1`, `::1`) and `no_proxy` / `NO_PROXY` → direct
- *   2. Explicit env (`https_proxy`/`HTTPS_PROXY` for wss, `http_proxy`/`HTTP_PROXY`
- *      for ws, falling back to `all_proxy`/`ALL_PROXY`)
+ *   2. Explicit env (`https_proxy`/`HTTPS_PROXY` for wss/https, `http_proxy`/`HTTP_PROXY`
+ *      for ws/http, falling back to `all_proxy`/`ALL_PROXY`)
  *   3. Chromium `session.defaultSession.resolveProxy(sanitizedHttpUrl)` (PAC / OS
- *      proxy; query string stripped so one-shot WS tickets never enter PAC scripts)
+ *      proxy; query string stripped so one-shot tickets never enter PAC scripts)
  */
+import { execFile } from "node:child_process";
 import * as dns from "node:dns";
+import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
 import * as net from "node:net";
 import * as tls from "node:tls";
-import { WebSocket } from "ws";
+export { adaptElectronWebSocket, createRemoteControlWebSocketFactory, didAttemptReachGatewayHandshake, isChromiumPreUpgradeProxyOrTlsFailure } from "./net-ws";
+
 const DEFAULT_PROXY_RESOLVE_TIMEOUT_MS = 5000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
@@ -99,6 +103,15 @@ export function shouldBypassRemoteControlProxy(targetUrl, env = process.env) {
     }
     return false;
 }
+const OUTBOUND_PROXY_PROTOCOLS = new Set([
+    'http:',
+    'https:',
+    'socks:',
+    'socks4:',
+    'socks4a:',
+    'socks5:',
+    'socks5h:',
+]);
 function parseHttpProxyCandidate(raw) {
     const normalized = raw.includes('://') ? raw : `http://${raw}`;
     try {
@@ -112,15 +125,6 @@ function parseHttpProxyCandidate(raw) {
         return null;
     }
 }
-const OUTBOUND_PROXY_PROTOCOLS = new Set([
-    'http:',
-    'https:',
-    'socks:',
-    'socks4:',
-    'socks4a:',
-    'socks5:',
-    'socks5h:',
-]);
 function parseOutboundProxyCandidate(raw) {
     const normalized = raw.includes('://') ? raw : `http://${raw}`;
     try {
@@ -142,7 +146,7 @@ function decodeProxyCredential(value) {
         return { decoded: value, malformed: true };
     }
 }
-function evaluatePacProxyResolution(resolution, allowSocks = false) {
+function evaluatePacProxyResolution(resolution, allowSocks = true) {
     let skippedDirective;
     for (const part of resolution.split(';')) {
         const token = part.trim();
@@ -186,17 +190,22 @@ function evaluatePacProxyResolution(resolution, allowSocks = false) {
     }
     return skippedDirective ? { proxyUrl: null, skippedDirective } : { proxyUrl: null };
 }
-export function parsePacProxyResolution(resolution) {
-    return evaluatePacProxyResolution(resolution).proxyUrl;
+export function parsePacProxyResolution(resolution, allowSocks = true) {
+    return evaluatePacProxyResolution(resolution, allowSocks).proxyUrl;
 }
-function toSanitizedHttpProbeUrl(targetUrl) {
+export function toSanitizedHttpProbeUrl(targetUrl) {
     const scheme = targetUrl.protocol === 'wss:' || targetUrl.protocol === 'https:' ? 'https:' : 'http:';
     return `${scheme}//${targetUrl.host}${targetUrl.pathname || '/'}`;
 }
-function proxyOriginForLog(proxyUrl) {
+export function proxyOriginForLog(proxyUrl) {
     return `${proxyUrl.protocol}//${proxyUrl.host}`;
 }
-async function resolveWithTimeout(resolveProxy, probeUrl, timeoutMs) {
+export function redactProxyLogMessage(message) {
+    return message
+        .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi, '$1[REDACTED]@')
+        .replace(/([?&]ticket=)[^&\s]+/gi, '$1[REDACTED]');
+}
+export async function resolveWithTimeout(resolveProxy, probeUrl, timeoutMs) {
     let timer;
     try {
         return await Promise.race([
@@ -212,8 +221,32 @@ async function resolveWithTimeout(resolveProxy, probeUrl, timeoutMs) {
             clearTimeout(timer);
     }
 }
+export function resolveExplicitEnvProxyUrl(targetUrl, deps = {}, allowSocks = true) {
+    const env = deps.env ?? process.env;
+    if (shouldBypassRemoteControlProxy(targetUrl, env))
+        return null;
+    const isSecure = targetUrl.protocol === 'wss:' || targetUrl.protocol === 'https:';
+    const schemeProxy = isSecure
+        ? readEnvLowercaseFirst(env, 'https_proxy', 'HTTPS_PROXY')
+        : readEnvLowercaseFirst(env, 'http_proxy', 'HTTP_PROXY');
+    const envProxy = schemeProxy ?? readEnvLowercaseFirst(env, 'all_proxy', 'ALL_PROXY');
+    if (!envProxy)
+        return null;
+    const parsed = allowSocks
+        ? parseOutboundProxyCandidate(envProxy.value)
+        : parseHttpProxyCandidate(envProxy.value);
+    if (parsed) {
+        if (decodeProxyCredential(parsed.username).malformed ||
+            decodeProxyCredential(parsed.password).malformed) {
+            deps.logger?.warn(`[rc.ws-proxy] ${envProxy.key} contains unescaped '%' in proxy credentials; using literal value`);
+        }
+        return parsed;
+    }
+    deps.logger?.warn(`[rc.ws-proxy] ignoring unsupported ${envProxy.key} URL; falling back to system/direct`);
+    return null;
+}
 export async function resolveRemoteControlWebSocketProxyUrl(wsUrl, deps = {}) {
-    return resolveProxyUrlInternal(wsUrl, deps, false);
+    return resolveProxyUrlInternal(wsUrl, deps, true);
 }
 /**
  * Resolves an outbound HTTP(S) or SOCKS4/4a/5/5h proxy URL for main-process Node
@@ -234,31 +267,16 @@ async function resolveProxyUrlInternal(rawTargetUrl, deps, allowSocks) {
     const env = deps.env ?? process.env;
     if (shouldBypassRemoteControlProxy(targetUrl, env))
         return null;
-    const isSecure = targetUrl.protocol === 'wss:' || targetUrl.protocol === 'https:';
-    const schemeProxy = isSecure
-        ? readEnvLowercaseFirst(env, 'https_proxy', 'HTTPS_PROXY')
-        : readEnvLowercaseFirst(env, 'http_proxy', 'HTTP_PROXY');
-    const envProxy = schemeProxy ?? readEnvLowercaseFirst(env, 'all_proxy', 'ALL_PROXY');
-    if (envProxy) {
-        const parsed = allowSocks
-            ? parseOutboundProxyCandidate(envProxy.value)
-            : parseHttpProxyCandidate(envProxy.value);
-        if (parsed) {
-            if (decodeProxyCredential(parsed.username).malformed ||
-                decodeProxyCredential(parsed.password).malformed) {
-                deps.logger?.warn(`[rc.ws-proxy] ${envProxy.key} contains unescaped '%' in proxy credentials; using literal value`);
-            }
-            return parsed;
-        }
-        deps.logger?.warn(`[rc.ws-proxy] ignoring unsupported ${envProxy.key} URL; falling back to system/direct`);
-    }
+    const envParsed = resolveExplicitEnvProxyUrl(targetUrl, deps, allowSocks);
+    if (envParsed)
+        return envParsed;
     if (!deps.resolveProxy)
         return null;
     try {
         const resolution = await resolveWithTimeout(deps.resolveProxy, toSanitizedHttpProbeUrl(targetUrl), deps.resolveTimeoutMs ?? DEFAULT_PROXY_RESOLVE_TIMEOUT_MS);
         const outcome = evaluatePacProxyResolution(resolution, allowSocks);
         if (!outcome.proxyUrl && outcome.skippedDirective) {
-            deps.logger?.warn(`[rc.ws-proxy] system proxy returned unsupported ${outcome.skippedDirective} directive without HTTP(S) fallback; connecting directly`);
+            deps.logger?.warn(`[rc.ws-proxy] system proxy returned unsupported ${outcome.skippedDirective} directive without usable fallback; connecting directly`);
         }
         return outcome.proxyUrl;
     }
@@ -267,31 +285,209 @@ async function resolveProxyUrlInternal(rawTargetUrl, deps, allowSocks) {
         return null;
     }
 }
+const SYSTEM_CA_CHILD_TIMEOUT_MS = 4000;
+const extraCaCache = new Map();
+let isolatedSystemCaPromise = null;
+export function readExtraCaCertsPem(env = process.env) {
+    const filePath = env.NODE_EXTRA_CA_CERTS?.trim();
+    if (!filePath)
+        return undefined;
+    if (!extraCaCache.has(filePath)) {
+        try {
+            const content = fs.readFileSync(filePath, 'utf8').trim();
+            extraCaCache.set(filePath, content.includes('-----BEGIN CERTIFICATE-----') ? content : null);
+        }
+        catch {
+            extraCaCache.set(filePath, null);
+        }
+    }
+    return extraCaCache.get(filePath) ?? undefined;
+}
+export function isNodeTlsCertificateTrustError(err) {
+    if (!(err instanceof Error))
+        return false;
+    const code = err.code ?? '';
+    if (code === 'UNABLE_TO_GET_ISSUER_CERT' ||
+        code === 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' ||
+        code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+        code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+        code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+        code === 'CERT_UNTRUSTED') {
+        return true;
+    }
+    return /self[- ]signed certificate|unable to get local issuer certificate|unable to verify the first certificate/i.test(err.message);
+}
+/**
+ * Loads OS system root CAs inside an isolated `ELECTRON_RUN_AS_NODE=1` child process
+ * (never synchronously in the Electron main process, isolating the main process from
+ * any native macOS Keychain `SIGABRT` crash; see `utility-process-manager.ts`).
+ */
+export function loadIsolatedSystemCaCertificates(customLoader) {
+    if (customLoader) {
+        return Promise.resolve(customLoader()).then((list) => [...list], () => []);
+    }
+    if (!isolatedSystemCaPromise) {
+        isolatedSystemCaPromise = new Promise((resolve) => {
+            const childEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
+            delete childEnv.NODE_OPTIONS;
+            delete childEnv.NODE_USE_SYSTEM_CA;
+            execFile(process.execPath, [
+                '-e',
+                "const t=require('node:tls');process.stdout.write(JSON.stringify(typeof t.getCACertificates==='function'?t.getCACertificates('system'):[]))",
+            ], {
+                env: childEnv,
+                timeout: SYSTEM_CA_CHILD_TIMEOUT_MS,
+                maxBuffer: 8 * 1024 * 1024,
+                windowsHide: true,
+            }, (err, stdout) => {
+                if (err || !stdout) {
+                    resolve([]);
+                    return;
+                }
+                try {
+                    const parsed = JSON.parse(stdout);
+                    resolve(Array.isArray(parsed)
+                        ? parsed.filter((item) => typeof item === 'string')
+                        : []);
+                }
+                catch {
+                    resolve([]);
+                }
+            });
+        });
+    }
+    return isolatedSystemCaPromise;
+}
+export function resolveEffectiveTlsOptions(tlsOptions, extraCaCerts = [], env = process.env) {
+    if (tlsOptions?.ca !== undefined)
+        return tlsOptions;
+    const envExtraPem = readExtraCaCertsPem(env);
+    if (!envExtraPem && extraCaCerts.length === 0)
+        return tlsOptions;
+    const merged = [...tls.rootCertificates];
+    if (envExtraPem)
+        merged.push(envExtraPem);
+    for (const cert of extraCaCerts)
+        merged.push(cert);
+    return { ...tlsOptions, ca: merged };
+}
+async function upgradeSocketToTls(rawSocket, servernameCandidate, timeoutMs, tlsOptions, trackSocket) {
+    const bareCandidate = stripIpv6Brackets(servernameCandidate);
+    const isIpTarget = net.isIP(bareCandidate) !== 0;
+    const tlsSocket = tls.connect({
+        ...tlsOptions,
+        socket: rawSocket,
+        host: bareCandidate,
+        ...(isIpTarget ? {} : { servername: bareCandidate }),
+    });
+    let untrack;
+    try {
+        untrack = trackSocket?.(tlsSocket);
+        await new Promise((resolve, reject) => {
+            let timer;
+            const cleanup = () => {
+                if (timer)
+                    clearTimeout(timer);
+                tlsSocket.off('secureConnect', onSecureConnect);
+                tlsSocket.off('error', onError);
+                tlsSocket.off('close', onClose);
+            };
+            const onSecureConnect = () => {
+                cleanup();
+                if (tlsOptions?.rejectUnauthorized !== false && !tlsSocket.authorized) {
+                    const authErr = tlsSocket.authorizationError
+                        ? new Error(String(tlsSocket.authorizationError))
+                        : new Error('TLS certificate verification failed');
+                    reject(authErr);
+                    return;
+                }
+                resolve();
+            };
+            const onError = (err) => {
+                cleanup();
+                reject(err);
+            };
+            const onClose = () => {
+                cleanup();
+                reject(new Error('TLS socket closed before handshake completed'));
+            };
+            timer = setTimeout(() => {
+                cleanup();
+                reject(new Error('TLS handshake timed out'));
+            }, timeoutMs);
+            timer.unref?.();
+            tlsSocket.once('secureConnect', onSecureConnect);
+            tlsSocket.once('error', onError);
+            tlsSocket.once('close', onClose);
+        });
+        untrack?.();
+        return tlsSocket;
+    }
+    catch (err) {
+        untrack?.();
+        tlsSocket.destroy();
+        rawSocket.destroy();
+        throw err;
+    }
+}
 export class HttpConnectProxyAgent extends http.Agent {
-    constructor(proxyUrl, targetSecure, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, tlsOptions) {
+    constructor(proxyUrl, targetSecure, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, tlsOptions, onTunnelEstablished, extraCaCerts, env) {
         super({ keepAlive: false });
         this.proxyUrl = proxyUrl;
         this.targetSecure = targetSecure;
         this.connectTimeoutMs = connectTimeoutMs;
-        this.tlsOptions = tlsOptions;
+        this.onTunnelEstablished = onTunnelEstablished;
         this.pendingConnectRequests = new Set();
+        this.pendingTlsSockets = new Set();
+        this.destroyed = false;
         this.defaultPort = targetSecure ? 443 : 80;
         this.protocol = targetSecure ? 'https:' : 'http:';
+        this.effectiveTlsOptions =
+            targetSecure || proxyUrl.protocol === 'https:'
+                ? resolveEffectiveTlsOptions(tlsOptions, extraCaCerts, env)
+                : tlsOptions;
+    }
+    trackPendingTlsSocket(socket) {
+        if (this.destroyed) {
+            socket.destroy();
+            throw new Error('Proxy agent destroyed');
+        }
+        this.pendingTlsSockets.add(socket);
+        const remove = () => {
+            this.pendingTlsSockets.delete(socket);
+            socket.off('close', remove);
+        };
+        socket.once('close', remove);
+        return remove;
     }
     createConnection(options, oncreate) {
         let done = false;
+        let wallTimer;
+        const clearWallTimer = () => {
+            if (wallTimer) {
+                clearTimeout(wallTimer);
+                wallTimer = undefined;
+            }
+        };
         const settleError = (err) => {
             if (done)
                 return;
             done = true;
+            clearWallTimer();
             oncreate?.(err, undefined);
         };
         const settleSocket = (stream) => {
             if (done)
                 return;
             done = true;
+            clearWallTimer();
+            this.onTunnelEstablished?.();
             oncreate?.(null, stream);
         };
+        if (this.destroyed) {
+            settleError(new Error('Proxy agent destroyed'));
+            return undefined;
+        }
         const rawTargetHost = String(options.host || options.hostname || 'localhost');
         const bareTargetHost = stripIpv6Brackets(rawTargetHost);
         const targetPort = Number(options.port) || (this.targetSecure ? 443 : 80);
@@ -310,7 +506,9 @@ export class HttpConnectProxyAgent extends http.Agent {
             headers['Proxy-Authorization'] =
                 `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
         }
+        const connectStartedAt = Date.now();
         const requestFn = proxySecure ? https.request : http.request;
+        let tunneledSocket;
         const connectReq = requestFn({
             host: bareProxyHost,
             port: proxyPort,
@@ -319,12 +517,22 @@ export class HttpConnectProxyAgent extends http.Agent {
             headers,
             agent: false,
             timeout: this.connectTimeoutMs,
+            ...(proxySecure && this.effectiveTlsOptions?.ca ? { ca: this.effectiveTlsOptions.ca } : {}),
             ...(proxySecure && net.isIP(bareProxyHost) === 0 ? { servername: bareProxyHost } : {}),
         });
         this.pendingConnectRequests.add(connectReq);
         const cleanupPending = () => {
             this.pendingConnectRequests.delete(connectReq);
         };
+        wallTimer = setTimeout(() => {
+            if (done)
+                return;
+            const timeoutErr = new Error('Proxy CONNECT timed out');
+            connectReq.destroy(timeoutErr);
+            tunneledSocket?.destroy();
+            settleError(timeoutErr);
+        }, this.connectTimeoutMs);
+        wallTimer.unref?.();
         connectReq.once('timeout', () => {
             connectReq.destroy(new Error('Proxy CONNECT timed out'));
         });
@@ -334,7 +542,14 @@ export class HttpConnectProxyAgent extends http.Agent {
         });
         connectReq.once('close', cleanupPending);
         connectReq.once('connect', (res, socket, head) => {
+            tunneledSocket = socket;
             cleanupPending();
+            if (this.destroyed) {
+                res.resume();
+                socket.destroy();
+                settleError(new Error('Proxy agent destroyed'));
+                return;
+            }
             if (res.statusCode !== 200) {
                 res.resume();
                 socket.destroy();
@@ -351,21 +566,22 @@ export class HttpConnectProxyAgent extends http.Agent {
             const servernameCandidate = typeof explicitServername === 'string' && explicitServername.length > 0
                 ? explicitServername
                 : bareTargetHost;
-            const tlsSocket = tls.connect({
-                ...this.tlsOptions,
-                socket,
-                ...(net.isIP(servernameCandidate) === 0 ? { servername: servernameCandidate } : {}),
-            });
-            settleSocket(tlsSocket);
+            const remainingTlsMs = Math.max(1, this.connectTimeoutMs - (Date.now() - connectStartedAt));
+            void upgradeSocketToTls(socket, servernameCandidate, remainingTlsMs, this.effectiveTlsOptions, (s) => this.trackPendingTlsSocket(s)).then((tlsSocket) => settleSocket(tlsSocket), (err) => settleError(err instanceof Error ? err : new Error(String(err))));
         });
         connectReq.end();
         return undefined;
     }
     destroy() {
+        this.destroyed = true;
         for (const req of this.pendingConnectRequests) {
             req.destroy();
         }
         this.pendingConnectRequests.clear();
+        for (const sock of this.pendingTlsSockets) {
+            sock.destroy();
+        }
+        this.pendingTlsSockets.clear();
         super.destroy();
     }
 }
@@ -557,35 +773,71 @@ async function dialProxyTcpSocket(proxyHost, proxyPort, timeoutMs, trackSocket) 
     }
 }
 export class SocksProxyAgent extends http.Agent {
-    constructor(proxyUrl, targetSecure, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, tlsOptions) {
+    constructor(proxyUrl, targetSecure, connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, tlsOptions, onTunnelEstablished, extraCaCerts, env) {
         super({ keepAlive: false });
         this.proxyUrl = proxyUrl;
         this.targetSecure = targetSecure;
         this.connectTimeoutMs = connectTimeoutMs;
-        this.tlsOptions = tlsOptions;
+        this.onTunnelEstablished = onTunnelEstablished;
         this.pendingSockets = new Set();
         this.destroyed = false;
         this.defaultPort = targetSecure ? 443 : 80;
         this.protocol = targetSecure ? 'https:' : 'http:';
+        this.effectiveTlsOptions = targetSecure
+            ? resolveEffectiveTlsOptions(tlsOptions, extraCaCerts, env)
+            : tlsOptions;
     }
     createConnection(options, oncreate) {
-        void this.establishTunnel(options).then((stream) => oncreate?.(null, stream), (err) => oncreate?.(err instanceof Error ? err : new Error(String(err)), undefined));
+        let settled = false;
+        const activeAttemptSockets = new Set();
+        const wallTimer = setTimeout(() => {
+            if (settled)
+                return;
+            settled = true;
+            for (const sock of activeAttemptSockets)
+                sock.destroy();
+            activeAttemptSockets.clear();
+            for (const sock of this.pendingSockets)
+                sock.destroy();
+            oncreate?.(new Error('SOCKS proxy handshake timed out'), undefined);
+        }, this.connectTimeoutMs);
+        wallTimer.unref?.();
+        void this.establishTunnel(options, activeAttemptSockets).then((stream) => {
+            if (settled) {
+                stream.destroy();
+                return;
+            }
+            settled = true;
+            clearTimeout(wallTimer);
+            activeAttemptSockets.clear();
+            this.onTunnelEstablished?.();
+            oncreate?.(null, stream);
+        }, (err) => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(wallTimer);
+            activeAttemptSockets.clear();
+            oncreate?.(err instanceof Error ? err : new Error(String(err)), undefined);
+        });
         return undefined;
     }
-    trackPendingSocket(socket) {
+    trackPendingSocket(socket, attemptSet) {
         if (this.destroyed) {
             socket.destroy();
             throw new Error('Proxy agent destroyed');
         }
         this.pendingSockets.add(socket);
+        attemptSet?.add(socket);
         const remove = () => {
             this.pendingSockets.delete(socket);
+            attemptSet?.delete(socket);
             socket.off('close', remove);
         };
         socket.once('close', remove);
         return remove;
     }
-    async establishTunnel(options) {
+    async establishTunnel(options, attemptSockets) {
         if (this.destroyed) {
             throw new Error('Proxy agent destroyed');
         }
@@ -628,11 +880,7 @@ export class SocksProxyAgent extends http.Agent {
         const servernameCandidate = typeof explicitServername === 'string' && explicitServername.length > 0
             ? explicitServername
             : bareTargetHost;
-        return tls.connect({
-            ...this.tlsOptions,
-            socket,
-            ...(net.isIP(servernameCandidate) === 0 ? { servername: servernameCandidate } : {}),
-        });
+        return upgradeSocketToTls(socket, servernameCandidate, this.connectTimeoutMs, this.effectiveTlsOptions, (s) => this.trackPendingSocket(s, attemptSockets));
     }
     async connectSocks5(proxyHost, proxyPort, bareTargetHost, targetPort, hasAuth, user, pass) {
         const { socket, untrack } = await dialProxyTcpSocket(proxyHost, proxyPort, this.connectTimeoutMs, (s) => this.trackPendingSocket(s));
@@ -790,31 +1038,7 @@ export class SocksProxyAgent extends http.Agent {
 
 export function createOutboundProxyAgent(proxyUrl, targetSecure, options = {}) {
     if (proxyUrl.protocol.toLowerCase().startsWith('socks')) {
-        return new SocksProxyAgent(proxyUrl, targetSecure, options.connectTimeoutMs, options.tlsOptions);
+        return new SocksProxyAgent(proxyUrl, targetSecure, options.connectTimeoutMs, options.tlsOptions, options.onTunnelEstablished, options.extraCaCerts, options.env);
     }
-    return new HttpConnectProxyAgent(proxyUrl, targetSecure, options.connectTimeoutMs, options.tlsOptions);
-}
-export function createRemoteControlWebSocketFactory(deps = {}) {
-    return async (url, options) => {
-        const proxyUrl = await resolveRemoteControlWebSocketProxyUrl(url, deps);
-        if (!proxyUrl) {
-            return new WebSocket(url, options);
-        }
-        let targetSecure = true;
-        try {
-            const parsed = new URL(url);
-            targetSecure = parsed.protocol === 'wss:' || parsed.protocol === 'https:';
-        }
-        catch {
-            // Let `new WebSocket` surface malformed URL errors consistently.
-        }
-        deps.logger?.debug(`[rc.ws-proxy] dialing via proxy=${proxyOriginForLog(proxyUrl)}`);
-        const agent = new HttpConnectProxyAgent(proxyUrl, targetSecure, deps.connectTimeoutMs, deps.tlsOptions);
-        const ws = new WebSocket(url, {
-            ...options,
-            agent,
-        });
-        ws.once('close', () => agent.destroy());
-        return ws;
-    };
+    return new HttpConnectProxyAgent(proxyUrl, targetSecure, options.connectTimeoutMs, options.tlsOptions, options.onTunnelEstablished, options.extraCaCerts, options.env);
 }

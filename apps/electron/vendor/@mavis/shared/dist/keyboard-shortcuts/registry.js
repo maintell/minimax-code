@@ -159,6 +159,19 @@ const baseDefinitions = [
         commandMenuGroup: 'panels',
     }),
     definition({
+        // A page with focus keeps the key first (e.g. centering text in a document
+        // editor); only a key the page left unhandled toggles comments.
+        id: 'browser.toggleComment',
+        category: 'panels',
+        scope: 'session',
+        labelKey: 'settings.shortcuts.actions.browser_toggle_comment.label',
+        descriptionKey: 'settings.shortcuts.actions.browser_toggle_comment.description',
+        searchKeywordsKey: 'settings.shortcuts.actions.browser_toggle_comment.keywords',
+        defaults: { mac: 'Command+E', windows: 'Ctrl+E' },
+        configurable: true,
+        handledBy: 'renderer',
+    }),
+    definition({
         id: 'files.open',
         category: 'panels',
         scope: 'session',
@@ -202,6 +215,17 @@ const baseDefinitions = [
         descriptionKey: 'settings.shortcuts.actions.workspace_panel_close_current_tab.description',
         searchKeywordsKey: 'settings.shortcuts.actions.workspace_panel_close_current_tab.keywords',
         defaults: { mac: 'Command+W', windows: 'Ctrl+W' },
+        configurable: true,
+        handledBy: 'renderer',
+    }),
+    definition({
+        id: 'workspacePanel.refreshCurrentTab',
+        category: 'panels',
+        scope: 'session',
+        labelKey: 'settings.shortcuts.actions.workspace_panel_refresh_current_tab.label',
+        descriptionKey: 'settings.shortcuts.actions.workspace_panel_refresh_current_tab.description',
+        searchKeywordsKey: 'settings.shortcuts.actions.workspace_panel_refresh_current_tab.keywords',
+        defaults: { mac: 'Command+R', windows: 'Ctrl+R' },
         configurable: true,
         handledBy: 'renderer',
     }),

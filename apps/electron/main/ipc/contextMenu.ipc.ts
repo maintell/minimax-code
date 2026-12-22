@@ -1,7 +1,8 @@
 import { shell, nativeImage, net, Menu, clipboard, ipcMain, BrowserWindow, MenuItem, app } from "electron";
 import { fileURLToPath } from "node:url";
+import { isGenUiSandboxSrc } from "@mavis/shared/gen-ui-sandbox";
 import { getIsEn } from "../utils/tool";
-import { bunnyIslandHideActions } from "../windows/menu-target";
+import { bunnyIslandMenuActions } from "../windows/menu-target";
 import { IPC_CHANNELS } from "../config/constants";
 function getLocalImagePath(params) {
     const filePath = params.filePath?.trim();
@@ -174,14 +175,25 @@ function setupImageContextMenuIPC() {
 function setupContextMenuForWebContents(webContents) {
     webContents.on('context-menu', (event, params) => {
         const isEn = getIsEn();
-        const hideBunnyIsland = params.isEditable ? undefined : bunnyIslandHideActions.get(webContents);
-        const hideIslandItem = hideBunnyIsland && {
-            label: isEn ? 'Hide Bunny Island' : '隐藏 Bunny 灵动岛',
-            click: hideBunnyIsland,
-        };
+        const isGenUiSandboxFrame = isGenUiSandboxSrc(params.frameURL);
+        const island = params.isEditable || isGenUiSandboxFrame ? undefined : bunnyIslandMenuActions.get(webContents);
+        const islandItems = [];
+        if (island) {
+            const positions = [
+                { value: 'left', label: isEn ? 'Dock to Left Edge' : '停靠到屏幕左侧' },
+                { value: 'right', label: isEn ? 'Dock to Right Edge' : '停靠到屏幕右侧' },
+                { value: 'top', label: isEn ? 'Move to Top' : '移回屏幕顶部' },
+            ];
+            const current = island.placement();
+            for (const { value, label } of positions) {
+                if (value !== current)
+                    islandItems.push({ label, click: () => island.moveTo(value) });
+            }
+            islandItems.push({ label: isEn ? 'Hide Bunny Island' : '隐藏 Bunny 灵动岛', click: island.hide });
+        }
         // Image right-click: use Electron's built-in copyImageAt for reliable copying.
         if (params.mediaType === 'image') {
-            const imagePath = getRevealableImagePath({ imageSrc: params.srcURL });
+            const imagePath = isGenUiSandboxFrame ? null : getRevealableImagePath({ imageSrc: params.srcURL });
             const template = [
                 {
                     label: isEn ? 'Copy' : '复制',
@@ -193,8 +205,8 @@ function setupContextMenuForWebContents(webContents) {
             if (imagePath) {
                 template.push({ type: 'separator' }, createShowImageInFolderMenuItem(imagePath, isEn));
             }
-            if (hideIslandItem)
-                template.push({ type: 'separator' }, hideIslandItem);
+            if (islandItems.length)
+                template.push({ type: 'separator' }, ...islandItems);
             const menu = Menu.buildFromTemplate(template);
             menu.popup();
             return;
@@ -230,10 +242,11 @@ function setupContextMenuForWebContents(webContents) {
                 role: 'selectAll',
             }));
         }
-        if (hideIslandItem) {
+        if (islandItems.length) {
             if (menu.items.length > 0)
                 menu.append(new MenuItem({ type: 'separator' }));
-            menu.append(new MenuItem(hideIslandItem));
+            for (const item of islandItems)
+                menu.append(new MenuItem(item));
         }
         // 只有当菜单有项目时才显示
         if (menu.items.length > 0) {

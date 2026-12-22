@@ -222,6 +222,7 @@ export function productRequestTurn(input, isWorkClosed) {
     return {
         sessionId: input.lease.sessionId,
         turnId: input.lease.turnId,
+        signal: input.lease.signal,
         ...(input.preparation.advisor ? { advisor: input.preparation.advisor } : {}),
         ...userSteeringToolContext(input.control),
         ...(isWorkClosed ? { isWorkClosed } : {}),

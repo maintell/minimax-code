@@ -92,6 +92,8 @@ export function parseEmbeddedBrowserPageShortcutKey(value) {
         return null;
     if (!flags.every((flag) => typeof report[flag] === 'boolean'))
         return null;
+    if (report.fnKey !== undefined && typeof report.fnKey !== 'boolean')
+        return null;
     return {
         key: report.key,
         code: report.code,
@@ -100,7 +102,35 @@ export function parseEmbeddedBrowserPageShortcutKey(value) {
         altKey: report.altKey,
         shiftKey: report.shiftKey,
         altGraph: report.altGraph,
+        ...(report.fnKey === true ? { fnKey: true } : {}),
     };
+}
+function toPageShortcutKeyboardEvent(report) {
+    if (!(report.ctrlKey || report.metaKey || report.altKey || report.shiftKey || report.fnKey)) {
+        return null;
+    }
+    return {
+        code: report.code,
+        key: report.key,
+        ctrlKey: report.ctrlKey,
+        metaKey: report.metaKey,
+        altKey: report.altKey,
+        shiftKey: report.shiftKey,
+        getModifierState: (state) => (state === 'AltGraph' && report.altGraph) || (state === 'Fn' && report.fnKey === true),
+    };
+}
+/**
+ * True when an unhandled page key report matches one page-first shortcut
+ * action under the user's current bindings (including custom Alt/Shift/Fn overrides).
+ */
+export function matchesEmbeddedBrowserPageShortcutAction(value, action, overrides, platform = process.platform) {
+    const report = parseEmbeddedBrowserPageShortcutKey(value);
+    if (!report)
+        return false;
+    const keyboardEvent = toPageShortcutKeyboardEvent(report);
+    if (!keyboardEvent)
+        return false;
+    return matchesShortcutAction(keyboardEvent, action, overrides, platform);
 }
 /**
  * Replays an unhandled page key in the host when it matches a page-first
@@ -108,17 +138,11 @@ export function parseEmbeddedBrowserPageShortcutKey(value) {
  */
 export function forwardEmbeddedBrowserPageShortcut(value, contents, overrides, platform = process.platform) {
     const report = parseEmbeddedBrowserPageShortcutKey(value);
-    if (!report || !(report.ctrlKey || report.metaKey))
+    if (!report)
         return false;
-    const keyboardEvent = {
-        code: report.code,
-        key: report.key,
-        ctrlKey: report.ctrlKey,
-        metaKey: report.metaKey,
-        altKey: report.altKey,
-        shiftKey: report.shiftKey,
-        getModifierState: (state) => state === 'AltGraph' && report.altGraph,
-    };
+    const keyboardEvent = toPageShortcutKeyboardEvent(report);
+    if (!keyboardEvent)
+        return false;
     const matches = EMBEDDED_BROWSER_PAGE_FIRST_SHORTCUT_ACTIONS.some((action) => matchesShortcutAction(keyboardEvent, action, overrides, platform));
     if (!matches || !contents || contents.isDestroyed())
         return false;

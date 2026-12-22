@@ -1,6 +1,6 @@
 import { SessionKind as DesktopSessionKind, SessionInteractionModeView, SessionStatusView, SessionTypeView, } from '@mavis/thrift-gen/generated/desktop-service/types';
 import { logger } from '@mavis/shared/local-runtime-logging';
-import { wireReviewing } from '../../service/assignment/index.js';
+import { wireReviewing, } from '../../service/assignment/index.js';
 import { CURRENT_SESSION_DATA_VERSION, effectiveSessionMemoryPolicy, isConversationMutationEligibleSession, worktreeCleanupView, } from '../../service/session-system/index.js';
 import { advisorSelectionToView } from './model-provider-advisor.js';
 const SESSION_KIND_TO_DESKTOP = {
@@ -11,6 +11,21 @@ const SESSION_KIND_TO_DESKTOP = {
     channel: DesktopSessionKind.Channel,
     cron: DesktopSessionKind.Cron,
 };
+/** Only Session views combine the two ledgers. A local assignment always owns its own mark. */
+export function sessionAssignmentLookup(local, external) {
+    if (!external)
+        return local;
+    return {
+        async getMany(ids) {
+            const marks = await local.getMany(ids);
+            const extra = external(ids.filter((id) => !marks.has(id)));
+            return extra?.size ? new Map([...extra, ...marks]) : marks;
+        },
+        async get(id) {
+            return (await local.get(id)) ?? external([id])?.get(id);
+        },
+    };
+}
 /**
  * The task marks of Session views. A mark is decoration from the Bunny store:
  * a row that cannot be read loses only its own mark, read again one by one,
@@ -46,10 +61,14 @@ export function toAssignmentStateView(input) {
     const view = toSessionInfoView(session, undefined, assignment);
     if (view.assignment)
         view.assignment = { ...view.assignment, worklineId: status.worklineId };
+    const dispatchState = assignment?.dispatchState;
     const reviewing = wireReviewing(input);
-    return reviewing === undefined
-        ? { ...status, session: view }
-        : { ...status, reviewing, session: view };
+    return {
+        ...status,
+        ...(dispatchState ? { dispatchState } : {}),
+        ...(reviewing !== undefined ? { reviewing } : {}),
+        session: view,
+    };
 }
 export function toSessionInfoView(session, relation, assignment) {
     const model = toSessionModelInfoView(session);

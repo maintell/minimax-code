@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import yaml from 'js-yaml';
 import { imLogger as logger } from '@mavis/shared/local-runtime-logging/im-logger';
 import { readFirstString } from '../../record-read.js';
+import { normalizeFeishuBrand } from './feishu-adapter-utils.js';
 export class LocalFeishuChannelStore {
     dataDir;
     nowMs;
@@ -27,6 +28,7 @@ export class LocalFeishuChannelStore {
     bindings = new Map();
     familyHook;
     pendingCreatorChats = new Set();
+    pendingPairingChats = new Set();
     saveTail = Promise.resolve();
     constructor(dataDir, nowMs) {
         this.dataDir = dataDir;
@@ -154,6 +156,16 @@ export class LocalFeishuChannelStore {
         await this.load();
         if (!isCreatorChatContext(ctx))
             return false;
+        // A pairing proof admits the owner's direct messages and Bunny's replies to
+        // the one chat that proof confirmed. `grant` and the verified-creator read
+        // stay registration-only, so a manually paired Bot never gains IM Computer
+        // Use or a closed task's deliverables.
+        if (mode !== 'grant' && (await this.checkPairingOwner(ctx, mode)))
+            return true;
+        return this.checkRegistrationCreator(ctx, mode);
+    }
+    /** The app-registration half of {@link checkCreator}. */
+    async checkRegistrationCreator(ctx, mode) {
         const verified = this.verifiedCreatorRecord(ctx.clientName);
         if (!verified)
             return false;
@@ -167,6 +179,13 @@ export class LocalFeishuChannelStore {
         if (record.creatorChatId === ctx.chatId)
             return true;
         return this.confirmCreatorChat(record, ctx.chatId);
+    }
+    /** The AKSK pairing half of {@link checkCreator}; never consulted for `grant`. */
+    async checkPairingOwner(ctx, mode) {
+        if (mode === 'inbound') {
+            return this.isPairingOwnerSender(ctx) && (await this.confirmPairingChat(ctx));
+        }
+        return this.isPairingOwnerChat(ctx);
     }
     /**
      * The verified registration creator for one client, or `undefined` when this
@@ -186,6 +205,60 @@ export class LocalFeishuChannelStore {
             openId: creator.openId,
             ...(record.creatorChatId ? { chatId: record.creatorChatId } : {}),
         };
+    }
+    /** Whether `ctx` is a live WS direct message from this binding's pairing owner. */
+    isPairingOwnerSender(ctx) {
+        const record = this.bindings.get(ctx.clientName);
+        const owner = activePairingOwner(record);
+        if (!record || !owner)
+            return false;
+        return (ctx.feishuWsSource?.clientName === record.clientId &&
+            ctx.feishuWsSource.appId === record.appId &&
+            ctx.feishuSenderOpenId === owner.openId &&
+            ctx.senderId === owner.openId);
+    }
+    /**
+     * Whether `ctx` addresses the private chat this binding's pairing proof
+     * confirmed — the only place a manually paired Bot may answer. An unrecorded
+     * chat, or one whose write is still in flight, delivers nothing.
+     */
+    isPairingOwnerChat(ctx) {
+        const record = this.bindings.get(ctx.clientName);
+        const owner = activePairingOwner(record);
+        if (!record || !owner?.chatId)
+            return false;
+        if (this.pendingPairingChats.has(record.clientId))
+            return false;
+        return ctx.chatId === owner.chatId;
+    }
+    /**
+     * Record the chat an admitted pairing owner just messaged from, so Bunny's
+     * replies to it pass the delivery gate. Mirrors {@link confirmCreatorChat}:
+     * an unsaved chat authorizes nothing, and a concurrent unbind/rebind revokes
+     * this in-flight admission too.
+     */
+    async confirmPairingChat(ctx) {
+        const record = this.bindings.get(ctx.clientName);
+        const owner = activePairingOwner(record);
+        if (!record || !owner)
+            return false;
+        if (owner.chatId === ctx.chatId)
+            return true;
+        const candidate = { ...record, pairingOwner: { ...owner, chatId: ctx.chatId } };
+        this.pendingPairingChats.add(record.clientId);
+        this.bindings.set(record.clientId, candidate);
+        try {
+            await this.save();
+            return this.bindings.get(record.clientId) === candidate;
+        }
+        catch (error) {
+            if (this.bindings.get(record.clientId) === candidate)
+                this.bindings.set(record.clientId, record);
+            throw error;
+        }
+        finally {
+            this.pendingPairingChats.delete(record.clientId);
+        }
     }
     async confirmCreatorChat(record, chatId) {
         const candidate = { ...record, creatorChatId: chatId };
@@ -327,6 +400,7 @@ function buildFeishuBindingRecord(build) {
             : {}),
         ...(input.encryptKey?.trim() ? { encryptKey: input.encryptKey.trim() } : {}),
         ...(input.botName?.trim() ? { botName: input.botName.trim() } : {}),
+        ...(normalizeFeishuBrand(input.brand) ? { brand: normalizeFeishuBrand(input.brand) } : {}),
         ...(input.registrationCreatorOpenId?.startsWith('ou_')
             ? {
                 registrationCreator: {
@@ -336,6 +410,7 @@ function buildFeishuBindingRecord(build) {
                 },
             }
             : {}),
+        ...pairingOwnerProof(input),
         connected: true,
         enabled: !primaryFamily,
         mode: input.mode ??
@@ -344,6 +419,21 @@ function buildFeishuBindingRecord(build) {
                 : 'websocket'),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
+    };
+}
+/** The AKSK pairing proof a bind carries, with the chat it was confirmed in. */
+function pairingOwnerProof(input) {
+    const openId = input.pairingOwnerOpenId;
+    if (!openId?.startsWith('ou_'))
+        return {};
+    const chatId = input.pairingOwnerChatId?.trim();
+    return {
+        pairingOwner: {
+            source: 'feishu_pairing',
+            appId: input.appId.trim(),
+            openId,
+            ...(chatId ? { chatId } : {}),
+        },
     };
 }
 /** Optional persisted credential columns (round-trip preserving). */
@@ -356,10 +446,12 @@ function readOptionalPersistedFeishuFields(value) {
         'encrypt_token',
     ]);
     const botName = readFirstString(value, ['botName']);
+    const brand = normalizeFeishuBrand(readFirstString(value, ['brand', 'domain']));
     return {
         ...(verificationToken ? { verificationToken } : {}),
         ...(encryptKey ? { encryptKey } : {}),
         ...(botName ? { botName } : {}),
+        ...(brand ? { brand } : {}),
     };
 }
 function isCreatorSender(ctx, record, openId) {
@@ -379,7 +471,26 @@ function activeRegistrationCreator(record) {
         ? creator
         : undefined;
 }
+/** Same liveness gate as {@link activeRegistrationCreator}, for a pairing proof. */
+function activePairingOwner(record) {
+    if (!record?.enabled || !record.connected || record.mode !== 'websocket')
+        return undefined;
+    const owner = record.pairingOwner;
+    return owner?.source === 'feishu_pairing' && owner.appId === record.appId ? owner : undefined;
+}
 /** Strict, versioned proof codec; never promotes historical owner or user OAuth fields. */
+function readPairingOwner(value, appId) {
+    const proof = value.pairingOwner;
+    if (!isRecord(proof) || proof.source !== 'feishu_pairing' || proof.appId !== appId)
+        return {};
+    const openId = readFirstString(proof, ['openId']);
+    if (!openId?.startsWith('ou_'))
+        return {};
+    const chatId = readFirstString(proof, ['chatId']);
+    return {
+        pairingOwner: { source: 'feishu_pairing', appId, openId, ...(chatId ? { chatId } : {}) },
+    };
+}
 function readRegistrationCreator(value, appId) {
     const proof = value.registrationCreator;
     if (!isRecord(proof) || proof.source !== 'app-registration' || proof.appId !== appId)
@@ -408,6 +519,7 @@ function normalizeFeishuBinding(fallbackClientId, value) {
         appSecret,
         ...readOptionalPersistedFeishuFields(value),
         ...readRegistrationCreator(value, appId),
+        ...readPairingOwner(value, appId),
         ...normalizePersistedFeishuState(value),
         createdAt: readNumber(value.createdAt) ?? Date.now(),
         updatedAt: readNumber(value.updatedAt) ?? Date.now(),

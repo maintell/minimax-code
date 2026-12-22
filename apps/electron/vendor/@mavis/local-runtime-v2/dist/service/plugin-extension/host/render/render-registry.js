@@ -17,12 +17,16 @@ export class RenderRegistry {
     clock;
     release;
     leases = new Map();
+    /** Settled mount owners (`commitClaim`), retained until `releaseLease`, `evictSite`, or `dropSession`. */
     holders = new Map();
+    /** Active in-flight render owners (`claim`), keyed by monotonic per-request `claimId`. */
+    pendingClaims = new Map();
     issued = new Map();
     replaced = new Map();
     sites = new Map();
     evaluations = new Map();
     seq = 0;
+    claimSeq = 0;
     constructor(ttlMs, clock, release) {
         this.ttlMs = ttlMs;
         this.clock = clock;
@@ -43,19 +47,48 @@ export class RenderRegistry {
     }
     releaseLease(lease) {
         this.leases.delete(lease);
-        for (const [siteKey, holder] of this.holders)
+        for (const [siteKey, holder] of this.holders) {
             if (holder === lease)
                 this.holders.delete(siteKey);
+        }
+        for (const [siteKey, pending] of this.pendingClaims) {
+            if (pending.lease === lease)
+                this.pendingClaims.delete(siteKey);
+        }
     }
-    /** One mount owner per site instance (two.md §7 绘制持有). */
+    /** Reserves a per-request `claimId` for an incoming render without mutating settled `holders` yet. */
     claim(siteKey, sessionId, lease) {
         if (this.leases.get(lease) !== sessionId)
             return 'invalid';
         const holder = this.holders.get(siteKey);
         if (holder !== undefined && holder !== lease)
             return 'held';
-        this.holders.set(siteKey, lease);
-        return 'ok';
+        const pending = this.pendingClaims.get(siteKey);
+        if (pending !== undefined && pending.lease !== lease)
+            return 'held';
+        const claimId = ++this.claimSeq;
+        this.pendingClaims.set(siteKey, { lease, claimId });
+        return claimId;
+    }
+    /** Promotes the pending render's lease to settled mount owner iff `claimId` is still live. */
+    commitClaim(siteKey, claimId) {
+        const pending = this.pendingClaims.get(siteKey);
+        if (!pending || pending.claimId !== claimId || !this.leases.has(pending.lease))
+            return false;
+        const holder = this.holders.get(siteKey);
+        if (holder !== undefined && holder !== pending.lease)
+            return false;
+        this.holders.set(siteKey, pending.lease);
+        this.pendingClaims.delete(siteKey);
+        return true;
+    }
+    clearPendingClaim(siteKey, claimId) {
+        if (this.pendingClaims.get(siteKey)?.claimId === claimId)
+            this.pendingClaims.delete(siteKey);
+    }
+    holdsPending(siteKey, claimId) {
+        const pending = this.pendingClaims.get(siteKey);
+        return pending !== undefined && pending.claimId === claimId && this.leases.has(pending.lease);
     }
     lookup(renderSeq) {
         const record = this.issued.get(renderSeq);
@@ -79,9 +112,7 @@ export class RenderRegistry {
         if (record.layers.get(plugin)?.realmKey !== replaced.layers.get(plugin)?.realmKey) {
             return undefined;
         }
-        const matches = [...record.handles.values()].filter((site) => site.plugin === plugin &&
-            site.control === control &&
-            site.breakerKey === aimed?.breakerKey);
+        const matches = [...record.handles.values()].filter((site) => site.plugin === plugin && site.control === control && site.breakerKey === aimed?.breakerKey);
         const [match] = matches;
         return matches.length === 1 && match ? { renderSeq, handle: match.handle, record } : undefined;
     }
@@ -167,6 +198,20 @@ export class RenderRegistry {
             this.evaluations.delete(evaluation.siteKey);
         return dropped;
     }
+    /** Drops cached evaluation and live handles for `siteKey`, keeping any settled `holders` entry. */
+    dropSiteFrame(siteKey) {
+        const evaluation = this.evaluations.get(siteKey);
+        this.evaluations.delete(siteKey);
+        this.expireWhere((record) => record.siteKey === siteKey);
+        return evaluation;
+    }
+    /** Evicts settled state and mount ownership for `siteKey`; optionally revokes `pendingClaims` on retirement. */
+    evictSite(siteKey, clearPending = false) {
+        this.holders.delete(siteKey);
+        if (clearPending)
+            this.pendingClaims.delete(siteKey);
+        return this.dropSiteFrame(siteKey);
+    }
     dropSession(sessionId) {
         this.expireWhere((record) => record.sessionId === sessionId);
         this.forget((evaluation) => evaluation.sessionId === sessionId);
@@ -177,6 +222,9 @@ export class RenderRegistry {
     close() {
         this.expireWhere(() => true);
         this.evaluations.clear();
+        this.holders.clear();
+        this.pendingClaims.clear();
+        this.leases.clear();
     }
     siteSeqs(siteKey) {
         let site = this.sites.get(siteKey);

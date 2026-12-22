@@ -66,6 +66,11 @@ export class DesktopChannelServiceBase extends DesktopServiceMemoryBase {
         void req;
         return this.channelRouteGone('/channel/qq/pairing');
     }
+    beginFeishuBotPairing(ctx, req) {
+        void ctx;
+        void req;
+        return this.channelRouteGone('/channel/feishu/pairing');
+    }
     bindTelegram(ctx, req) {
         void ctx;
         void req;

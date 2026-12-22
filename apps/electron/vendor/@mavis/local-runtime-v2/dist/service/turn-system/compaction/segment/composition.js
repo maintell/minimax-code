@@ -1,7 +1,6 @@
 import { resolveSegmentNone } from '../../../coordinator-text/index.js';
 import { SegmentCompactionCoordinator } from './coordinator/coordinator.js';
 import { defaultSegmentRecordFacts } from './algorithm/transcript.js';
-import { exceedsToolResultWatermark } from './segment-checks.js';
 /** Production wiring of the Bunny compaction profile. */
 export function createSegmentCompactionCoordinator(input) {
     const ports = {
@@ -14,7 +13,7 @@ export function createSegmentCompactionCoordinator(input) {
         ports,
         foregroundBudget: input.foregroundBudget,
         ...(input.mainRequestMessages ? { mainRequestMessages: input.mainRequestMessages } : {}),
-        exceedsToolResultWatermark,
+        ...(input.usageAnchor ? { usageAnchor: input.usageAnchor } : {}),
     });
 }
 function canonicalSegmentHistory(history) {

@@ -20,6 +20,7 @@ export function mapMergedCommit(input) {
             ...result,
             messagesBefore: input.active.length,
             tokensBefore: input.before.inputTokens,
+            tokensBeforeSource: 'local_estimate',
             serializedBytesBefore: input.before.serializedBytes,
             segment: {
                 ...result.segment,

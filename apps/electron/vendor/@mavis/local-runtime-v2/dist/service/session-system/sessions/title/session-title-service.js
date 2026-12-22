@@ -61,6 +61,7 @@ const INJECTED_TAG_RE = /<(agent-message|agent-context|system-reminder|peer-memo
 export class SessionTitleService {
     options;
     pending = new Map();
+    resolvingSources = new Map();
     shutdown = new AbortController();
     closed = false;
     closePromise;
@@ -71,6 +72,33 @@ export class SessionTitleService {
         if (!input.receipt.acceptedNow || !input.receipt.firstAcceptedForSession)
             return;
         await this.generateTitle(input.sessionId, input.userMessage, input.expectedTitle, input.signal);
+    }
+    /**
+     * Reserves an in-flight source read before `generate(...)` is called, so reply review and
+     * shutdown wait for the committed Turn message lookup instead of racing ahead while `pending`
+     * is still empty.
+     */
+    beginSourceResolution(sessionId) {
+        if (this.closed)
+            return undefined;
+        let finish;
+        const resolution = new Promise((resolve) => {
+            finish = resolve;
+        });
+        const set = this.resolvingSources.get(sessionId) ?? new Set();
+        set.add(resolution);
+        this.resolvingSources.set(sessionId, set);
+        let settled = false;
+        return () => {
+            if (settled)
+                return;
+            settled = true;
+            const active = this.resolvingSources.get(sessionId);
+            active?.delete(resolution);
+            if (active?.size === 0)
+                this.resolvingSources.delete(sessionId);
+            finish();
+        };
     }
     generate(sessionId, userMessage, expectedTitle) {
         const operation = this.startGeneration(sessionId, userMessage, expectedTitle);
@@ -84,16 +112,24 @@ export class SessionTitleService {
         this.pending.set(sessionId, operation);
         await operation;
     }
-    /** A reply can finish while the initial title is still being generated. */
+    /** A reply can finish while the initial title (or its Turn message lookup) is still in flight. */
     async waitForGeneration(sessionId) {
+        const resolutions = this.resolvingSources.get(sessionId);
+        if (resolutions?.size)
+            await settlePendingGenerations([...resolutions]);
         await this.pending.get(sessionId);
     }
     close() {
         if (this.closePromise)
             return this.closePromise;
-        this.closed = true;
-        this.shutdown.abort(new DOMException('Title service closed', 'AbortError'));
-        this.closePromise = settlePendingGenerations([...this.pending.values()]);
+        this.closePromise = (async () => {
+            const resolutions = [...this.resolvingSources.values()].flatMap((set) => [...set]);
+            if (resolutions.length > 0)
+                await settlePendingGenerations(resolutions);
+            this.closed = true;
+            this.shutdown.abort(new DOMException('Title service closed', 'AbortError'));
+            await settlePendingGenerations([...this.pending.values()]);
+        })();
         return this.closePromise;
     }
     startGeneration(sessionId, userMessage, expectedTitle, signal) {
@@ -111,12 +147,14 @@ export class SessionTitleService {
     }
     async runGeneration(sessionId, cleanInput, budget, input) {
         const { expectedTitle, callerSignal } = input;
+        const canProceed = () => !callerSignal?.aborted &&
+            (budget.remainingMs > 0 || (this.shutdown.signal.aborted && Date.now() < budget.deadlineAt));
         try {
             await Promise.resolve();
-            if (budget.remainingMs === 0)
+            if (!canProceed())
                 return;
             const session = await this.readEligibleSession(sessionId, expectedTitle);
-            if (!session || budget.remainingMs === 0)
+            if (!session || !canProceed())
                 return;
             const candidate = await this.generateCandidate(sessionId, session, cleanInput, budget);
             await this.commitGeneratedTitle({
@@ -373,7 +411,9 @@ export function stripSessionTitleInjectedTags(input) {
             return '';
         }
     });
-    const withoutInjectedTags = withoutSessionReferences.replace(INJECTED_TAG_RE, '');
+    const withoutInlineAttachmentTags = withoutSessionReferences.replace(/<attachment\b[^>]*>([\s\S]*?)<\/attachment>/giu, (_match, label) => label.trim());
+    const withoutFilepathTags = withoutInlineAttachmentTags.replace(/<filepath\b[^>]*>([\s\S]*?)<\/filepath>/giu, (_match, rawPath) => rawPath.trim());
+    const withoutInjectedTags = withoutFilepathTags.replace(INJECTED_TAG_RE, '');
     return parseAgentReferences(withoutInjectedTags)
         .segments.map((segment) => segment.type === 'agent-reference' ? `@${segment.reference.displayName}` : segment.content)
         .join('')

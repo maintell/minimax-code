@@ -1,4 +1,5 @@
 import { createSkillRegistry, } from '@mavis/skills';
+import { LOCKED_BUILTIN_SKILL_NAMES, RESERVED_WORKSPACE_BUILTIN_SKILL_NAMES, } from './registry-family.js';
 export function inheritedRuntimeReadBetaFlags(registry) {
     const enabled = {};
     for (const entry of registry.getAvailableSkills()) {
@@ -25,7 +26,10 @@ export function createRegistryHandle(roots) {
     };
     return {
         registryPromise: (async () => {
-            const createdRegistry = await createSkillRegistry(roots);
+            const createdRegistry = await createSkillRegistry(roots, {
+                lockedBuiltinNames: LOCKED_BUILTIN_SKILL_NAMES,
+                reservedBuiltinNames: RESERVED_WORKSPACE_BUILTIN_SKILL_NAMES,
+            });
             registry = createdRegistry;
             restartWatcher();
             return createdRegistry;

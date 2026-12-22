@@ -219,7 +219,8 @@ let LocalReadTool = (() => {
         async readNativeMedia(ctx, input, absolutePath, signal) {
             const audioMime = nativeAudioMimeForExtension(extname(absolutePath));
             const kind = audioMime ? 'audio' : 'pdf';
-            if (!audioMime && (!isPdfReadPath(absolutePath) || input.pages !== undefined)) {
+            if (!audioMime &&
+                (!isPdfReadPath(absolutePath) || input.pages !== undefined || input.pdf_offset !== undefined)) {
                 return undefined;
             }
             try {

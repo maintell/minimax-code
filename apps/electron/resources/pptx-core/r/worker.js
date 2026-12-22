@@ -1,22 +1,32 @@
 import { dotnet } from './_framework/dotnet.js';
 import {
+  createFirstSlidePartReaderV1,
   createPptxCoreDocumentSessionFromSourceGraph,
+  digestSha256,
+  FIRST_SLIDE_RESOURCE_BYTES_V1,
   loadBundledFontRuntimeV1,
+  prefetchBundledFontV1,
   pptxErrorTraceV1,
+  PPTX_CORE_WEB_RUNTIME_PREFIX_V1,
   SourceGraphBatchDecoderV1,
 } from './pptx-core-host.js';
 
+// Desktop must reject files that its edit and recovery writers cannot safely repack.
+const allowLargePng = new URL(import.meta.url).pathname.startsWith(`${PPTX_CORE_WEB_RUNTIME_PREFIX_V1}/`);
 const STREAM_SCHEMA = 'mavis.pptx_core_source_stream.v1';
 const SESSION_SCHEMA = 'mavis.pptx_core_session.v1';
 let assemblyExports;
 let startupError;
 let descriptor;
+let progressive = false;
 let expectedSequence = 0;
 let totalBytes = 0;
 let chunks = [];
 let terminal = false;
 let activeImportRequestId;
 let documentSession;
+let firstRenderRequestedAt;
+let lastFontSignalAt = -Infinity;
 const cancelledRequestIds = new Set();
 
 function logPerformanceStage(stage, startedAt, counts = {}) {
@@ -30,9 +40,57 @@ function logPerformanceStage(stage, startedAt, counts = {}) {
   );
 }
 
+// Kick off lightweight font-pack.json + HarfBuzz WASM initialization in parallel with .NET boot.
+// Font binaries are fetched lazily on demand per slide; clear cached promise on transient failure.
+let cachedFontRuntimePromise = null;
+function acquireFontRuntime() {
+  if (!cachedFontRuntimePromise) {
+    const attempt = loadBundledFontRuntimeV1(
+      new URL('./', import.meta.url),
+      undefined,
+      () => firstRenderRequestedAt,
+      () => {
+        const now = performance.now();
+        if (terminal || firstRenderRequestedAt === undefined || now - lastFontSignalAt < 500) return;
+        lastFontSignalAt = now;
+        self.postMessage({ kind: 'web-font-progress' });
+      },
+    );
+    cachedFontRuntimePromise = attempt;
+    attempt.catch(() => {
+      if (cachedFontRuntimePromise === attempt) cachedFontRuntimePromise = null;
+    });
+  }
+  return cachedFontRuntimePromise;
+}
+let readyFontRuntime;
+void acquireFontRuntime().then(
+  (runtime) => {
+    readyFontRuntime = runtime;
+  },
+  () => {
+    /* Retry at the normal layout boundary. */
+  },
+);
+
 try {
   const startedAt = performance.now();
   const runtime = await dotnet.create();
+  runtime.setModuleImports('pptx', {
+    previewFirstSlide,
+    prefetchFont(family, codePoint, bold, italic) {
+      const network = self.navigator?.connection;
+      if (network?.saveData || network?.effectiveType?.includes('2g')) return;
+      const prefetch = (fonts) => {
+        if (terminal || documentSession) return;
+        void prefetchBundledFontV1(fonts, family, codePoint, bold, italic).catch(() => {});
+      };
+      // Start synchronously during the scan when possible. At most eight hints
+      // can be waiting on the initial font pack. Only layout retries failures.
+      if (readyFontRuntime) prefetch(readyFontRuntime);
+      else void cachedFontRuntimePromise?.then(prefetch, () => {});
+    },
+  });
   const config = runtime.getConfig();
   assemblyExports = await runtime.getAssemblyExports(config.mainAssemblyName);
   logPerformanceStage('runtime-startup', startedAt);
@@ -186,6 +244,75 @@ function terminalReason({ code, reason, nodeKind, nodeProfile, count }) {
   return { code, reason, nodeKind, ...(nodeProfile ? { nodeProfile } : {}), count };
 }
 
+async function readRawPart(rawHandle) {
+  const importer = assemblyExports.PptxImporterExports;
+  await importer.MaterializeRawPart(activeImportRequestId, rawHandle);
+  return new Uint8Array(importer.ReadRawPart(activeImportRequestId, rawHandle));
+}
+
+// The cover uses the same checked graph, font layout and render leases as the
+// complete deck. A slow font must not serialize the rest of the import behind it.
+async function previewFirstSlide(manifestJson, batch, slideCount) {
+  const started = performance.now();
+  let timer;
+  const render = async () => {
+    const decoder = new SourceGraphBatchDecoderV1(JSON.parse(manifestJson));
+    await decoder.append(batch);
+    const graph = decoder.finish();
+    if (terminal || graph.sourceSha256 !== descriptor.sourceSha256) return;
+    const reader = createFirstSlidePartReaderV1(graph.parts.values(), readRawPart);
+    const cover = await createPptxCoreDocumentSessionFromSourceGraph(graph, {
+      fontRuntime: await acquireFontRuntime(),
+      numberFormatLocale: new Intl.DateTimeFormat().resolvedOptions().locale,
+      readRawPart: reader.readRawPart,
+    });
+    try {
+      const page = await cover.renderSlide(0);
+      const refs = page.tree.resources;
+      if (
+        terminal ||
+        documentSession ||
+        reader.exceeded ||
+        page.tree.capability === 'unsupported-terminal' ||
+        refs.length > 64 ||
+        refs.some((ref) => ref.kind === 'media') ||
+        refs.reduce((total, ref) => total + ref.byteLength, 0) > FIRST_SLIDE_RESOURCE_BYTES_V1
+      )
+        return;
+      const resources = [];
+      for (const ref of refs) {
+        resources.push(await cover.readRenderResource(page.tree.canonicalHash, ref.resourceId));
+      }
+      if (terminal || documentSession) return;
+      self.postMessage(
+        {
+          kind: 'first-slide',
+          slideCount,
+          summary: cover.summary,
+          outcome: { kind: 'rendered', page },
+          resources,
+        },
+        resources.map((resource) => resource.bytes),
+      );
+      logPerformanceStage('first-slide', started);
+    } finally {
+      cover.dispose();
+    }
+  };
+  try {
+    await Promise.race([
+      render(),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, 1200);
+      }),
+    ]);
+  } catch {
+    // Optional. A full import failure is reported through the normal session.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function importSource(sourceSha256, sourceSizeBytes) {
   if (!assemblyExports) {
     fail(
@@ -215,10 +342,29 @@ async function importSource(sourceSha256, sourceSizeBytes) {
   let failureStage = 'package_import';
   try {
     let stageStartedAt = performance.now();
-    const manifestJson = await assemblyExports.PptxImporterExports.BeginImportPptx(
+    // Verify whole-archive SHA-256 via native browser WebCrypto (C++/hardware instructions)
+    // before entering WASM so Mono interpreter does not repeat a 20MB software hash + copy.
+    if (
+      globalThis.crypto?.subtle &&
+      typeof assemblyExports.PptxImporterExports.BeginImportPreverifiedPptx === 'function'
+    ) {
+      if ((await digestSha256(source)) !== descriptor.sourceSha256) {
+        fail('source_mutated', 'The document changed while it was being previewed');
+        return;
+      }
+    }
+    const importer = assemblyExports.PptxImporterExports;
+    const beginImport =
+      globalThis.crypto?.subtle && typeof importer.BeginImportPreverifiedPptx === 'function'
+        ? progressive && typeof importer.BeginProgressiveImportPptx === 'function'
+          ? importer.BeginProgressiveImportPptx
+          : importer.BeginImportPreverifiedPptx
+        : importer.BeginImportPptx;
+    const manifestJson = await beginImport(
       source,
       descriptor.sourceSha256,
       activeImportRequestId,
+      allowLargePng,
     );
     logPerformanceStage('import-total', stageStartedAt);
     if (terminal) return;
@@ -241,7 +387,7 @@ async function importSource(sourceSha256, sourceSizeBytes) {
     stageStartedAt = performance.now();
     failureCode = 'component_unavailable';
     failureStage = 'font_runtime';
-    const fontRuntime = await loadBundledFontRuntimeV1(new URL('./', import.meta.url));
+    const fontRuntime = await acquireFontRuntime();
     logPerformanceStage('font-runtime', stageStartedAt);
     stageStartedAt = performance.now();
     failureCode = 'transform_failed';
@@ -258,17 +404,14 @@ async function importSource(sourceSha256, sourceSizeBytes) {
           slide,
         });
       },
-      onFatalLayoutError: () =>
-        fail('source_mutated', 'The document changed while it was being previewed'),
-      readRawPart: async (rawHandle) => {
-        await assemblyExports.PptxImporterExports.MaterializeRawPart(
-          activeImportRequestId,
-          rawHandle,
-        );
-        return new Uint8Array(
-          assemblyExports.PptxImporterExports.ReadRawPart(activeImportRequestId, rawHandle),
-        );
+      onFatalLayoutError: (error) => {
+        if (error.code === 'component_unavailable') {
+          fail(error.code, error.message, 'font_runtime', error);
+          return;
+        }
+        fail('source_mutated', 'The document changed while it was being previewed');
       },
+      readRawPart,
     });
     logPerformanceStage('document-model', stageStartedAt, {
       slideCount: documentSession.summary.slideCount,
@@ -301,6 +444,7 @@ self.addEventListener('message', async (event) => {
       return;
     }
     descriptor = input.descriptor;
+    progressive = input.progressive === true;
     return;
   }
   if (input.kind === 'cancel') {
@@ -325,6 +469,7 @@ self.addEventListener('message', async (event) => {
       return;
     }
     try {
+      firstRenderRequestedAt ??= performance.now();
       const render = await documentSession.renderSlide(input.slideIndex);
       let telemetry;
       try {

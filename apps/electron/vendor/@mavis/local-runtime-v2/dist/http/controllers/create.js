@@ -1,11 +1,13 @@
 import { MiniAppLaunchpadController } from './mini-app-launchpad.controller.js';
 import { BunnyController, } from './bunny.controller.js';
+import { AssignmentExecutorController } from './assignment-executor.controller.js';
 import { TaskSuggestionControllerBase } from '../generated/task-suggestion-controller-base.gen.js';
 import { AgentShellController } from './agent-shell.controller.js';
 import { MergeRequestController } from './merge-request.controller.js';
 import { MergeRequestControllerBase } from '../generated/merge-request-controller-base.gen.js';
 import { BackgroundTaskController } from './background-task.controller.js';
 import { SkillEvolveController, } from './skill-evolve.controller.js';
+import { AssignmentExecutorControllerBase } from '../generated/assignment-executor-controller-base.gen.js';
 import { SandboxControllerBase } from '../generated/sandbox-controller-base.gen.js';
 import { AgentShellControllerBase } from '../generated/agent-shell-controller-base.gen.js';
 import { WebsiteControllerBase } from '../generated/website-controller-base.gen.js';
@@ -45,6 +47,7 @@ const CLOSED_GLOBAL_EVENTS = {
         return () => undefined;
     },
 };
+const assignmentExecutorController = new AssignmentExecutorControllerBase();
 const websiteController = new WebsiteControllerBase();
 const sandboxController = new SandboxControllerBase();
 const shareController = new ShareControllerBase();
@@ -56,6 +59,9 @@ export function createControllers(services) {
     return {
         demo: demoController,
         miniAppLaunchpad: new MiniAppLaunchpadController(services.miniAppLaunchpad),
+        assignmentExecutor: services.assignmentExecutor
+            ? new AssignmentExecutorController(services.assignmentExecutor)
+            : assignmentExecutorController,
         bunny: new BunnyController({
             bunny: services.bunny,
             assignments: services.assignments,
@@ -191,18 +197,22 @@ function hasWorkspaceFileServices(services) {
     ].some(Boolean);
 }
 function createSessionAdapter(services) {
-    if (!services.applications &&
-        !services.cronDelivery &&
-        !services.conversation &&
-        !services.sessionActivity) {
+    const owners = [
+        services.applications,
+        services.cronDelivery,
+        services.conversation,
+        services.sessionActivity,
+        services.genUi,
+    ];
+    if (!owners.some(Boolean))
         return sessionController;
-    }
     return createSessionController({
         ...(services.applications ? { applications: services.applications } : {}),
         ...(services.cronDelivery ? { cronDelivery: services.cronDelivery } : {}),
         ...(services.conversation ? { conversation: services.conversation } : {}),
         ...(services.sessionActivity ? { sessionActivity: services.sessionActivity } : {}),
         ...(services.remoteMessage ? { remoteMessage: services.remoteMessage } : {}),
+        ...(services.genUi ? { genUi: services.genUi } : {}),
     });
 }
 //# sourceMappingURL=create.js.map

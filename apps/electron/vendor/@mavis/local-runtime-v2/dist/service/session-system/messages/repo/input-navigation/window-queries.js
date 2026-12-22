@@ -1,6 +1,15 @@
 import { sql } from 'drizzle-orm';
 import { messageRows, sessionAssets } from '../../../../../infra/db/schema/messages.js';
 /** @internal Exported for query-plan verification tests. */
+export function windowCandidateDiffMessageIdsQuery(sessionId, window) {
+    const upperBound = window.endRowId === undefined ? sql `` : sql ` AND m.id < ${window.endRowId}`;
+    return sql `SELECT m.msg_id AS messageId
+    FROM ${messageRows} AS m INDEXED BY idx_local_runtime_message_rows_session_id
+    WHERE m.session_id = ${sessionId}
+      AND m.id >= ${window.startRowId}${upperBound}
+      AND coalesce(+m.role, '') != 'user'`;
+}
+/** @internal Exported for query-plan verification tests. */
 export function windowAssetsQuery(sessionId, window) {
     const upperBound = window.endRowId === undefined ? sql `` : sql ` AND +m.id < ${window.endRowId}`;
     return sql `SELECT

@@ -1,5 +1,6 @@
 import { isComputerUseReadyForQueuedTurn, } from '../../service/computer-use/index.js';
 import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
+import { hasPendingBackgroundTaskDelivery } from './background-task-delivery.js';
 import { composeQueuedItemClassifier } from '../../service/plan/index.js';
 import { settleInBackground } from '../../service/plugin-system/index.js';
 import { isChannelQueueSource, } from '../../service/session-system/index.js';
@@ -79,7 +80,9 @@ export function createRuntimeQueueSelection(input) {
         // other gate: countdown, Goal, Plan fence and Computer Use.
         shouldYieldFifoPosition: async (item) => {
             if (item.source === 'thread-goal') {
-                return hasPriorityUserQueueItem(await input.queue.list(item.sessionId));
+                if (hasPriorityUserQueueItem(await input.queue.list(item.sessionId)))
+                    return true;
+                return hasPendingBackgroundTaskDelivery(item.sessionId, input.backgroundDeliveryHost);
             }
             if (isChannelQueuedItem(item))
                 return false;

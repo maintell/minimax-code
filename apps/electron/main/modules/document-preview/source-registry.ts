@@ -9,6 +9,7 @@ import { updatePptxNotes } from "./pptx-notes-writer";
 import { commitPptxNotes } from "./pptx-notes-commit";
 import { verifyTrustedAssetResolution } from "./asset-authority";
 import { isTrustedWorkspaceCapability, verifyTrustedWorkspaceCapability, verifyTrustedWorkspaceFile } from "./workspace-authority";
+import { refreshSavedPptxGrant } from "./selected-file-authority";
 const MAX_INPUT_BYTES = PPTX_PREVIEW_LIMITS_V1.maxInputBytes;
 export let SANITIZED_STAGE_MAX_BYTES = 512 * 1024 * 1024;
 /**
@@ -336,6 +337,9 @@ export class DocumentPreviewSourceRegistry {
                     (await this.verifySourceHash(senderId, request.sourceId, request.contentSha256, ownerToken)),
             });
             const sha256 = createHash('sha256').update(updated).digest('hex');
+            if (entry.ownerToken && entry.sessionId && !entry.assetSidecar) {
+                refreshSavedPptxGrant(entry.ownerToken, entry.sessionId, entry.absolutePath, entry.fingerprint, fingerprint);
+            }
             entry.fingerprint = { ...statFingerprint(fingerprint), sha256 };
             entry.generation += 1;
             entry.systemOpenNonce = randomBytes(16).toString('hex');
@@ -628,6 +632,8 @@ export class DocumentPreviewSourceRegistry {
             this.entries.set(sourceId, {
                 pptEditingAllowed: input.pptEditingAllowed !== false,
                 readOnly: input.readOnly === true,
+                // Editing a single authorized PPTX never grants access to a neighboring element map.
+                allowAdjacentElementMap: !input.workspaceCapability?.file && input.readOnly !== true,
                 ...(assetResolution ? { assetSidecar: assetResolution.sidecarPath } : {}),
                 senderId,
                 ownerToken,
@@ -841,6 +847,7 @@ export class DocumentPreviewSourceRegistry {
                 !entry.systemOpenReleaseRequested;
             return Object.freeze({
                 path: entry.absolutePath,
+                allowAdjacentElementMap: entry.allowAdjacentElementMap,
                 sourceId,
                 sourceGeneration: expectedGeneration,
                 sourceSha256: expectedSha256,

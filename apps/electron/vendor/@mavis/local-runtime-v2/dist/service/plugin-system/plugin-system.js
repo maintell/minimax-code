@@ -16,7 +16,7 @@ import { buildCustomOnlySnapshot, deactivatedPluginNames, localSnapshotInventory
 import { PluginPackageStorage } from './plugin/runtime/package-storage.js';
 import { materializeOfficialPluginArchive, } from './plugin/package/archive-cache.js';
 import { PluginSnapshotBuilder, normalizedPluginNames, snapshotBuilderPolicy, EMPTY_PLUGIN_SNAPSHOT, withPluginMcpRuntime, withPluginSnapshotRevision, } from './plugin/runtime/snapshot-builder.js';
-import { assertPluginPublicationFence, completePluginPublication, commitPreparedPluginPublication, officialPublicationOptions, preparePluginPublication, recoverDestructivePluginPublication, throwRecoveredDestructivePublicationFailure, preparedPluginPublicationFinalizer, PluginMcpDiscoveryScheduler, rollbackPreparedPluginPublication, sameLocalPluginProjection, } from './publication.js';
+import { assertPluginPublicationFence, completePluginPublication, commitPreparedPluginPublication, officialPublicationOptions, preparePluginPublication, recoverDestructivePluginPublication, throwRecoveredDestructivePublicationFailure, preparedPluginPublicationFinalizer, PluginMcpDiscoveryScheduler, rollbackPreparedPluginPublication, LocalPluginPublicationScope, } from './publication.js';
 export class PluginSystem {
     options;
     builder;
@@ -54,6 +54,7 @@ export class PluginSystem {
     disposalController = new AbortController();
     snapshot = EMPTY_PLUGIN_SNAPSHOT;
     desiredSnapshot = this.snapshot;
+    localPluginScope = new LocalPluginPublicationScope();
     mcpRuntime;
     capabilityGenerations;
     metrics;
@@ -297,8 +298,8 @@ export class PluginSystem {
     }
     async refreshLocalPluginsForMarketplace(options = {}) {
         const next = await this.marketplacePreview.read(options);
-        if (!sameLocalPluginProjection(next, this.desiredSnapshot)) {
-            this.scheduleCachedRebuild(true);
+        if (!this.localPluginScope.matches(next)) {
+            settleInBackground(this.reconcileLocalPluginChanges());
         }
         return next;
     }
@@ -470,6 +471,8 @@ export class PluginSystem {
     }
     async preparePublication(next, options, inventoryMode = 'cached-only', currentSnapshot = this.snapshot) {
         const intendedScopeKey = this.desiredScopeKey;
+        const localScope = this.localPluginScope;
+        const publishesLocalPluginInputs = next !== this.snapshot && inventoryMode !== 'discover' && !options.miniAppRosterSource;
         const preparationRevision = this.options.mcpRuntimeFactory
             ? ++this.snapshotPreparationRevision
             : this.snapshotPreparationRevision;
@@ -493,6 +496,10 @@ export class PluginSystem {
         const reservations = this.snapshotReservations.get(prepared.snapshot) ?? this.snapshotReservations.get(next);
         if (reservations)
             this.snapshotReservations.set(prepared.snapshot, reservations);
+        // A targeted open adopts only its target package. MCP discovery and restart
+        // can reuse a snapshot that already had its cold Mini Apps projected out.
+        if (publishesLocalPluginInputs)
+            localScope.recordInputs(prepared.publication, next);
         return prepared.publication;
     }
     scheduleCachedRestore(startFullSync = false) {
@@ -510,32 +517,53 @@ export class PluginSystem {
             })());
         }
     }
-    scheduleCachedRebuild(pruneMissingLocalPlugins = false) {
-        settleInBackground(this.rebuildCachedScope(this.readScope(), pruneMissingLocalPlugins));
+    scheduleCachedRebuild() {
+        settleInBackground(this.rebuildCachedScope(this.readScope()));
     }
     async publishExternalLocalPluginChanges() {
         if (this.disposed || !this.initializeStarted)
             return;
         this.marketplacePreview.invalidate();
+        await this.reconcileLocalPluginChanges();
+    }
+    reconcileLocalPluginChanges() {
+        if (this.disposed)
+            return Promise.resolve();
         const scope = this.readScope();
-        try {
-            await this.runExclusive(async () => {
-                if (this.disposed || scopeKey(scope) !== this.desiredScopeKey)
-                    return;
-                const next = await this.buildSnapshot(scope, true);
-                if (this.disposed ||
-                    scopeKey(scope) !== this.desiredScopeKey ||
-                    sameLocalPluginProjection(next, this.desiredSnapshot)) {
-                    return;
-                }
-                this.localStateRevision += 1;
-                const completion = deferred();
-                await this.miniAppPublication.prepareSnapshotPublication(next, { completion });
-            });
-        }
-        catch {
-            this.marketplacePreview.invalidate();
-        }
+        const localScope = this.localPluginScope;
+        if (localScope.queuedCheck)
+            return localScope.queuedCheck;
+        const isCurrent = () => !this.disposed &&
+            localScope === this.localPluginScope &&
+            scopeKey(scope) === this.desiredScopeKey;
+        const clearQueuedCheck = () => {
+            if (localScope.queuedCheck === operation)
+                localScope.queuedCheck = undefined;
+        };
+        const operation = (async () => {
+            try {
+                await this.runExclusive(async () => {
+                    // Reads coalesce until this check can scan. A subsequent change
+                    // can queue one follow-up check against the new published baseline.
+                    clearQueuedCheck();
+                    if (!isCurrent())
+                        return;
+                    const next = await this.buildSnapshot(scope, true);
+                    if (!isCurrent() || localScope.matches(next))
+                        return;
+                    this.localStateRevision += 1;
+                    const completion = deferred();
+                    await this.miniAppPublication.prepareSnapshotPublication(next, { completion });
+                });
+            }
+            catch {
+                clearQueuedCheck();
+                if (isCurrent())
+                    this.marketplacePreview.invalidate();
+            }
+        })();
+        localScope.queuedCheck = operation;
+        return operation;
     }
     synchronizeOfficialState(forcePublication = false, trigger = forcePublication ? 'manual' : 'startup') {
         if (this.accountHoldGate.active)
@@ -580,12 +608,12 @@ export class PluginSystem {
             this.metrics.operation('cache_restore', status, startedAt);
         }
     }
-    async rebuildCachedScope(scope, pruneMissingLocalPlugins) {
+    async rebuildCachedScope(scope) {
         try {
             await this.runExclusive(async () => {
                 if (scopeKey(scope) !== this.desiredScopeKey)
                     return;
-                await this.rebuildForCurrentScope(pruneMissingLocalPlugins, scope);
+                await this.rebuildForCurrentScope(false, scope);
             });
         }
         catch {
@@ -654,6 +682,7 @@ export class PluginSystem {
         }
         this.officialRecovery.scopeChanged();
         this.mcpDiscovery.scopeChanged();
+        this.localPluginScope = new LocalPluginPublicationScope();
         this.desiredScopeKey = scopeKey(scope);
         this.lastCachedRestoreScopeKey = '';
         this.publishedScopeKey = '';
@@ -697,7 +726,9 @@ export class PluginSystem {
             packageStorage: this.packageStorage,
             repository: this.options.repository,
             listReservations: this.options.listReservations,
-            desiredSnapshot,
+            desiredSnapshot: desiredSnapshot === this.snapshot
+                ? this.localPluginScope.withPublishedInputs(desiredSnapshot)
+                : desiredSnapshot,
             scope,
             pruneMissingLocalPlugins,
             buildOptions: options,
@@ -796,7 +827,7 @@ export class PluginSystem {
         assertPluginPublicationFence(pending.scopeKey, this.desiredScopeKey);
         this.mcpRuntime = preparedRuntime;
         const published = this.adoptPublishedSnapshot(prepared.snapshot);
-        this.replaceSnapshot(published);
+        this.replaceSnapshot(published, pending);
         this.capabilityGenerations.replace(published.revision, preparedRuntime, preparedPluginPublicationFinalizer(prepared));
         await this.capabilityGenerations.adoptManagedServers(published.mcpServers);
         pending.completion?.resolve();
@@ -815,7 +846,7 @@ export class PluginSystem {
         if (reservations)
             this.snapshotReservations.set(published, reservations);
         const adopted = this.adoptPublishedSnapshot(published, prepared.snapshot);
-        this.replaceSnapshot(adopted);
+        this.replaceSnapshot(adopted, pending);
         this.capabilityGenerations.replaceRevision(adopted.revision);
         await this.capabilityGenerations.adoptManagedServers(adopted.mcpServers);
         pending.completion?.resolve();
@@ -828,7 +859,9 @@ export class PluginSystem {
      * manifest name are deactivated before capabilities are announced, so a
      * same-name copy that never loaded cannot stop the effective one.
      */
-    replaceSnapshot(next) {
+    replaceSnapshot(next, publication) {
+        if (publication)
+            this.localPluginScope.commit(publication);
         const previous = this.snapshot;
         this.snapshot = next;
         this.desiredSnapshot = next;

@@ -63,5 +63,13 @@ async function settleForcedTurn(options, turn) {
             // Diagnostics never change the reset.
         }
     }
+    if (turn.busyReason === 'turn' && options.turnSettlement?.abandon) {
+        try {
+            await options.turnSettlement.abandon({ sessionId: turn.sessionId, turnId: turn.turnId });
+        }
+        catch {
+            // Best-effort product cleanup: ExecutionCoordinator skips force-released Turns.
+        }
+    }
 }
 //# sourceMappingURL=forced-stop.js.map

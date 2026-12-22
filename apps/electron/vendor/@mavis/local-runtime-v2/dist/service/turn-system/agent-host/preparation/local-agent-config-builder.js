@@ -416,7 +416,7 @@ async function loadPromptLayers(parameters) {
     // static asset layers only run for hosts without an injected profile source.
     const staticIdentity = profile
         ? Promise.resolve({ basePrompt: '', sessionPrompt: '' })
-        : readStaticIdentity(input, runtimeFacts, staticPrompts, capabilityOptions);
+        : readStaticIdentity({ input, config, runtimeFacts, staticPrompts, capabilityOptions });
     const loaded = await Promise.all([
         staticIdentity,
         isCoordinatorProfile(profile)
@@ -594,10 +594,24 @@ function toResolvedAgentCapabilities(ceiling) {
         features: { ...ceiling.features },
     };
 }
-async function readStaticIdentity(input, runtimeFacts, staticPrompts, capabilityOptions) {
+function isStaticPromptMemoryEnabled(session, config, resourceAgentName) {
+    if (resourceAgentName !== 'mavis' && resourceAgentName !== 'main')
+        return false;
+    if (session.sessionKind === 'task' || (session.sessionType ?? 'root') !== 'root')
+        return false;
+    if (session.memoryPolicy?.recallEnabled === false &&
+        session.memoryPolicy?.writeEnabled === false) {
+        return false;
+    }
+    return isLegacyMemoryRecallEnabled(config.memory, resourceAgentName);
+}
+async function readStaticIdentity(parameters) {
+    const { input, config, runtimeFacts, staticPrompts, capabilityOptions } = parameters;
+    const memoryEnabled = isStaticPromptMemoryEnabled(input.session, config, runtimeFacts.resourceAgentName);
     const [basePrompt, sessionPrompt] = await Promise.all([
         staticPrompts.readBasePrompt(input.agent.agentRole, {
             includeAllLayer: input.agent.systemPromptIncludesBase !== true,
+            ...(memoryEnabled ? { memoryEnabled: true } : {}),
             ...capabilityOptions,
         }),
         staticPrompts.readSessionPrompt({

@@ -1,4 +1,4 @@
-import { describeMiniAppPermission, settableMiniAppPermissionStates, } from '@mavis/shared/miniapp-surface';
+import { describeMiniAppPermission, judgeMiniAppPermission, settableMiniAppPermissionStates, } from '@mavis/shared/miniapp-surface';
 import { MiniAppGrantLedger, } from '../../../../miniapp/index.js';
 import { PluginSystemError } from '../../../errors.js';
 import { declaredMiniAppPermissions } from '../../package/miniapp/permissions.js';
@@ -71,9 +71,9 @@ export class PluginMiniAppGrants {
             pluginId,
             source: target.source,
             items: target.declared.map((id) => {
-                const state = this.judge(pluginId, id);
+                const state = this.judgeTarget(target, pluginId, id);
                 const thisRun = state === 'allow' &&
-                    this.read(pluginId, id) === undefined &&
+                    this.readFromSource(target.source, pluginId, id) === undefined &&
                     this.ledger.hasRunGrant(pluginId, id);
                 return {
                     id,
@@ -97,7 +97,7 @@ export class PluginMiniAppGrants {
             !settableMiniAppPermissionStates(permission, resource).includes(state)) {
             throw unknownPermission();
         }
-        const before = this.judge(pluginId, permission, resource);
+        const before = this.judgeTarget(target, pluginId, permission, resource);
         const decision = storedDecision(permission, state);
         const owner = this.ownerOf(pluginId, target);
         const { store } = this.options;
@@ -108,7 +108,7 @@ export class PluginMiniAppGrants {
         }
         if (resource === undefined)
             this.ledger.forgetRunGrant(pluginId, permission);
-        this.publishIfChanged(pluginId, permission, before, resource);
+        this.publishTargetIfChanged(target, request, before);
     }
     /**
      * Stores the user's answers to the Host's permission prompt in one write, after validating
@@ -127,14 +127,14 @@ export class PluginMiniAppGrants {
             if (seen.has(permission) ||
                 !target.declared.includes(permission) ||
                 describeMiniAppPermission(permission).prompt !== 'checklist' ||
-                this.judge(pluginId, permission) !== 'ask') {
+                this.judgeTarget(target, pluginId, permission) !== 'ask') {
                 throw unknownPermission();
             }
             seen.add(permission);
         }
         const before = choices.map(({ permission }) => ({
             permission,
-            state: this.judge(pluginId, permission),
+            state: this.judgeTarget(target, pluginId, permission),
         }));
         this.options.store.writeMiniAppGrants(this.ownerOf(pluginId, target), choices.map(({ permission, choice }) => ({
             permission,
@@ -149,8 +149,9 @@ export class PluginMiniAppGrants {
         }
         if (forRun.length > 0)
             this.ledger.allowForRun(pluginId, forRun);
-        for (const { permission, state } of before)
-            this.publishIfChanged(pluginId, permission, state);
+        for (const { permission, state } of before) {
+            this.publishTargetIfChanged(target, { pluginId, permission }, state);
+        }
     }
     runEnded(pluginId) {
         this.ledger.endRun(pluginId);
@@ -166,8 +167,24 @@ export class PluginMiniAppGrants {
     ownerOf(pluginId, target) {
         return { accountId: this.options.accountId(), pluginId, source: target.source };
     }
-    publishIfChanged(pluginId, permission, before, resource) {
-        const state = this.judge(pluginId, permission, resource);
+    readFromSource(source, pluginId, permission, resource) {
+        return this.options.store.readMiniAppGrant({ accountId: this.options.accountId(), pluginId, source }, permission, resource);
+    }
+    judgeTarget(target, pluginId, permission, resource) {
+        const group = this.readFromSource(target.source, pluginId, permission) ??
+            (this.ledger.hasRunGrant(pluginId, permission) ? 'allow' : undefined);
+        const resourceDecision = resource === undefined
+            ? undefined
+            : this.readFromSource(target.source, pluginId, permission, resource);
+        return judgeMiniAppPermission({
+            descriptor: describeMiniAppPermission(permission),
+            ...(group ? { group } : {}),
+            ...(resourceDecision ? { resource: resourceDecision } : {}),
+        });
+    }
+    publishTargetIfChanged(target, item, before) {
+        const { pluginId, permission, resource } = item;
+        const state = this.judgeTarget(target, pluginId, permission, resource);
         if (state === before)
             return;
         this.ledger.publish({
@@ -184,7 +201,7 @@ export class PluginMiniAppGrants {
             if (source)
                 return source;
         }
-        return undefined;
+        return this.options.startingSource?.(pluginId);
     }
     /** The source of each enabled Mini App id, as `findMiniAppPermissionTarget` picks it. */
     sourcesIn(snapshot) {

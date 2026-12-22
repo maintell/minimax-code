@@ -53,6 +53,7 @@ export function createLocalSkillService(deps) {
                     ...input,
                     agentName: scope.canonicalName,
                     ...(deps.resolveAgentReadScope ? { compatibleAgentNames: scope.compatibleNames } : {}),
+                    ...(scope.trustedBuiltin !== undefined ? { trustedBuiltin: scope.trustedBuiltin } : {}),
                     betaFlags: betaFlags(),
                 }, installedHubMetadataByLocationUri);
                 const officialHub = officialHubLocationUris(installedHubMetadataByLocationUri);
@@ -212,7 +213,11 @@ async function resolveManagementReadScope(deps, requestedName, skipAgentResoluti
     const canonicalName = resolved.canonicalName.trim() || requested;
     const compatibleNames = [canonicalName, ...(resolved.compatibleNames ?? [])].filter((name, index, names) => name.trim().length > 0 &&
         names.findIndex((candidate) => candidate.trim() === name.trim()) === index);
-    return { canonicalName, compatibleNames };
+    return {
+        canonicalName,
+        compatibleNames,
+        ...(resolved.trustedBuiltin !== undefined ? { trustedBuiltin: resolved.trustedBuiltin } : {}),
+    };
 }
 /** Location whose share provenance must be dropped if this delete succeeds. */
 async function readShareProvenanceTarget(deps, registry, input) {

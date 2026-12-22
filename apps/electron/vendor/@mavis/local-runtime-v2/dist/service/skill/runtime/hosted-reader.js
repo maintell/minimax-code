@@ -45,6 +45,26 @@ function resolveHostedCatalogScope(scope, context) {
         ...selection,
     };
 }
+/**
+ * The scope-owned capability gates `resolveFeatureAwareBuiltinSkillNames` reads.
+ *
+ * Split out of {@link resolveHostedSelection} so the assembly stays inside the
+ * complexity budget; the conditional spreads, their key order and the
+ * absent-key behaviour are unchanged.
+ */
+function buildScopeCapabilityGates(scope) {
+    return {
+        ...(scope.miniappAvailable === true ? { miniappAvailable: true } : {}),
+        ...(scope.pluginRecommendationAvailable === true
+            ? { pluginRecommendationAvailable: true }
+            : {}),
+        ...(scope.desktopManageAvailable === true ? { desktopManageAvailable: true } : {}),
+        ...(scope.cronToolsAvailable === true ? { cronToolsAvailable: true } : {}),
+        ...(scope.memoryToolsAvailable === true ? { memoryToolsAvailable: true } : {}),
+        ...(scope.websiteToolsAvailable === true ? { websiteToolsAvailable: true } : {}),
+        ...(scope.genUiToolsAvailable === true ? { genUiToolsAvailable: true } : {}),
+    };
+}
 function resolveHostedSelection(scope, context) {
     const policy = scope.agentPolicy;
     if (!policy)
@@ -56,13 +76,7 @@ function resolveHostedSelection(scope, context) {
     return {
         builtinSkillNames: resolveFeatureAwareBuiltinSkillNames(capabilities, {
             computerUseActive: scope.computerUseActive === true,
-            ...(scope.miniappAvailable === true ? { miniappAvailable: true } : {}),
-            ...(scope.pluginRecommendationAvailable === true
-                ? { pluginRecommendationAvailable: true }
-                : {}),
-            ...(scope.desktopManageAvailable === true ? { desktopManageAvailable: true } : {}),
-            ...(scope.cronToolsAvailable === true ? { cronToolsAvailable: true } : {}),
-            ...(scope.memoryToolsAvailable === true ? { memoryToolsAvailable: true } : {}),
+            ...buildScopeCapabilityGates(scope),
             canonicalRole: policy.canonicalRole,
             builtinAgent: policy.builtinAgent,
             ...(policy.coordinator === true ? { coordinator: true } : {}),

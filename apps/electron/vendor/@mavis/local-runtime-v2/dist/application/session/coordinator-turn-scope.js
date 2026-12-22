@@ -14,7 +14,8 @@ export function scopeToCoordinatorSessions(extension, ownership) {
  */
 export function scopeCoordinatorTurnExtensions(ownership, extensions) {
     return [
-        scopeAgentExtension(extensions.executionReminder, (turn) => ownership.isAssignedTask(turn.sessionId)),
+        scopeAgentExtension(extensions.executionReminder, (turn) => ownership.isAssignedTask(turn.sessionId) ||
+            extensions.isExternalAssignedTask?.(turn.sessionId) === true),
         scopeToCoordinatorSessions(extensions.roundBudget, ownership),
         ...(extensions.firstLookupDispatchCheck
             ? [scopeToCoordinatorSessions(extensions.firstLookupDispatchCheck, ownership)]

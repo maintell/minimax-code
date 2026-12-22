@@ -220,6 +220,8 @@ export class VerdictWakeDelivery {
      * {@link recover} reads it (spec 3.4).
      */
     async wakeOf(sessionId, event) {
+        if (this.deps.options.worklines.isDeletedSpaceTask?.(sessionId))
+            return undefined;
         const assignment = await this.deps.options.tasks.get(sessionId);
         const verdict = assignment?.verdict;
         if (!verdict || assignment.completion || keyOf(verdict) !== event.payload['key'])

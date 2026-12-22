@@ -257,7 +257,7 @@ function mergeCompletionDelta(message, rawDelta) {
     const delta = isObject(rawDelta) ? rawDelta : {};
     if (typeof delta.role === 'string')
         message.role = delta.role;
-    appendString(message, 'content', delta.content);
+    foldCompletionContent(message, delta.content);
     appendString(message, 'refusal', delta.refusal);
     for (const key of ['reasoning_content', 'reasoning', 'reasoning_text']) {
         appendString(message, key, delta[key]);
@@ -284,6 +284,123 @@ const COMPLETION_DELTA_KEYS = new Set([
     'function_call',
     'tool_calls',
 ]);
+const SIMPLE_TEXT_PART_KEYS = new Set(['type', 'text']);
+const SIMPLE_THINKING_PART_KEYS = new Set(['type', 'thinking']);
+const MERGEABLE_TEXT_PART_TYPES = new Set(['text', 'output_text', 'reasoning', 'reasoning_text']);
+function foldCompletionContent(message, rawContent) {
+    if (typeof rawContent === 'string') {
+        foldStringCompletionContent(message, rawContent);
+        return;
+    }
+    if (!Array.isArray(rawContent))
+        return;
+    const parts = seedCompletionContentParts(message.content);
+    for (const item of rawContent) {
+        foldCompletionContentItem(parts, item);
+    }
+    if (parts.length > 0 || Array.isArray(message.content)) {
+        message.content = parts;
+    }
+}
+function foldStringCompletionContent(message, text) {
+    if (!Array.isArray(message.content)) {
+        appendString(message, 'content', text);
+        return;
+    }
+    if (text.length === 0)
+        return;
+    const parts = [...message.content];
+    appendCompletionContentPart(parts, { type: 'text', text });
+    message.content = parts;
+}
+function seedCompletionContentParts(existing) {
+    if (Array.isArray(existing))
+        return [...existing];
+    if (typeof existing === 'string' && existing.length > 0) {
+        return [{ type: 'text', text: existing }];
+    }
+    return [];
+}
+function foldCompletionContentItem(parts, item) {
+    if (typeof item === 'string') {
+        if (item.length > 0)
+            appendCompletionContentPart(parts, { type: 'text', text: item });
+        return;
+    }
+    if (isObject(item)) {
+        appendCompletionContentPart(parts, item);
+    }
+}
+function appendCompletionContentPart(parts, rawPart) {
+    const last = parts.at(-1);
+    if (isObject(last) && tryMergeCompletionContentPart(last, rawPart)) {
+        return;
+    }
+    if (isArrayThinkingPart(rawPart)) {
+        parts.push({
+            type: 'thinking',
+            thinking: foldThinkingSubparts([], rawPart.thinking),
+        });
+        return;
+    }
+    parts.push({ ...rawPart });
+}
+function tryMergeCompletionContentPart(last, next) {
+    if (continuesSimpleTextPart(last, next)) {
+        appendString(last, 'text', next.text);
+        return true;
+    }
+    if (isStringThinkingPart(last) && isStringThinkingPart(next)) {
+        appendString(last, 'thinking', next.thinking);
+        return true;
+    }
+    if (isArrayThinkingPart(last) && isArrayThinkingPart(next)) {
+        last.thinking = foldThinkingSubparts(last.thinking, next.thinking);
+        return true;
+    }
+    return false;
+}
+function continuesSimpleTextPart(last, next) {
+    return isSimpleTextContentPart(last) && isSimpleTextContentPart(next) && last.type === next.type;
+}
+function foldThinkingSubparts(existing, incoming) {
+    const subparts = [...existing];
+    for (const item of incoming) {
+        appendThinkingSubpart(subparts, item);
+    }
+    return subparts;
+}
+function appendThinkingSubpart(subparts, item) {
+    if (!isObject(item)) {
+        subparts.push(item);
+        return;
+    }
+    const last = subparts.at(-1);
+    if (isObject(last) && item.type === 'text' && continuesSimpleTextPart(last, item)) {
+        appendString(last, 'text', item.text);
+        return;
+    }
+    subparts.push({ ...item });
+}
+function isSimpleTextContentPart(part) {
+    return (typeof part.type === 'string' &&
+        MERGEABLE_TEXT_PART_TYPES.has(part.type) &&
+        typeof part.text === 'string' &&
+        hasOnlyKeys(part, SIMPLE_TEXT_PART_KEYS));
+}
+function isStringThinkingPart(part) {
+    return (part.type === 'thinking' &&
+        typeof part.thinking === 'string' &&
+        hasOnlyKeys(part, SIMPLE_THINKING_PART_KEYS));
+}
+function isArrayThinkingPart(part) {
+    return (part.type === 'thinking' &&
+        Array.isArray(part.thinking) &&
+        hasOnlyKeys(part, SIMPLE_THINKING_PART_KEYS));
+}
+function hasOnlyKeys(target, allowed) {
+    return Object.keys(target).every((key) => allowed.has(key));
+}
 function mergeCompletionLogprobs(choice, rawLogprobs) {
     if (!isObject(rawLogprobs)) {
         if (rawLogprobs === null && choice.logprobs === undefined)

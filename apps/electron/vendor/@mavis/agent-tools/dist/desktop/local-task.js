@@ -85,7 +85,11 @@ let LocalTaskTool = (() => {
                         content: [{ type: 'text', text }],
                         details: {
                             agent_name: input.agent_name,
+                            ...(started.resolvedAgentName
+                                ? { resolved_agent_name: started.resolvedAgentName }
+                                : {}),
                             ...(started.agentDisplayName ? { agent_display_name: started.agentDisplayName } : {}),
+                            ...pluginSubagentDetails(started.pluginSubagent),
                             status: started.status,
                             ...(started.taskId ? { task_id: started.taskId } : {}),
                             ...(started.subSessionId ? { sub_session_id: started.subSessionId } : {}),
@@ -105,7 +109,9 @@ let LocalTaskTool = (() => {
                     content: [{ type: 'text', text }],
                     details: {
                         agent_name: input.agent_name,
+                        ...(started.resolvedAgentName ? { resolved_agent_name: started.resolvedAgentName } : {}),
                         ...(started.agentDisplayName ? { agent_display_name: started.agentDisplayName } : {}),
+                        ...pluginSubagentDetails(started.pluginSubagent),
                         status: 'started',
                         task_id: started.taskId,
                         ...(started.subSessionId ? { sub_session_id: started.subSessionId } : {}),
@@ -132,7 +138,9 @@ let LocalTaskTool = (() => {
                     content: [{ type: 'text', text: `Started task for ${input.agent_name}.` }],
                     details: {
                         agent_name: input.agent_name,
+                        ...(child.resolvedAgentName ? { resolved_agent_name: child.resolvedAgentName } : {}),
                         ...(child.agentDisplayName ? { agent_display_name: child.agentDisplayName } : {}),
+                        ...pluginSubagentDetails(child.pluginSubagent),
                         status: 'started',
                         sub_session_id: child.subSessionId,
                         sub_turn_id: child.subTurnId,
@@ -152,6 +160,7 @@ let LocalTaskTool = (() => {
                     details: {
                         agent_name: input.agent_name,
                         ...(run.agentDisplayName ? { agent_display_name: run.agentDisplayName } : {}),
+                        ...pluginSubagentDetails(run.pluginSubagent),
                         status: run.status,
                         ...(run.taskId ? { task_id: run.taskId } : {}),
                         ...(run.subSessionId ? { sub_session_id: run.subSessionId } : {}),
@@ -179,6 +188,7 @@ let LocalTaskTool = (() => {
                 details: {
                     agent_name: input.agent_name,
                     ...(run.agentDisplayName ? { agent_display_name: run.agentDisplayName } : {}),
+                    ...pluginSubagentDetails(run.pluginSubagent),
                     status: 'succeeded',
                     ...(run.taskId ? { task_id: run.taskId } : {}),
                     ...(run.subSessionId ? { sub_session_id: run.subSessionId } : {}),
@@ -207,6 +217,15 @@ export { LocalTaskTool };
  * The scripts the child saved, for the parent Turn's save metric. A failed or
  * aborted run carries them too: the files are already on disk.
  */
+function pluginSubagentDetails(pluginSubagent) {
+    if (!pluginSubagent)
+        return {};
+    return {
+        plugin_name: pluginSubagent.pluginName,
+        ...(pluginSubagent.iconUrl ? { plugin_icon_url: pluginSubagent.iconUrl } : {}),
+        ...(pluginSubagent.darkIconUrl ? { plugin_dark_icon_url: pluginSubagent.darkIconUrl } : {}),
+    };
+}
 function savedPtcScriptDetails(run) {
     return run.savedPtcScripts?.length
         ? {

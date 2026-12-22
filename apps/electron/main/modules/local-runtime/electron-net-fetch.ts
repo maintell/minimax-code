@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Readable, Writable } from "node:stream";
 export let ELECTRON_NET_FETCH_BYTESTRING_CODE = 'ELECTRON_NET_FETCH_BYTESTRING';
-const FEISHU_RESOURCE_ORIGIN = 'https://open.feishu.cn';
+const FEISHU_RESOURCE_ORIGINS = new Set(['https://open.feishu.cn', 'https://open.larksuite.com']);
 const FEISHU_RESOURCE_PATH = /^\/open-apis\/im\/v1\/messages\/[^/]+\/resources\/[^/]+$/u;
 const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
 const SAFE_DIAGNOSTIC_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/u;
@@ -673,7 +673,7 @@ function isFeishuMessageResourceGet(input, init) {
     catch {
         return false;
     }
-    return url.origin === FEISHU_RESOURCE_ORIGIN && FEISHU_RESOURCE_PATH.test(url.pathname);
+    return FEISHU_RESOURCE_ORIGINS.has(url.origin) && FEISHU_RESOURCE_PATH.test(url.pathname);
 }
 function isElectronByteStringException(error) {
     if (!(error instanceof TypeError))

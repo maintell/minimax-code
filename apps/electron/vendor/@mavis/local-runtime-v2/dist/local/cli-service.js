@@ -492,6 +492,14 @@ export class CliService {
     setAdvisorEnabled(enabled) {
         return this.options.application.configuration?.setAdvisorEnabled?.({ enabled });
     }
+    /** Undefined when this host cannot read the per-Session subagent concurrency limit. */
+    getSubagentConcurrencyLimit() {
+        return this.options.application.configuration?.getSubagentConcurrencyLimit?.();
+    }
+    /** Undefined when this host cannot persist the per-Session subagent concurrency limit. */
+    setSubagentConcurrencyLimit(limit) {
+        return this.options.application.configuration?.setSubagentConcurrencyLimit?.({ limit });
+    }
     listModels(input) {
         return this.requireCapability('models', 'Model').list(input);
     }

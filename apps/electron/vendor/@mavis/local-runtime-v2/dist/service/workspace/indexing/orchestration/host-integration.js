@@ -145,9 +145,10 @@ export async function hostCaptureWorkspaceRevisionAfterTurn(host, sessionId) {
 }
 /**
  * Writes the Session's Workspace snapshot for a feedback upload into a
- * caller-owned directory. Eligibility matches indexing (a user-selected,
- * non-default Workspace); the indexing preference is not consulted because the
- * caller already decided a snapshot may be taken. Failures propagate.
+ * caller-owned directory. Both user-selected and default Session Workspaces are
+ * eligible once the internal-build caller decides a snapshot may be taken;
+ * remote indexing keeps its own non-default eligibility gate and preference.
+ * Failures propagate.
  *
  * Secret-path rules only see Workspace-relative paths, so a secret tree chosen
  * as the root itself (~/.aws, ~/.kube, also via symlink) would ship its
@@ -157,7 +158,7 @@ export async function hostCaptureWorkspaceFeedbackSnapshot(host, sessionId, outp
     const session = await host.getSessionById(sessionId);
     if (!session)
         return { status: 'no_session' };
-    if (!isWorkspaceIndexingSessionEligible(session))
+    if (!session.workspaceDir.trim())
         return { status: 'no_workspace' };
     if (await isSensitiveWorkspaceCaptureRoot(session.workspaceDir)) {
         return { status: 'sensitive_workspace' };

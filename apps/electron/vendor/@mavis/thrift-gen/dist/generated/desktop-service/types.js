@@ -457,6 +457,7 @@ export const WebsiteManagementCode = {
     ALIAS_UNBIND_UNSUPPORTED: 17,
     INVALID_DISPLAY_NAME: 18,
     ENTITLEMENT_LIMIT_EXCEEDED: 19,
+    DOMAIN_LIMIT_EXCEEDED: 20,
 };
 export const WebsiteDeploymentStatus = {
     ACTIVE: 0,

@@ -93,6 +93,24 @@ export function createQQPeer(credentials) {
                 throw new Error('QQ did not confirm file delivery.');
             return message.id;
         },
+        sendProactive: async (targetId, text) => (await bot.sendText({ scope: 'c2c', targetId }, text)).id,
+        sendProactiveAttachment: async (targetId, { path, kind, name }) => {
+            // The notify tool already fenced this path to the session workspace, so
+            // only the file itself is verified here.
+            const localPath = path.startsWith('file:') ? fileURLToPath(path) : path;
+            const verifiedPath = await realpath(localPath);
+            if (!(await stat(verifiedPath)).isFile()) {
+                throw new Error('QQ can only send a regular file.');
+            }
+            const { message } = await uploadQQAttachment(bot, { scope: 'c2c', targetId }, {
+                kind,
+                localPath: verifiedPath,
+                fileName: name?.trim() || basename(localPath),
+            });
+            if (!message?.id)
+                throw new Error('QQ did not confirm file delivery.');
+            return message.id;
+        },
         acknowledge: async (id, success) => {
             await bot.acknowledgeInteraction(id, success ? 0 : 4);
         },

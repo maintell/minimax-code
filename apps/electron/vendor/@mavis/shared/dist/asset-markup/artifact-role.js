@@ -8,7 +8,7 @@
  * is evidence, or process when it is code, a log or configuration.
  */
 import { isHttpUrl } from './deliver-assets.js';
-import { normalizeAssetPathKey } from './message-assets.js';
+import { normalizeAssetPathKey, workspaceAssetPathKey } from './message-assets.js';
 /**
  * Code, styles and build files, logs and diffs, and configuration: working material rather
  * than a result. The one table every surface falls back on.
@@ -69,7 +69,7 @@ export function declaredArtifactRole(dataJson) {
 function normalizedArtifactPath(path) {
     const trimmed = path.trim();
     if (isHttpUrl(trimmed))
-        return trimmed.replace(/\/+$/, '');
+        return workspaceAssetPathKey(trimmed);
     const localPath = trimmed
         .replace(/^file:\/\//i, '')
         .replace(/\\/g, '/')

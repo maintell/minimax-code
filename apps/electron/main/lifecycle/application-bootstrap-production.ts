@@ -11,6 +11,7 @@ import { DOMAIN_URL, IPC_CHANNELS } from "../config/constants";
 import { setupAllIPC, initDesktopSettings, cleanupDesktopSettings, startHotUpdateAutoCheck, stopHotUpdateAutoCheck } from "../ipc";
 import { cleanupPPTPreviewCache } from "../ipc/pptPreview.ipc";
 import { abortRendererProxyStreams, handleCloudProtocolJsonRequest } from "../ipc/proxy.ipc";
+import { resetMacWindowButtonVisibility } from "../windows/window-button-visibility";
 import { flushBrowserTelemetryOnQuit } from "../modules/browser/browser-telemetry-runtime";
 import { getTokens, clearTokens, getDesktopConfig, replaceSharedUserInfo } from "../ipc/storage.ipc";
 import { createDesktopAccountIdentitySource } from "../modules/auth/account-identity";
@@ -18,6 +19,7 @@ import { notifyConfigIssuesWithRetry } from "../modules/config-issues";
 import { flushDockFileQueue, setupDockFileOpenHandler } from "../modules/dock";
 import { setupDeepLink } from "../modules/deeplink";
 import { clearGpuSentinel } from "../modules/gpu-guard";
+import { getGenUiCrashContext, isGenUiExportCaptureWindow } from "../modules/gen-ui-sandbox";
 import { handleLocalRuntimeRequest, getLocalRuntimeFailReason, configureLocalRuntimeAuthRecovery, stopLocalRuntime, prepareLocalRuntime } from "../modules/local-runtime";
 import { recoverSharedRuntimeProjection, refreshSharedRuntimeProjection, watchSharedRuntimeProjection } from "../modules/auth/runtime-projection";
 import { scheduleComputerUseDaemonReclaim } from "../modules/local-runtime/computer-use";
@@ -29,6 +31,7 @@ import { createMainOwnedWorkspaceAuthority } from "../modules/document-preview/w
 import { createMainOwnedAssetAuthority } from "../modules/document-preview/asset-authority";
 import { createRuntimeFetchDevToolsInitializer } from "../modules/runtime-fetch-devtools";
 import { initializeMcodeToolsIntegration, disposeMcodeToolsIntegration } from "../modules/mcode-tools";
+import { getActiveComputeConnectorWorkCount } from "../modules/compute-connector/ipc";
 import { disconnectRemoteControlBridgeBeforeQuit } from "../modules/remote-control-bridge/ipc";
 import { markElectronObservabilityExpectedRendererExit, enqueueElectronObservabilityEvent, getElectronObservabilityAppInstanceId, setElectronObservabilityShuttingDown, clearElectronObservabilityExpectedRendererExit, setupElectronObservabilityOutbox, installElectronObservabilityProbes } from "../modules/observability/outbox";
 import { closeDesktopMetrics } from "../modules/observability/desktop-metrics";
@@ -305,7 +308,9 @@ function createProductionComposition(options = {}) {
                 stopMainMemoryLogging();
                 clearGpuSentinel();
             },
-            confirmNormalQuit: () => confirmQuitWithRunningTasks(windowManager.getWindowByType('archon')),
+            confirmNormalQuit: () => confirmQuitWithRunningTasks(windowManager.getWindowByType('archon'), {
+                getActiveConnectorWorkCount: getActiveComputeConnectorWorkCount,
+            }),
             focusNormalQuitConfirmation: () => {
                 const window = windowManager.getWindowByType('archon');
                 if (!window || window.isDestroyed())
@@ -342,7 +347,11 @@ function createProductionComposition(options = {}) {
                 now: () => Date.now(),
                 isShuttingDown: () => windowManager.isAppQuitting(),
                 isWindowAlive,
-                releaseRendererResources: (window) => abortRendererProxyStreams(window.webContents),
+                releaseRendererResources: (window) => {
+                    const browserWindow = window;
+                    abortRendererProxyStreams(browserWindow.webContents);
+                    resetMacWindowButtonVisibility(browserWindow);
+                },
                 observeIncident: (incident) => {
                     logger_1.default.error({
                         msg: '[RendererIncidentController] Primary renderer incident',
@@ -404,6 +413,8 @@ function createProductionComposition(options = {}) {
                 setupObservabilityOutbox: setupElectronObservabilityOutbox,
                 installObservabilityProbes: () => installElectronObservabilityProbes({
                     onSystemSessionEnd: (evidence) => crashEvidence.recordSystemSessionEnd(evidence),
+                    getGenUiCrashContext: getGenUiCrashContext,
+                    isGenUiExportCaptureWindow: isGenUiExportCaptureWindow,
                 }),
                 setupNativeCrashEvidence: () => crashEvidence.startCrashEvidence(),
                 stopPowerSaveBlocker: stopPowerSaveBlocker,

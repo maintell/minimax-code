@@ -7,4 +7,5 @@ export { createHttpTransport } from './runtime/transport/http.js';
 export { buildProcessEnv, createStdioTransport } from './runtime/transport/stdio.js';
 export { MCP_RUNTIME_TOOL_NAME_MAX_LENGTH, buildMcpServerRuntimeName, buildMcpToolRuntimeName, } from './runtime/tool-name.js';
 export { McpNameRegistry, configuredMcpNameKey, pluginMcpNameKey, } from './runtime/name-registry.js';
+export { createMcpJsonSchemaValidator, normalizeMcpNumericSchemaFormats } from './runtime/schema-validator.js';
 //# sourceMappingURL=index.js.map

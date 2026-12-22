@@ -16,9 +16,8 @@ import { withAdvisorAgentProduct } from './advisor-agent-product.js';
 import { bindProjectAdditionalWorkspaceRoots } from './project-workspace-roots-binding.js';
 import { withGoalAgentProduct } from './goal-agent-product.js';
 import { withQuotaAutoResumeProduct } from './quota-auto-resume-product.js';
-import { createRuntimeGoalPort } from './runtime-goal-port.js';
 import { createSkillUsageExtension, SkillUsageStore } from '../../service/skill/index.js';
-import { initializeGoalService, isGoalVerifierChildSession, } from '../../service/goal/index.js';
+import { composeGoalOwner } from './goal-owner-composition.js';
 import { createApplicationFactPorts, createCommittedModelProviderSessionPort, modelRepairRecords, } from './fact-ports.js';
 import { createSessionToolCallModePolicy } from './session-tool-call-mode-policy.js';
 import { createPinnedAgentLookup } from './pin-agent-lookup.js';
@@ -68,7 +67,12 @@ export function createProductionSessionComposition(input) {
         ...(input.promptSnapshots ? { promptSnapshots: input.promptSnapshots } : {}),
         modelAccessExtensionTool: input.modelAccess?.extensionTool,
     });
-    const { goal, goalPort, bindGoalCronOwnerReader } = composeGoalOwner(input, baseProduct, () => executionSessionSystem?.queue.committed);
+    const { goal, goalPort, bindGoalCronOwnerReader } = composeGoalOwner(input, baseProduct, () => ({
+        sessionSystem: executionSessionSystem,
+        modelSystem,
+        modelProviderApplication,
+        modelConfig: visible.read,
+    }));
     const skillUsage = new SkillUsageStore(input.db, input.logger);
     const product = withSkillUsageProduct(composeAdvisorProduct(composeSessionProduct(baseProduct, goal, input.quotaAutoResume), input, {
         preparation: () => preparation,
@@ -134,6 +138,7 @@ export function createProductionSessionComposition(input) {
         },
         onPinnedSessionImported: sessionPin.onImported,
         pinnedProjectIds: sessionPin.pinnedProjectIds,
+        pinnedSessionIds: sessionPin.pinnedSessionIds,
         facts: facts.session,
         conversationFacts: facts.conversation,
         queueFacts: facts.queue,
@@ -287,25 +292,38 @@ function sessionSurfaceOptions(input) {
         }),
         steeringProjection: (queryKey) => ({ ...queryCollapseSteeringProjection(queryKey) }),
         originProjection: projectBunnyGreetingOrigin,
+        ...(input.mainDatabaseSafeMode !== undefined
+            ? { mainDatabaseSafeMode: input.mainDatabaseSafeMode }
+            : {}),
+        ...(input.recoverPersistedState !== undefined
+            ? { recoverPersistedState: input.recoverPersistedState }
+            : {}),
     };
 }
 /** The Session System's repositories over the Bunny store; it never holds that connection. */
 function bunnyStoreRepositories(input, isByokSession) {
+    // context.md and an item's name and goal are replayed into later turns, so each is reviewed
+    // before the write, under its own scene; the gates log a degraded (fail-open) review.
+    const artifactLibrary = new ArtifactLibraryService(input.db, input.bunnyDb, input.dataDir, {
+        rootAgents: BUNNY_LIBRARY_ROOT_AGENTS,
+        storeHasData: () => input.bunnyStore.hasData(),
+        ...initializeBunnySpaceReview({ review: input.safety, isByokSession }),
+    });
+    const metricsObserver = bunnyTaskHistoryObserver(input.runtimeOwnerKind, input.metrics, input.db);
     return {
         assignmentTasks: createAssignmentTaskRepository({
             db: input.bunnyDb,
             sessions: input.db,
             storeHasData: () => input.bunnyStore.hasData(),
             nowMs: input.nowMs,
-            // Bunny's task events are counted in its assignment metrics as they are written.
-            historyWritten: bunnyTaskHistoryObserver(input.runtimeOwnerKind, input.metrics, input.db),
+            isSpaceAcceptingTasks: (spaceId) => artifactLibrary.isSpaceAcceptingTasks(spaceId),
+            // Bunny's task events are counted in its assignment metrics and mirrored into the item ledger.
+            historyWritten: (tx, events) => {
+                metricsObserver?.(tx, events);
+                artifactLibrary.recordTaskHistoryEvents(tx, events);
+            },
         }),
-        // context.md and an item's name and goal are replayed into later turns, so each is reviewed
-        // before the write, under its own scene; the gates log a degraded (fail-open) review.
-        artifactLibrary: new ArtifactLibraryService(input.db, input.bunnyDb, input.dataDir, {
-            rootAgents: BUNNY_LIBRARY_ROOT_AGENTS,
-            ...initializeBunnySpaceReview({ review: input.safety, isByokSession }),
-        }),
+        artifactLibrary,
     };
 }
 /** The skill catalog window logs its starts and resyncs through the builder's logger. */
@@ -362,42 +380,6 @@ function createSessionFactPorts(input, goal) {
 function composeSessionProduct(baseProduct, goal, quotaAutoResume) {
     const goalProduct = withGoalAgentProduct(baseProduct, goal);
     return quotaAutoResume ? withQuotaAutoResumeProduct(goalProduct, quotaAutoResume) : goalProduct;
-}
-/** Build the single Goal owner over the product it borrows turn infrastructure from. */
-function composeGoalOwner(input, baseProduct, committedQueue) {
-    let goalCronOwnerReader;
-    const goal = initializeGoalService({
-        db: input.db,
-        legacyQueueItems: committedQueue,
-        stoppedQueue: committedQueue,
-        nowMs: input.nowMs,
-        publishGlobalEvent: input.publishGlobalEvent,
-        configGetter: baseProduct.preparation.configBuilder.config,
-        reportFailure: (sessionId, message) => baseProduct.executor.reportFailure?.(sessionId, message),
-        formatError: describeError,
-        host: {
-            ...input.goalHost,
-            hasAutomationOwnerConflict: async (sessionId) => (await input.goalHost.hasActiveTeamOwner(sessionId)) ||
-                goalCronOwnerReader?.(sessionId) === true,
-            isGoalVerifierChildSession: async (sessionId) => isGoalVerifierChildSession(await input.goalHost.readSessionFacts(sessionId)),
-            sessionExists: async (sessionId) => (await input.goalHost.readSessionFacts(sessionId)) !== undefined,
-            promptSnapshots: () => input.promptSnapshots,
-            internalTurnPromptReads: () => input.internalTurnPromptReads,
-        },
-    });
-    const goalPort = createRuntimeGoalPort(goal);
-    input.goalHost.bindQuestionnaireWorkOwner(goal.questionnaireOwner);
-    input.goalHost.bindSubSessionRoundAttribution({
-        attributeRound: (round) => goal.service.attributeSubSessionRound(round),
-        forgetRound: (childTurnId) => goal.service.forgetSubSessionRound(childTurnId),
-    });
-    return {
-        goal,
-        goalPort,
-        bindGoalCronOwnerReader: (reader) => {
-            goalCronOwnerReader = reader;
-        },
-    };
 }
 /** The model config with extension catalogs merged in, once `bind` names their source. */
 function createVisibleModelConfig(config) {

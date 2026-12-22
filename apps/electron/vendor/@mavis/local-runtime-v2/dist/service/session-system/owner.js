@@ -42,7 +42,7 @@ import { createConversationMutationState, createSessionOperationIntentRepository
 import { SessionRecoveryService, } from './sessions/recovery/recovery-service.js';
 import { createSubagentExecutionEvents, } from './session-send/subagent-execution-events.js';
 import { RootSessionInvariantService, } from './sessions/root/root-invariant-service.js';
-import { SessionTitleService, } from './sessions/index.js';
+import { SessionTitleService, sweepStaleEmptyRootSessions, } from './sessions/index.js';
 import { SessionStreamService } from './stream/session-stream-service.js';
 import { createSessionStreamProjection } from './stream/projection-writer.js';
 import { createSessionUsageRepository } from './usage/repo/drizzle.js';
@@ -152,12 +152,7 @@ export function initializeSessionSystem(options) {
         creation: records,
         legacyRoot: legacy,
     });
-    const activation = new SessionActivationService({
-        writer: {
-            reopenArchivedSession: (sessionId) => sessions.update(sessionId, { archived: false }),
-        },
-        facts: options.facts,
-    });
+    const activation = createSessionActivationService(sessions, options.facts);
     const { titles, titleReviews } = createSessionTitles(sessions, records, options);
     const sessionDomain = initializeSessionDomain({ repository: sessions, discovery: legacy });
     const projectDomain = initializeProjectDomain({ repository: projects, sessions, nowMs });
@@ -268,10 +263,25 @@ export function initializeSessionSystem(options) {
         /** The stream projection's writer, which a capability owner may wrap (event-driven 6.4). */
         streamProjection: { wrap: streamProjection.wrap },
         queryCollapse: { state: queryCollapseState },
-        ready: createSessionSystemReadyHandler(options, queryCollapseState),
+        ready: createSessionSystemReadyHandler(options, queryCollapseState, historyLocations),
         storageRetentionPolicies,
         close: createSessionSystemCloser([titles, titleReviews], stream, artifactCatalog, coordinatorOwnership.roster),
     };
+}
+function createSessionActivationService(sessions, facts) {
+    return new SessionActivationService({
+        writer: {
+            reopenArchivedSession: async (sessionId) => {
+                const previous = await sessions.get(sessionId);
+                const updated = await sessions.update(sessionId, { archived: false });
+                if (updated && (previous?.visibility ?? 'visible') !== (updated.visibility ?? 'visible')) {
+                    facts.handle({ kind: 'visibility-updated', session: updated });
+                }
+                return updated;
+            },
+        },
+        facts,
+    });
 }
 function createSessionUsageCapability(repository, projector, commits) {
     return { repository, service: new SessionUsageService(repository), projector, commits };
@@ -283,10 +293,11 @@ function createSessionProjectRepository(options) {
         ...(surfaces ? { privateWorkspaceRoots: () => surfaces.privateWorkspaceRoots() } : {}),
     });
 }
-function createSessionSystemReadyHandler(options, queryCollapseState) {
+function createSessionSystemReadyHandler(options, queryCollapseState, historyLocations) {
     let rootProjectHistoryRepair;
     let legacyDefaultProjectHistoryRepair;
     let archivedProjectSidebarBaselineChecked = false;
+    let staleEmptySessionSweep;
     return async () => {
         rootProjectHistoryRepair ??= repairRootProjectHistory({
             db: options.db,
@@ -320,7 +331,26 @@ function createSessionSystemReadyHandler(options, queryCollapseState) {
             });
         }
         await queryCollapseState.recoverUnfinished();
+        staleEmptySessionSweep ??= runStartupStaleEmptySessionSweep(options, historyLocations);
+        await staleEmptySessionSweep;
     };
+}
+function runStartupStaleEmptySessionSweep(options, historyLocations) {
+    return sweepStaleEmptyRootSessions({
+        db: options.db,
+        historyLocations,
+        nowMs: options.nowMs ?? Date.now,
+        guard: {
+            mainDatabaseSafeMode: options.mainDatabaseSafeMode === true,
+            persistedStateRecovered: options.recoverPersistedState !== false,
+        },
+        agentInternalWorkspaceDir: (agentName) => path.join(options.dataDir, 'agents', agentName, 'workspace'),
+        rootAgents: options.rootAgents,
+        ...(options.pinnedSessionIds ? { pinnedSessionIds: options.pinnedSessionIds } : {}),
+        ...(options.staleEmptySessionSweepDiagnostics
+            ? { diagnostics: options.staleEmptySessionSweepDiagnostics }
+            : {}),
+    });
 }
 function createSessionRecordService(input) {
     const { options, sessions, projects, canonicalHistory, nowMs } = input;

@@ -16,13 +16,14 @@ export function skillNotFound(name) {
         source: 'none',
     };
 }
-export function skillFound(name, content, location, source) {
+export function skillFound(name, content, location, source, options) {
     return {
         text: formatSkillContent(name, content, location),
         skill: name,
         found: true,
         readable: true,
         source,
+        ...(options?.mutable === true ? { mutable: true } : {}),
     };
 }
 export function skillReadToolResult(outcome) {
@@ -37,6 +38,7 @@ export function skillReadToolResult(outcome) {
             readable: outcome.readable,
             source: outcome.source,
             owner: 'cloud_host',
+            ...(outcome.mutable === true ? { mutable: true } : {}),
         },
     };
 }

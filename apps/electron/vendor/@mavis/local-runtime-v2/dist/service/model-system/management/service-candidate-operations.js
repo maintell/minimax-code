@@ -27,7 +27,7 @@ export async function discoverUserModelsCandidate(context, candidate) {
     if (!discoverer) {
         throw new LocalModelProviderError(503, 'Model discovery is not configured', 'MODEL_DISCOVERY_UNAVAILABLE');
     }
-    const resolved = context.resolveUserProviderCandidate(candidate);
+    const resolved = context.resolveUserProviderCandidate({ ...candidate, models: undefined });
     const result = await discoverer.discover(context.discoveryTargetForProvider(resolved.provider));
     if (!result.ok) {
         throw new LocalModelProviderError(502, result.errorMessage, result.errorCode);

@@ -601,6 +601,7 @@ async function initializeOwnerRuntime(input) {
             // attached Desktop clients. Interactive CLI/TUI hosts remain timer-free.
             enableScheduler: ownsBackgroundScheduler(options.runtimeOwnerKind),
             enableHeapUsageMetrics: ownsBackgroundScheduler(options.runtimeOwnerKind),
+            maintenanceDelayMs: postReadyMaintenanceDelayMs(options.runtimeOwnerKind, overrides.background?.maintenanceDelayMs),
             readStorageRetentionSettings: () => (v1.apiHost.configGetter?.() ?? options.configGetter?.())?.storageRetention,
             reclaimDatabaseSpace: (limits) => database.reclaimFreePages(limits),
         });
@@ -623,6 +624,8 @@ async function initializeOwnerRuntime(input) {
             ...(options.configSource ? { configSource: options.configSource } : {}),
             ...(options.nowMs ? { nowMs: options.nowMs } : {}),
             recoverPersistedState: startupExecutionEnabled,
+            // In memory, so a permission check never waits on the status API.
+            accountOnHold: () => v1.apiHost.accountHold?.currentHold() !== undefined,
             mainDatabaseSafeMode: input.mainDatabaseSafeMode,
             onActiveTurnCountChanged: (count) => {
                 background?.reportActiveTurnCount(count);
@@ -632,6 +635,7 @@ async function initializeOwnerRuntime(input) {
             ...startupRecoveryFaultOption(options.configGetter?.().startupRecoveryFault, logger),
             greetingEnabled: electronOwner && startupExecutionEnabled,
             runtimeOwnerKind: options.runtimeOwnerKind,
+            peerRuntimeHost: options.peerRuntimeHost,
             appVersion: options.appVersion,
             runtimeCapabilities: options.capabilities,
             browserUse: createBrowserUseServiceOptions(options),
@@ -719,5 +723,15 @@ function modelAccessBuildEnabled(...getters) {
             return config.beta?.modelAccess !== false;
     }
     return true;
+}
+const POST_READY_MAINTENANCE_DELAY_MS = 45_000;
+/**
+ * Defer background retention cleanup on long-lived desktop/app-server hosts
+ * so it never contends with first-screen session/sidebar reads immediately after ready.
+ */
+function postReadyMaintenanceDelayMs(ownerKind, overrideMs) {
+    if (overrideMs !== undefined)
+        return overrideMs;
+    return ownsBackgroundScheduler(ownerKind) ? POST_READY_MAINTENANCE_DELAY_MS : 0;
 }
 //# sourceMappingURL=runtime.js.map

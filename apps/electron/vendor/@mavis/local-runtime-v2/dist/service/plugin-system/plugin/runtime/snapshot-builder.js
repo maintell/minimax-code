@@ -5,6 +5,7 @@ import { buildPluginSkillRuntimeName, LOCAL_PLUGIN_MARKETPLACE, OFFICIAL_PLUGIN_
 import { hostWithholdsMiniApp } from '../package/miniapp/engines.js';
 import { hasSupportedCapability } from '../package/package-readers.js';
 import { defaultBuiltinHostSkillResolver, isBuiltinOwnedOfficialHostBinding, isComputerUseHostCapability, } from './wire/builtin-host-skills.js';
+import { optionalPluginIcon } from './wire/package-views.js';
 /** Plugin manifest names as config deny-lists match them: trimmed, NFKC, lowercased. */
 export function normalizedPluginNames(names) {
     return new Set((names ?? []).map(normalizePluginName));
@@ -566,6 +567,7 @@ function acceptRuntimeCapabilities(input) {
 }
 function turnPluginAgent(input, agent) {
     const { plugin, pluginId } = input;
+    const icon = optionalPluginIcon(plugin);
     return freeze({
         scopedName: agent.scopedName,
         pluginName: plugin.name,
@@ -577,14 +579,22 @@ function turnPluginAgent(input, agent) {
         pluginRoot: plugin.rootPath,
         description: agent.description,
         ...(agent.displayName ? { displayName: agent.displayName } : {}),
+        ...(icon.iconUrl ? { pluginIconUrl: icon.iconUrl } : {}),
+        ...(icon.darkIconUrl ? { pluginDarkIconUrl: icon.darkIconUrl } : {}),
         systemPrompt: agent.systemPrompt,
-        ...(agent.model ? { model: agent.model } : {}),
-        ...(agent.effort ? { effort: agent.effort } : {}),
-        ...(agent.contextWindow === undefined ? {} : { contextWindow: agent.contextWindow }),
-        ...(agent.maxOutputTokens === undefined ? {} : { maxOutputTokens: agent.maxOutputTokens }),
+        ...turnPluginAgentModelConfig(agent),
         ...turnPluginAgentSelectors(agent),
         declaredMcpServers: freeze(plugin.mcpServers.map((server) => server.name)),
     });
+}
+function turnPluginAgentModelConfig(agent) {
+    return {
+        ...(agent.model ? { model: agent.model } : {}),
+        ...(agent.effort ? { effort: agent.effort } : {}),
+        ...(agent.modelMode ? { modelMode: agent.modelMode } : {}),
+        ...(agent.contextWindow === undefined ? {} : { contextWindow: agent.contextWindow }),
+        ...(agent.maxOutputTokens === undefined ? {} : { maxOutputTokens: agent.maxOutputTokens }),
+    };
 }
 function turnPluginAgentSelectors(agent) {
     return {

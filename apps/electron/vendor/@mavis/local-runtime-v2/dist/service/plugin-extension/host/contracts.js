@@ -20,5 +20,8 @@ export const HOST_LIMITS = Object.freeze({
     minClockIntervalMs: 1_000,
     diagnosticsCapacity: 500,
     tracesCapacity: 200,
+    maxHostInstancesPerSession: 512,
+    maxEvictedHostTombstonesPerSession: 4_096,
+    maxDirectInvalidationsPerBatch: 64,
 });
 //# sourceMappingURL=contracts.js.map

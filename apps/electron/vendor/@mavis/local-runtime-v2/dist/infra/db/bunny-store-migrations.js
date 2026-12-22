@@ -579,6 +579,202 @@ const createInboxOutbox = {
     );
   `,
 };
+/**
+ * Bunny 独立库 v22：事项原地软删除标记列 `deleted_at_ms` 与单事项只追加动作台账表
+ * `local_runtime_task_space_ledger`。只补列、新建表建索引，可重复执行。
+ */
+const addSpaceSoftDeleteAndLedger = {
+    version: 22,
+    name: 'add_space_soft_delete_and_ledger',
+    up: (database) => {
+        if (!hasColumn(database, 'local_runtime_task_spaces', 'deleted_at_ms')) {
+            database.exec('ALTER TABLE local_runtime_task_spaces ADD COLUMN deleted_at_ms INTEGER');
+        }
+        database.exec(`
+      CREATE TABLE IF NOT EXISTS local_runtime_task_space_ledger (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        space_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        dedupe_key TEXT,
+        created_at_ms INTEGER NOT NULL,
+        CONSTRAINT task_space_ledger_identity CHECK (
+          length(trim(space_id)) > 0 AND length(trim(action)) > 0
+          AND (dedupe_key IS NULL OR length(trim(dedupe_key)) > 0)
+        ),
+        CONSTRAINT task_space_ledger_actor CHECK (actor IN ('user', 'bunny', 'system')),
+        CONSTRAINT task_space_ledger_payload CHECK (
+          json_valid(payload_json) AND json_type(payload_json) = 'object'
+        ),
+        CONSTRAINT task_space_ledger_timestamp CHECK (created_at_ms >= 0)
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_space_ledger_space
+        ON local_runtime_task_space_ledger(space_id, seq);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_task_space_ledger_dedupe
+        ON local_runtime_task_space_ledger(dedupe_key)
+        WHERE dedupe_key IS NOT NULL;
+    `);
+    },
+};
+/**
+ * Bunny 独立库 v23：放宽 `local_runtime_working_state_entries` 的 `working_state_entries_scope`
+ * CHECK 约束，允许 `correction`、`constraint`、`open_question`、`context_gap` 四类条目绑定
+ * `global` 或活跃事项 `space:<id>`。原地重建该表并保留全部 21 列、存量行、事件表与索引，幂等可重入。
+ */
+const relaxWorkingStateScopeCheck = {
+    version: 23,
+    name: 'relax_working_state_scope_check',
+    up: (database) => {
+        const master = database
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'local_runtime_working_state_entries'")
+            .all()[0];
+        if (!master?.sql || !master.sql.includes("kind = 'context_gap'"))
+            return;
+        const cols = [
+            'id',
+            'kind',
+            'scope',
+            'text',
+            'replaces',
+            'expires_at_ms',
+            'supersedes',
+            'status',
+            'close_reason',
+            'close_note',
+            'source_session_id',
+            'source_message_id',
+            'source_at_ms',
+            'author',
+            'inferred',
+            'updated_by',
+            'handoff_at_ms',
+            'created_at_ms',
+            'updated_at_ms',
+            'closed_at_ms',
+            'review_hidden_at_ms',
+        ].join(', ');
+        database.exec(`
+      DROP TABLE IF EXISTS local_runtime_working_state_entries_v23;
+      CREATE TABLE local_runtime_working_state_entries_v23 (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        text TEXT NOT NULL,
+        replaces TEXT,
+        expires_at_ms INTEGER,
+        supersedes TEXT,
+        status TEXT NOT NULL,
+        close_reason TEXT,
+        close_note TEXT,
+        source_session_id TEXT,
+        source_message_id TEXT,
+        source_at_ms INTEGER,
+        author TEXT NOT NULL,
+        inferred INTEGER NOT NULL DEFAULT 0,
+        updated_by TEXT NOT NULL,
+        handoff_at_ms INTEGER,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        closed_at_ms INTEGER,
+        review_hidden_at_ms INTEGER,
+        CONSTRAINT working_state_entries_kind
+          CHECK (kind IN ('correction', 'constraint', 'open_question', 'context_gap')),
+        CONSTRAINT working_state_entries_scope
+          CHECK (scope = 'global' OR scope LIKE 'space:_%'),
+        CONSTRAINT working_state_entries_status CHECK (status IN ('active', 'superseded', 'done')),
+        CONSTRAINT working_state_entries_close_reason
+          CHECK (close_reason IS NULL OR close_reason IN ('done', 'answered', 'withdrawn', 'expired')),
+        CONSTRAINT working_state_entries_author CHECK (author IN ('front', 'compactor', 'user')),
+        CONSTRAINT working_state_entries_updated_by
+          CHECK (updated_by IN ('front', 'compactor', 'user', 'system'))
+      );
+      INSERT INTO local_runtime_working_state_entries_v23 (${cols})
+        SELECT ${cols} FROM local_runtime_working_state_entries;
+      DROP TABLE local_runtime_working_state_entries;
+      ALTER TABLE local_runtime_working_state_entries_v23 RENAME TO local_runtime_working_state_entries;
+      CREATE INDEX IF NOT EXISTS idx_working_state_entries_status_updated
+        ON local_runtime_working_state_entries(status, updated_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_working_state_entries_source
+        ON local_runtime_working_state_entries(source_message_id, kind);
+    `);
+    },
+};
+/**
+ * Bunny 独立库 v24：SSH Bunny 跨机派单与开发机执行端表结构。
+ * 独立开发分支曾用 v19 安装这份结构；预发 v19 对应账本审核，v20 和 v21 仍照常执行。
+ * 检查已有列和表，保留已使用 SSH Bunny 的库中的任务、游标和待送事件。
+ * - 协调端任务表新增执行位置与派单状态列（本机老行默认 `executor_runtime_id='local'`，其余列为 NULL，行为不变）；
+ * - 协调端新增游标表 `assignment_peer_cursors` 与去重表 `assignment_peer_seen`；
+ * - 两端共用身份元数据表 `assignment_peer_meta`（持久化 `coordinator_id` / `executor_id`）；
+ * - 执行端独立维护 `assignment_executor_tasks` 与 `assignment_executor_outbox`，不混入开发机自己的 Bunny 账本。
+ */
+const addSshBunnyPeerAndExecutorTables = {
+    version: 24,
+    name: 'add_ssh_bunny_peer_and_executor_tables',
+    up: (database) => {
+        // SSH 开发版已用 v22、v23 记录其他迁移。按表结构补齐预发变更，不能只信历史版本号。
+        addSpaceSoftDeleteAndLedger.up(database);
+        relaxWorkingStateScopeCheck.up(database);
+        if (!hasColumn(database, 'local_runtime_assignment_tasks', 'executor_runtime_id'))
+            database.exec("ALTER TABLE local_runtime_assignment_tasks ADD COLUMN executor_runtime_id TEXT NOT NULL DEFAULT 'local'");
+        if (!hasColumn(database, 'local_runtime_assignment_tasks', 'executor_id'))
+            database.exec('ALTER TABLE local_runtime_assignment_tasks ADD COLUMN executor_id TEXT');
+        if (!hasColumn(database, 'local_runtime_assignment_tasks', 'dispatch_state'))
+            database.exec('ALTER TABLE local_runtime_assignment_tasks ADD COLUMN dispatch_state TEXT');
+        if (!hasColumn(database, 'local_runtime_assignment_tasks', 'executor_view_json'))
+            database.exec('ALTER TABLE local_runtime_assignment_tasks ADD COLUMN executor_view_json TEXT');
+        database.exec(`
+      CREATE TABLE IF NOT EXISTS assignment_peer_cursors (
+        executor_id TEXT PRIMARY KEY NOT NULL,
+        after_seq INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assignment_peer_seen (
+        dedupe_key TEXT PRIMARY KEY NOT NULL,
+        at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assignment_peer_meta (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assignment_executor_tasks (
+        session_id TEXT PRIMARY KEY NOT NULL,
+        coordinator_id TEXT NOT NULL,
+        coordinator_json TEXT NOT NULL,
+        project_dir TEXT NOT NULL,
+        workspace_dir TEXT NOT NULL,
+        run_location TEXT NOT NULL,
+        permission_mode TEXT,
+        reminder_json TEXT NOT NULL,
+        skills_json TEXT NOT NULL,
+        state TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        closed_at_ms INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS assignment_executor_outbox (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        coordinator_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        turn_id TEXT,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_assignment_executor_outbox_coordinator
+        ON assignment_executor_outbox(coordinator_id, seq);
+    `);
+    },
+};
+const persistSshAssignmentDispatch = {
+    version: 25,
+    name: 'persist_ssh_assignment_dispatch',
+    up: (database) => {
+        if (!hasColumn(database, 'local_runtime_assignment_tasks', 'pending_remote_dispatch_json')) {
+            database.exec('ALTER TABLE local_runtime_assignment_tasks ADD COLUMN pending_remote_dispatch_json TEXT');
+        }
+    },
+};
 /** Bunny 独立库的迁移链，版本从 1 开始，与大库版本号无关。 */
 export const BUNNY_STORE_MIGRATIONS = [
     createBunnyStore,
@@ -602,5 +798,9 @@ export const BUNNY_STORE_MIGRATIONS = [
     createWriteReviewBlocklist,
     hideRefusedWorkingStateEntries,
     createInboxOutbox,
+    addSpaceSoftDeleteAndLedger,
+    relaxWorkingStateScopeCheck,
+    addSshBunnyPeerAndExecutorTables,
+    persistSshAssignmentDispatch,
 ];
 //# sourceMappingURL=bunny-store-migrations.js.map

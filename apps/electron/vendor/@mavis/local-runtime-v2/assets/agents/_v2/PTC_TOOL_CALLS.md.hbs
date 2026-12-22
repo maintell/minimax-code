@@ -27,6 +27,13 @@ alone. Half sentences that name tools.bash are only shown when bash is enabled. 
 {{#if tools.bash}}
 - `tools.bash` only for builds, tests, git and other shell work.
 {{/if}}
+{{#if tools.write}}
+- Put multi-line file content, edit snippets or shell scripts in `run_code`'s top-level `inputs` object and reference `inputs.<key>` in `code` instead of escaping them as JavaScript literals.
+{{else if tools.edit}}
+- Put multi-line file content, edit snippets or shell scripts in `run_code`'s top-level `inputs` object and reference `inputs.<key>` in `code` instead of escaping them as JavaScript literals.
+{{else if tools.bash}}
+- Put multi-line file content, edit snippets or shell scripts in `run_code`'s top-level `inputs` object and reference `inputs.<key>` in `code` instead of escaping them as JavaScript literals.
+{{/if}}
 {{!-- store/load: keep a large intermediate result out of the conversation and out of
 the next call's return value. The second half stops a stale copy from being used as if it
 were the file. Only with beta.ptcStore on: without a store this line would name a global

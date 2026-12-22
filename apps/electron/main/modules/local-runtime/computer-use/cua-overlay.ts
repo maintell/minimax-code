@@ -43,6 +43,20 @@ body:not([data-state="active"]) .edge{animation:none;opacity:.18}
 @media(prefers-reduced-motion:reduce){.edge{animation:none}}
 </style></head><body data-state="${state}">${kind !== 'bar' ? `<div class="${kind}"></div>` : `<div class="bar"><img alt="MiniMax Code" src="${escapeHtml(icon)}"><span role="status" aria-live="polite">${statusLabels}</span><a href="${STOP_URL}" title="${stop}" aria-label="${stop}"><span class="stop"></span></a></div>`}</body></html>`;
 }
+/**
+ * Computes the passive edge halo rectangle for a display.
+ * - macOS frames full `display.bounds` across Spaces.
+ * - Windows preserves the four-bezel full-display visual frame while staying 1 DIP short of
+ *   `display.bounds.height` so Explorer never classifies the `screen-saver` topmost popup as an
+ *   `rcMonitor`-sized fullscreen app (`ABN_FULLSCREENAPP`) that suppresses auto-hide taskbars,
+ *   triggers Windows full-screen Do Not Disturb, or contends with taskbar fullscreen transitions.
+ */
+export function edgeOverlayBounds(display, platform = process.platform) {
+    const { bounds } = display;
+    if (platform !== 'win32' || bounds.height <= 1)
+        return { ...bounds };
+    return { ...bounds, height: bounds.height - 1 };
+}
 function currentDisplayLayout() {
     return JSON.stringify(screen.getAllDisplays().map((display) => [display.id, display.bounds, display.scaleFactor]));
 }
@@ -80,7 +94,7 @@ export class CuaDesktopOverlay {
             const display = this.currentDisplay();
             this.displayId = display.id;
             // Electron display bounds are already DIP; keep the display's own origin and scale.
-            this.createWindow(display.bounds, 'edge', icon);
+            this.createWindow(edgeOverlayBounds(display), 'edge', icon);
             this.createWindow({
                 x: display.workArea.x,
                 // Below a top taskbar or menu bar on both platforms.
@@ -286,7 +300,7 @@ export class CuaDesktopOverlay {
         registerTransparentWindow(window);
         this.windows.push(window);
         // Windows constrains initial window sizes to the work area, excluding the taskbar.
-        // Restore the complete display bounds before showing the passive edge overlay.
+        // Restore the intended 1-DIP-inset display bounds on Windows (and full bounds on macOS).
         if (kind === 'edge')
             window.setBounds(bounds);
         window.setAlwaysOnTop(true, 'screen-saver');

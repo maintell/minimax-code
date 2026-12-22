@@ -679,23 +679,28 @@ function toRequeueInput(sessionId, agentName, message, channelContext) {
         ...toRequeueModel(message.requeueModel ?? message.message.model),
     };
 }
+function requeueDeliveryFields(delivery) {
+    return {
+        ...(delivery?.hideUserMessage !== undefined
+            ? { hideUserMessage: delivery.hideUserMessage }
+            : {}),
+        ...(delivery?.displayContent !== undefined ? { displayContent: delivery.displayContent } : {}),
+        ...(delivery?.displayAttachments ? { displayAttachments: delivery.displayAttachments } : {}),
+    };
+}
 /** One requeued steer's Queue message, carrying its own IM reply target. */
 function toRequeueMessage(message, channelContext) {
     const input = message.message;
-    const delivery = message.delivery;
     const origin = message.provenance.sourceContext?.origin ?? input.origin;
     return {
         content: input.text,
         attachments: (input.attachments ?? []).flatMap(toRequeueAttachment),
         ...(channelContext ? { channelContext: { ...channelContext } } : {}),
         ...(input.computerUse ? { computerUse: { ...input.computerUse } } : {}),
-        ...(delivery?.hideUserMessage !== undefined
-            ? { hideUserMessage: delivery.hideUserMessage }
-            : {}),
-        ...(delivery?.displayContent !== undefined ? { displayContent: delivery.displayContent } : {}),
-        ...(delivery?.displayAttachments ? { displayAttachments: delivery.displayAttachments } : {}),
+        ...requeueDeliveryFields(message.delivery),
         ...(origin !== undefined ? { origin } : {}),
         ...(input.quotedMessage ? { quotedMessage: { ...input.quotedMessage } } : {}),
+        ...(input.genUi ? { genUi: structuredClone(input.genUi) } : {}),
         ...remoteControlMark(message.provenance.sourceContext?.remoteControl === true),
     };
 }

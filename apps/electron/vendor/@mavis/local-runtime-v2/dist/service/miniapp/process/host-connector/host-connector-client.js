@@ -3,7 +3,7 @@ import { MiniAppAgentError, } from '../../agent/contracts.js';
 import { MINIAPP_TOOL_ERROR_MESSAGES, } from '../../contracts.js';
 import { bindMiniAppIpcChannel, encodeMiniAppIpcMessage, sendMiniAppIpcMessage, } from '../node-runtime/ipc-transport.js';
 import { createMiniAppDeprecationReporter, } from './host-connector-deprecation.js';
-import { agentClientError, decodeAgentResult, decodeAgentWireError, encodeAgentAnswerParams, encodeAgentCreateParams, encodeAgentObserveParams, encodeAgentReplyParams, encodeAgentRunParams, } from './agent/agent-codec.js';
+import { agentClientError, decodeAgentResult, decodeAgentWireError, encodeAgentAnswerParams, encodeAgentCreateParams, encodeAgentObserveParams, encodeAgentReplyParams, encodeAgentRunParams, encodeAgentSessionRunParams, } from './agent/agent-codec.js';
 import { decodeAgentRunEvent } from './agent/agent-events.js';
 import { decodeToolResult, encodeToolCallParams, encodeToolRequestParams, toolClientError, toolRequestOutcome, } from './host-connector-tool.js';
 import { HostConnectorError, HostConnectorProtocolError, isSafeHostConnectorDiagnosticConstraint, isSafeHostConnectorDiagnosticPath, } from './host-connector-errors.js';
@@ -165,6 +165,11 @@ function createChildAgentClients(send, deprecation) {
         return (await send('agent.agents', {}));
     }
     const session = Object.freeze({
+        async run(input, runOptions) {
+            const params = encodeAgentSessionRunParams(input);
+            const onEvent = typeof runOptions?.onEvent === 'function' ? runOptions.onEvent : undefined;
+            return (await send('agent.sessionRun', onEvent ? { ...params, observe: true } : params, runOptions?.signal, onEvent ? { observed: 'session-run', onEvent } : undefined));
+        },
         async list() {
             return (await send('agent.sessions', {}));
         },
@@ -264,9 +269,7 @@ function deliverAgentEvent(value, entry) {
     if (!isAgentStreamMethod(entry.method))
         return;
     // Decoded before the handler runs: a malformed frame is a protocol error, a handler failure not.
-    const deliver = entry.method === 'agent.observe'
-        ? observedEventDelivery(decodeAgentRunEvent(value.event, true), entry.events)
-        : runEventDelivery(decodeAgentRunEvent(value.event), entry.events);
+    const deliver = agentEventDelivery(entry, value.event);
     if (entry.signal?.aborted)
         return;
     try {
@@ -278,11 +281,23 @@ function deliverAgentEvent(value, entry) {
         reportAgentEventHandlerError(error);
     }
 }
+function agentEventDelivery(entry, event) {
+    if (entry.method === 'agent.observe') {
+        return observedEventDelivery(decodeAgentRunEvent(event, 'observed'), entry.events);
+    }
+    if (entry.method === 'agent.sessionRun') {
+        return sessionRunEventDelivery(decodeAgentRunEvent(event, 'session-run'), entry.events);
+    }
+    return runEventDelivery(decodeAgentRunEvent(event), entry.events);
+}
 function runEventDelivery(event, events) {
-    return event && events && !events.observed ? () => events.onEvent(event) : undefined;
+    return event && events?.observed === false ? () => events.onEvent(event) : undefined;
+}
+function sessionRunEventDelivery(event, events) {
+    return event && events?.observed === 'session-run' ? () => events.onEvent(event) : undefined;
 }
 function observedEventDelivery(event, events) {
-    return event && events?.observed ? () => events.onEvent(event) : undefined;
+    return event && events?.observed === true ? () => events.onEvent(event) : undefined;
 }
 function reportAgentEventHandlerError(error) {
     try {
@@ -420,7 +435,7 @@ const CONNECTOR_FAMILY = {
 };
 const AGENT_FAMILY = {
     cancelMethod: 'agent.cancel',
-    receiptMethods: new Set(['agent.run', 'agent.answer']),
+    receiptMethods: new Set(['agent.run', 'agent.answer', 'agent.sessionRun']),
     pinsInvocation: false,
     decodeResult: (method, value) => decodeAgentResult(method, value),
     decodeError: decodeAgentWireError,

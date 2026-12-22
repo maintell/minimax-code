@@ -32,6 +32,7 @@ Continuation behavior:
 - This goal persists across turns. Ending this turn does not require shrinking the objective to what fits now.
 - Keep the full objective intact. If it cannot be finished now, make concrete progress toward the real requested end state, leave the goal active, and do not redefine success around a smaller or easier task.
 - Temporary rough edges are acceptable while the work is moving in the right direction. Completion still requires the requested end state to be true and verified.
+- Context window capacity is managed automatically by host compaction; never throttle tool calls, emit a waiting placeholder for a fresh context window, or stop concrete work because you estimate context is running low.
 
 Work from evidence:
 Use the current worktree and external state as authoritative. Previous conversation context can help locate relevant work, but inspect the current state before relying on it. Improve, replace, or remove existing work as needed to satisfy the actual objective.
@@ -74,13 +75,14 @@ Blocked audit:
 - Do not use status "blocked" for a specific question the user can answer, acceptance criteria the user can clarify, or a plan/risk choice the user can confirm; call ask_user and leave the goal active instead.
 - Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; call update_goal with mode "status" and status "blocked".
 - Never use status "blocked" merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.
+- Perceived or estimated context-window exhaustion is never a blocker: the host compacts context automatically when needed, and cumulative Goal token counters measure multi-turn totals rather than single-turn context fill. Never set status "blocked" or pause tool work for context capacity.
 
 Apart from setting the caps the objective states (see Goal limits from the objective), do not call update_goal unless the goal is complete, the explicit safety/policy refusal case applies, or the strict blocked audit above is satisfied. Do not mark a goal complete merely because you are stopping work.`;
 const CONTINUATION_HINT = `Continue working toward the active thread goal from the current conversation state. Reinspect the current evidence, make concrete progress, and follow the goal contract from the kickoff context.`;
 const NO_PROGRESS_NUDGE = `No-progress guard:
 Your latest final response repeated an earlier final response. Do not repeat the same summary or stopping point again. Reinspect the current evidence, choose a materially different next action that advances the objective, and execute it before reporting back.`;
 const NO_TOOL_NUDGE = `No-progress guard:
-Your recent turns on this goal made no new tool progress: they used no tool, or only repeated earlier tool calls and got the same results. Restating a plan, a status, or an intention is not progress, and neither is checking the same unchanged state again. Inspect the current evidence and execute a materially different next action before reporting back. If nothing can change until something outside this conversation finishes, say so once instead of checking again.`;
+Your recent turns on this goal made no new tool progress: they used no tool, or only repeated earlier tool calls and got the same results. Restating a plan, a status, or an intention is not progress, and neither is checking the same unchanged state again. Context window size is managed automatically by host compaction—never withhold tool calls or wait for a new window because of estimated context fill. Inspect the current evidence and execute a materially different next action before reporting back. If nothing can change until something outside this conversation finishes, say so once instead of checking again.`;
 export const DEFAULT_GOAL_RECOVERY_TEMPLATE = `Goal recovery check:
 This Goal is resuming after a user resume, a budget change, a retracted Turn, or Runtime recovery. The conversation excerpt may be incomplete or stale.
 - Before taking any other action, call get_goal and use its returned goal id, objective, and status as the durable source of truth.
@@ -92,6 +94,7 @@ This is the scheduled five-Turn checkpoint for an active Goal.
 - Before taking any other action, call get_goal and use the returned Goal as the durable source of truth.
 - Compare the full objective with current authoritative evidence. If completion is proven, call update_goal with status "complete", then write the final reply as the update_goal result instructs.
 - If the strict blocked threshold is satisfied, call update_goal with status "blocked" and stop.
+- Context window capacity is managed automatically by host compaction (see contextWindow in the Goal snapshot, whereas tokensUsed is cumulative across turns). Perceived context-window pressure is never a blocker: never call update_goal with status "blocked" or defer tool calls to wait for a new window.
 - Otherwise do not call update_goal merely as a heartbeat. Continue making concrete progress and leave the Goal active.`;
 export const DEFAULT_GOAL_RECOVERY_TERMINAL_AUDIT_TEMPLATE = `Goal recovery and status audit:
 This Goal is resuming after a user resume, a budget change, a retracted Turn, or Runtime recovery at a scheduled five-Turn checkpoint. The conversation excerpt may be incomplete or stale.
@@ -99,6 +102,7 @@ This Goal is resuming after a user resume, a budget change, a retracted Turn, or
 - If get_goal reports no Goal, a different Goal, or a Goal that is no longer active, stop Goal work immediately.
 - Compare the returned objective with current authoritative evidence. If completion is proven, call update_goal with status "complete", then write the final reply as the update_goal result instructs.
 - If the strict blocked threshold is satisfied, call update_goal with status "blocked" and stop.
+- Context window capacity is managed automatically by host compaction (see contextWindow in the returned Goal snapshot, whereas tokensUsed is cumulative across turns). Perceived context-window pressure is never a blocker: never call update_goal with status "blocked" or defer tool calls to wait for a new window.
 - Otherwise do not call update_goal merely as a heartbeat. Continue making concrete progress and leave the Goal active.`;
 const MAX_FEEDBACK_ITEMS = 10;
 const MAX_FEEDBACK_ITEM_CHARS = 240;
@@ -116,9 +120,27 @@ export function renderContinuationPrompt(goal, template = CONTINUATION_HINT) {
     return wrapGoalPrompt(continuationBody(goal, template));
 }
 /** Render the short continuation hint plus a one-turn no-progress nudge. */
-export function renderNudgePrompt(goal, template = CONTINUATION_HINT) {
+export function renderNudgePrompt(goal, template = CONTINUATION_HINT, runtimeFacts) {
     const body = continuationBody(goal, template);
-    return wrapGoalPrompt([body, nudgeGuard(goal)].filter(Boolean).join('\n\n'));
+    const factsLine = renderNudgeRuntimeFacts(runtimeFacts);
+    return wrapGoalPrompt([body, nudgeGuard(goal), factsLine].filter(Boolean).join('\n\n'));
+}
+function renderNudgeRuntimeFacts(facts) {
+    if (!facts)
+        return '';
+    const lines = [];
+    if (facts.contextWindow && facts.contextWindow.limitTokens > 0) {
+        const { usedPromptTokens, limitTokens, autoCompactionTriggerTokens } = facts.contextWindow;
+        const usagePart = typeof usedPromptTokens === 'number' && usedPromptTokens >= 0
+            ? `single-turn prompt usage is ${usedPromptTokens} / ${limitTokens} tokens`
+            : `single-turn context window limit is ${limitTokens} tokens`;
+        lines.push(`Host context status: ${usagePart} (host automatic compaction triggers at ${autoCompactionTriggerTokens} tokens; cumulative Goal tokensUsed is not single-turn context fill). Do not stop calling tools or wait for a new window—execute concrete tool work now.`);
+    }
+    if (typeof facts.finishedBackgroundTaskCount === 'number' &&
+        facts.finishedBackgroundTaskCount > 0) {
+        lines.push(`Completed background tasks recorded on this Goal: ${facts.finishedBackgroundTaskCount}.`);
+    }
+    return lines.join('\n');
 }
 /**
  * The two breaker conditions are independent, so the nudge states the one that

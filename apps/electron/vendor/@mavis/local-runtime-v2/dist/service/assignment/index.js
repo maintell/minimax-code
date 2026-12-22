@@ -13,4 +13,7 @@ export { ownContextState, ownGoalState, spaceContextKey } from './state/context-
 export { createAssignmentExecutionReminderExtension } from './execution-reminder.js';
 export { createAssignmentPermissionDecisions } from './permission/decisions.js';
 export { resolveApprovalProject, sessionCreateProject, } from './permission/session-create-project.js';
+export * from './executor/index.js';
+export * from './remote/index.js';
+export * from './boundary/index.js';
 //# sourceMappingURL=index.js.map

@@ -10,6 +10,7 @@ import { getIsEn } from "../../utils/tool";
 import { getMainWindow } from "../../windows";
 import { closeLogViewerWindow, createLogViewerWindow } from "../../windows/logViewerWindow";
 import { getDeveloperOptions, setDeveloperOptions } from "../developer-options";
+import { WINDOW_RELOAD_MENU_ACCELERATOR } from "../browser/embedded-browser-reload";
 import { onDesktopLanguageCommitted } from "../desktop-language";
 let activeMenuSurface = null;
 let menuLanguageSyncRegistered = false;
@@ -347,7 +348,7 @@ export function setupArchonMenu() {
                 { type: 'separator' },
                 {
                     label: isEn ? 'Reload' : '重新加载',
-                    accelerator: 'CmdOrCtrl+R',
+                    accelerator: WINDOW_RELOAD_MENU_ACCELERATOR,
                     click: reloadFocusedWindow,
                 },
                 { type: 'separator' },

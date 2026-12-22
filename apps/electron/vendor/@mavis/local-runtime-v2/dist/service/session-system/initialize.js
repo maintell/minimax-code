@@ -102,6 +102,7 @@ export function initializeSessionApplicationSystem(options) {
         mediaIdentity: options.compatibility.mediaIdentityCloud
             ? new SessionMediaIdentityService({
                 sessions: owner.repositories.sessions,
+                messages: owner.repositories.messages,
                 history: owner.canonicalHistory,
                 cloud: new ConnectorMediaClient(options.compatibility.mediaIdentityCloud),
             })

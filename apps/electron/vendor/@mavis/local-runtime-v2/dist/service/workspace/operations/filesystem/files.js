@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, extname, isAbsolute, join } from 'node:path';
-import { TextDecoder } from 'node:util';
+import { isUtf8 } from 'node:buffer';
 import { OFFICE_PREVIEW_TOO_LARGE, officePreviewByteLimit, } from '@mavis/shared/office-preview-limits';
 import { decodeWorkspaceText, isWorkspaceFileBinary } from './workspace-path.js';
 import { clamp, decodeBase64Content, DEFAULT_MAX_INLINE_FILE_BYTES, digest, existingPath, existingRoot, HIDDEN_DIRS, nonNegativeInteger, optional, optionalFileAccess, resolveWorkspaceFileWritePath, revisionForPath, statRevision, toRelativePath, withFileAccessErrors, WorkspaceFileError, } from './file-access.js';
@@ -117,6 +117,15 @@ export async function listWorkspaceFileTree(input) {
             : {}),
     };
 }
+export const MAX_RAW_CHUNK_BYTES = 256 * 1024;
+function isBoundedRawChunk(options) {
+    // 预览也会用 raw 探测文件头。只有调用方明确限制了分块和响应大小时才按块读取。
+    return (options.raw === true &&
+        options.length !== undefined &&
+        options.maxBytes !== undefined &&
+        options.length <= options.maxBytes &&
+        options.maxBytes <= MAX_RAW_CHUNK_BYTES);
+}
 export async function readWorkspaceFile(workspace, filePath, options = {}, maxInlineFileBytes = DEFAULT_MAX_INLINE_FILE_BYTES) {
     const root = await existingRoot(workspace);
     const target = await existingPath(root, filePath);
@@ -126,7 +135,7 @@ export async function readWorkspaceFile(workspace, filePath, options = {}, maxIn
     if (!info.isFile())
         throw new WorkspaceFileError('NOT_A_FILE', 'Workspace path is not a file');
     const previewLimit = officePreviewByteLimit(filePath);
-    if (previewLimit !== undefined && info.size > previewLimit) {
+    if (previewLimit !== undefined && info.size > previewLimit && !isBoundedRawChunk(options)) {
         throw new WorkspaceFileError(OFFICE_PREVIEW_TOO_LARGE, 'Office file exceeds the inline preview size limit');
     }
     const offset = nonNegativeInteger(options.offset, 'offset');
@@ -333,18 +342,18 @@ function readMaxBytes(options, maxInlineFileBytes) {
     }
     return clamp(options.maxBytes ?? maxInlineFileBytes, 1, maxInlineFileBytes, maxInlineFileBytes);
 }
+function needsBase64(bytes, binary, partial) {
+    // A byte range may split a UTF-8 code point; preserve those bytes as base64.
+    return binary || (partial && !isUtf8(bytes));
+}
+export function encodeWorkspaceFileChunk(filePath, bytes) {
+    return needsBase64(bytes, isWorkspaceFileBinary(filePath, bytes, true), true)
+        ? { content: bytes.toString('base64'), encoding: 'base64' }
+        : { content: bytes.toString('utf8'), encoding: 'utf8' };
+}
 function formatFileContent(input) {
     const { bytes, extension, binary, raw, sizeBytes, truncated, revision } = input;
-    // A byte range may split a UTF-8 code point; preserve those bytes as base64.
-    let validUtf8 = true;
-    try {
-        if (input.partial)
-            new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    }
-    catch {
-        validUtf8 = false;
-    }
-    if (binary || raw || !validUtf8) {
+    if (raw || needsBase64(bytes, binary, input.partial)) {
         const mimeType = PREVIEW_MIME_TYPES.get(extension);
         return {
             type: binary ? 'binary' : 'text',

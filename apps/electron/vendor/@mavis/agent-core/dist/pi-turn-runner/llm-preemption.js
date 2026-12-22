@@ -38,6 +38,7 @@ const INTERRUPTED_WORK = {
 };
 export function llmCallPreemptedNotice(input) {
     if (!input.delivered &&
+        !input.priorReplyDelivered &&
         input.wakeReasons?.length &&
         input.wakeReasons.every((reason) => reason === 'user' || reason === 'user_answer')) {
         return {
@@ -45,8 +46,8 @@ export function llmCallPreemptedNotice(input) {
             customType: LLM_CALL_PREEMPTED_CUSTOM_TYPE,
             content: [
                 LLM_CALL_PREEMPTED_NOTICE,
-                // The steered user message carries the host's own "respond first" reminder.
-                'Read the new user message and continue.',
+                // Drop the unfinished draft, but remind the model that the earlier user message was never answered.
+                owedToUser({ wakeReasons: input.wakeReasons, timestamp: input.timestamp }),
             ].join('\n\n'),
             display: false,
             timestamp: input.timestamp,
@@ -84,6 +85,13 @@ function owedToUser(input) {
     if (input.discardedSummary) {
         return ('What you were about to say may not have reached the user. If the draft below holds ' +
             'something they still need, tell them first, then answer the new message.');
+    }
+    const hasUnansweredUserMessage = !input.priorReplyDelivered &&
+        (input.wakeReasons ?? []).some((reason) => reason === 'user' || reason === 'user_answer');
+    if (hasUnansweredUserMessage) {
+        return ('The earlier user message in this turn has not received a reply yet. If the new user ' +
+            'message adds to it or asks a separate question, address both. Skip the earlier message ' +
+            'only if the new message explicitly cancels, replaces, or corrects it.');
     }
     return 'Read the new user message and continue.';
 }
@@ -187,6 +195,7 @@ export function withLLMCallPreemption(inner, state, nowMs, readWakeReasons) {
                 ...(discardedSummary ? { discardedSummary } : {}),
                 ...(wakeReasons ? { wakeReasons } : {}),
                 ...(state.deliveredInCall ? { delivered: true } : {}),
+                ...(state.priorReplyDelivered ? { priorReplyDelivered: true } : {}),
             };
             return message;
         };

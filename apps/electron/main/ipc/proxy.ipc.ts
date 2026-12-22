@@ -55,11 +55,13 @@ const SHARED_AUTH_PATH_PREFIXES = [
 const DOMESTIC_SHARED_AUTH_ORIGINS = [
     'https://agent-storage.minimax.cn',
     'https://agent-stream.minimax.cn',
+    'https://code.minimax.cn',
     'https://agent.minimax.cn',
 ];
 const OVERSEAS_SHARED_AUTH_ORIGINS = [
     'https://agent-storage.minimax.io',
     'https://agent-stream.minimax.io',
+    'https://code.minimax.io',
     'https://agent.minimax.io',
 ];
 const SHARED_AUTH_ORIGINS = new Set([

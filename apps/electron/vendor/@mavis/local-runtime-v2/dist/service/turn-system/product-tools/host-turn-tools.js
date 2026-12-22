@@ -49,21 +49,28 @@ export async function buildLocalTurnToolSourcesForHost(input) {
         ...optionalResourceSelectors(input, memoryAgentScopeEnabled),
         metrics: input.host.metrics,
         ...optionalHostMetrics(input.host),
+        ...hostProductToolAdapters(input),
+        ...optionalToolCapabilities(input),
+    });
+    observeToolCatalog(input, sources);
+    return sources;
+}
+function hostProductToolAdapters(input) {
+    return {
         mavisAgentAdapter: input.mavisAgentAdapter,
         ...(input.cronEnabled !== false && input.mavisCronAdapter
             ? { mavisCronAdapter: input.mavisCronAdapter }
             : {}),
         mavisSessionAdapter: input.mavisSessionAdapter,
+        ...(input.taskFileAdapter ? { taskFileAdapter: input.taskFileAdapter } : {}),
+        ...(input.bunnySshAssignmentEnabled ? { bunnySshAssignmentEnabled: true } : {}),
         sidebarToolsAdapter: input.sidebarToolsAdapter,
         sidebarManageAdapter: input.sidebarManageAdapter,
         sessionManageAdapter: input.sessionManageAdapter,
         appManageAdapter: input.appManageAdapter,
         uiRequestAdapter: input.uiRequestAdapter,
         ...optionalImNotify(input),
-        ...optionalToolCapabilities(input),
-    });
-    observeToolCatalog(input, sources);
-    return sources;
+    };
 }
 /**
  * Diagnostic and unknown owners keep native web_search off and read pages with

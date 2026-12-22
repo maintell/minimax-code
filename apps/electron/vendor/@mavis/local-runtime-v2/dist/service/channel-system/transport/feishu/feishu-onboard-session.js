@@ -7,6 +7,7 @@ export function serialize(session, now) {
         sessionId: session.sessionId,
         connectionId: session.connectionId,
         status: session.status,
+        ...(session.brand ? { brand: session.brand } : {}),
         verificationUriComplete: session.verificationUriComplete,
         userCode: session.userCode,
         expiresIn: expiresInSec,

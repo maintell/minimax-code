@@ -811,7 +811,6 @@ function isPathWithin(target, root, pathApi = path) {
  * Check if a path is in the internal whitelist (always writable by the system).
  *
  * Whitelisted:
- * - `${dataDir}/permission.json`
  * - MEMORY.md / memory/ directory
  * - plans/ directory
  * - automem paths
@@ -823,9 +822,6 @@ export function isInternalWhitelistedPath(filePath, context) {
     if (!dataDir)
         return false;
     const normalizedDataDir = path.resolve(dataDir);
-    if (resolved === path.join(normalizedDataDir, 'permission.json')) {
-        return true;
-    }
     // MEMORY.md at any level within data dir. Separator-aware: a sibling
     // profile such as `~/.minimax-dev/.../MEMORY.md` is not inside `~/.minimax`.
     if (path.basename(resolved) === 'MEMORY.md' && isPathWithin(resolved, normalizedDataDir)) {
@@ -846,9 +842,6 @@ export function isInternalWhitelistedPath(filePath, context) {
             return true;
         }
         if (resolved === path.join(agentDir, 'MEMORY.md')) {
-            return true;
-        }
-        if (resolved === path.join(agentDir, 'permission.json')) {
             return true;
         }
     }

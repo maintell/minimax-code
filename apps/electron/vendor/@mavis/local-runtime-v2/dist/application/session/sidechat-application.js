@@ -68,7 +68,8 @@ export class SideChatApplication {
             targetSessionId: req.id,
             prepare: async (pending) => {
                 const result = this.options.sideChats.promote(req.id, Date.now());
-                if (result.previousMainSessionId)
+                if (result.previousMainSessionId) {
+                    this.captureEvalBaselineBestEffort(req.id);
                     publishBestEffort(this.options.publish, {
                         type: 'session.visibility_updated',
                         payload: {
@@ -78,6 +79,7 @@ export class SideChatApplication {
                             previousMainSessionId: result.previousMainSessionId,
                         },
                     });
+                }
                 return {
                     state: 1,
                     operationId: pending.operationId,
@@ -364,7 +366,18 @@ export class SideChatApplication {
             }
         }
     }
+    captureEvalBaselineBestEffort(sessionId) {
+        try {
+            this.options.captureEvalSessionCreated?.(sessionId);
+        }
+        catch {
+            /* Eval baseline capture is best-effort and must not fail committed SideChat admission. */
+        }
+    }
     publishCreated(mainSessionId, result) {
+        // Admit `session_created` before `dispatchCommitted` so the baseline enters the
+        // per-Session eval lane ahead of the first Turn's `turn_start` capture.
+        this.captureEvalBaselineBestEffort(result.session.sessionId);
         publishBestEffort(this.options.publish, {
             type: 'session.created',
             payload: {

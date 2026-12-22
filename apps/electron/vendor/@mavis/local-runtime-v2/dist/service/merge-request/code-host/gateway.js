@@ -17,6 +17,13 @@ const HOST_LIST_TIMEOUT_MS = 40_000;
 const PROBE_TTL_MS = 10 * 60_000;
 const CONFIGURED_HOSTS_TTL_MS = 10 * 60_000;
 const JOB_LOG_TTL_MS = 5_000;
+/** Shared cache-label prefix for merge request diff reads and manual cache invalidation. */
+function mergeRequestChangesActionPrefix(ref) {
+    return `changes:${mergeRequestKey(ref)}@`;
+}
+export function mergeRequestChangesActionLabel(ref, headSha) {
+    return `${mergeRequestChangesActionPrefix(ref)}${headSha}`;
+}
 /** Every request to GitLab or GitHub goes through here: batching, budget, backoff, CLI probes. */
 export class CodeHostGateway {
     options;
@@ -132,6 +139,10 @@ export class CodeHostGateway {
         catch (error) {
             throw this.observeFailure(platform, host, error);
         }
+    }
+    /** Drops cached diff answers for `ref` so a subsequent manual diff read bypasses TTL. */
+    invalidateChanges(ref) {
+        this.scheduler.invalidatePrefix(ref.host, `act:${String(ref.platform)}:${mergeRequestChangesActionPrefix(ref)}`);
     }
     async status(platform, host, refresh = false) {
         const adapter = this.adapters[platform];

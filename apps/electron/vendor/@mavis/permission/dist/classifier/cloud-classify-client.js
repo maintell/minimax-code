@@ -20,13 +20,13 @@ const PERMISSION_API_BASE = {
         dev: 'https://matrix-test.xaminim.com',
         test: 'https://matrix-test.xaminim.com',
         staging: 'https://matrix-pre.xaminim.com',
-        prod: 'https://agent.minimax.cn',
+        prod: 'https://code.minimax.cn',
     },
     en: {
         dev: 'https://matrix-overseas-test.xaminim.com',
         test: 'https://matrix-overseas-test.xaminim.com',
         staging: 'https://matrix-overseas-pre.xaminim.com',
-        prod: 'https://agent.minimax.io',
+        prod: 'https://code.minimax.io',
     },
 };
 /** 当前运行时的 permission/check 端点 URL。 */

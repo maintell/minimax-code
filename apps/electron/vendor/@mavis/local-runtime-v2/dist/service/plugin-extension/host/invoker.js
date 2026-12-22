@@ -1,7 +1,7 @@
 import { ExtensionError } from '../sdk/diagnostics.js';
-import { ABOVE_PROMPT_LIST_SITE, TREE_PROFILE_SPECS } from '@mavis/shared/plugin-extension';
+import { isRowListSite, TREE_PROFILE_SPECS } from '@mavis/shared/plugin-extension';
 import { LayerAborted, LayerError } from './dispatcher.js';
-import { callAllowed, realmKeyOf } from './protocol.js';
+import { callAllowed, executionKeyOf, realmKeyOf } from './protocol.js';
 import { RealmLoadError } from './supervisor.js';
 /**
  * Issues Invocations (two.md §0, §2.4): loads the realm when a revision is prepared (again on first
@@ -47,7 +47,7 @@ export class Invoker {
     }
     /** Loads `input`'s revision and runs its `register`; a load failure throws `RealmLoadError`. */
     async load(input) {
-        const realmKey = realmKeyOf(input.pluginId, input.artifact.digest);
+        const realmKey = realmKeyOf(input.pluginId, executionKeyOf(input.artifact));
         await this.ensureRealm(this.deps.supervisor.slotFor(input.pluginId), input, realmKey);
     }
     /**
@@ -179,7 +179,7 @@ export class Invoker {
     }
     wire(request, callId, input) {
         const profile = request.render?.spec.treeProfile;
-        const allowOwnWireHandles = request.render?.spec.slot === ABOVE_PROMPT_LIST_SITE;
+        const allowOwnWireHandles = request.render !== undefined && isRowListSite(request.render.spec.slot);
         return {
             callId,
             kind: request.kind,

@@ -317,6 +317,8 @@ export function normalizeCommentPayload(value) {
     const styleChanges = normalizeCommentStyleChanges(payload.styleChanges);
     const commentKeyRaw = asString(payload.commentKey).slice(0, 200);
     const commentKey = commentKeyRaw ? commentKeyRaw : null;
+    const commentRecipientRaw = asString(payload.commentRecipient).trim().slice(0, 128);
+    const commentRecipient = commentRecipientRaw || null;
     return {
         selectionMode: normalizeCommentSelectionMode(payload.selectionMode),
         selector: asString(payload.selector).slice(0, 1000),
@@ -342,6 +344,7 @@ export function normalizeCommentPayload(value) {
             payload.commentRevision > 0
             ? { commentRevision: payload.commentRevision }
             : {}),
+        ...(commentRecipient ? { commentRecipient } : {}),
         feedback,
         ...(domCandidates.length > 0 ? { domCandidates } : {}),
         ...(styleChanges.length > 0 ? { styleChanges } : {}),

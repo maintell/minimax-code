@@ -230,7 +230,13 @@ export class GoalSettlement {
             // The recovery time is read here, at the moment the stop is decided, so
             // it is committed by the same guarded write. Reading it later would risk
             // attaching a schedule to a Goal that has already moved on.
-            const next = goalFailureTransition(context.input.failureClass ?? 'unknown', this.deps.runtime.readUsageRecoveryHint?.(context.input.turnId));
+            const failureClass = context.input.failureClass ?? 'unknown';
+            const recoverAtMs = await this.deps.runtime.readUsageRecoveryHint?.(context.input.turnId, {
+                sessionId: context.input.sessionId,
+                failureClass,
+                ...(context.input.workerModelKey ? { workerModelKey: context.input.workerModelKey } : {}),
+            });
+            const next = goalFailureTransition(failureClass, recoverAtMs);
             return settlementTransitionDecision(3, next.statusReason, await this.settleBoundStatus(context.accounting, next));
         }
         if (context.input.status === 'aborted') {
