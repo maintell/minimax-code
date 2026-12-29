@@ -1,0 +1,3 @@
+# Build artifacts live on F:, never in the repository tree.
+[build]
+target-dir = "F:\\Build\\cleanminimax\\target"

@@ -1,0 +1,27 @@
+[package]
+name = "cleanminimax"
+version = "0.1.0"
+edition = "2021"
+description = "Space analyzer and manual-confirmation cleanup tool for the MiniMax Code data directory"
+license = "UNLICENSED"
+publish = false
+
+[lib]
+name = "cleanminimax_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cleanminimax"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+gpui-component = "1.1.0"
+
+[profile.dev]
+# Keep local builds free of incremental artifacts (disk pressure on this machine).
+incremental = false
+
+[profile.release]
+incremental = false
