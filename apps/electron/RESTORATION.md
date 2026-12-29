@@ -310,6 +310,11 @@ Both trees satisfy every dependency range.
 - `resources/` is used both as electron-builder's `buildResources` directory
   and as the `extraResources` source, which reproduces the installed
   `resources/resources/**` layout.
+- 3.1.29's installer scripts call `MavisInstallerTrace`, a macro the upstream
+  build defines in its patched app-builder-lib template (which this
+  distribution does not carry). `resources/installer-diagnostics.nsh` now
+  defines the macro on top of `MavisInstallerLog`, so the stock template
+  compiles the NSIS installer.
 
 ## Repository integration notes
 

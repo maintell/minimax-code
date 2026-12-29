@@ -10,6 +10,19 @@
   !endif
 !macroend
 
+; Referenced by installer-common.nsh / installer-data-dir.nsh since 3.1.29.
+; The upstream build defines this macro in its patched app-builder-lib
+; template, which this distribution does not carry; route it through the
+; same logging helper as customInstallerLog.
+!macro MavisInstallerTrace MESSAGE
+  Push "${MESSAGE}"
+  !ifdef BUILD_UNINSTALLER
+    Call un.MavisInstallerLog
+  !else
+    Call MavisInstallerLog
+  !endif
+!macroend
+
 !macro customHeader
   !ifdef BUILD_UNINSTALLER
     !define MAVIS_LOG_FUNCTION "un.MavisInstallerLog"
