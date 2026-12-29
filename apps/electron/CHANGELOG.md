@@ -6,6 +6,35 @@ section for the released version, so a version without a section cannot be
 released. Keep entries user-facing; internal refactors, test-only changes and
 packaging changes that do not alter behavior do not need an entry.
 
+## 3.1.29 · 2026-12-23
+
+### New
+
+- **GenUI sandbox**: generated interface cards now render in an isolated view
+  that can be exported and recovers on its own when it crashes.
+- **Compute Connector**: connect this computer's tools and files to a Compute
+  Gateway, with the device name and tool-host paths resolved from the desktop
+  settings.
+- **Bunny island dock**: drag the floating Bunny panel to a screen edge to dock
+  it; the placement is remembered across restarts.
+- New desktop settings: **session handoff commands** and the **Computer Use
+  foreground overlay**.
+
+### Changed
+
+- Client 3.1.29: refreshed renderer bundle and model menu, a new `pptx-core`
+  wasm module set and updated resources.
+- `bunny/open` and connection-settings links are handled by the main process,
+  including deferred links opened while signed out.
+- SSH remote peers are shared with the local runtime through a peer broker, and
+  remote control WebSocket connections handle system proxies and TLS trust more
+  reliably.
+
+### Fixed
+
+- Window buttons and the boot-window controls stay consistent when a renderer
+  is torn down or recovered.
+
 ## 3.1.26 · 2026-12-17
 
 ### Changed
