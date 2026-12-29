@@ -1,10 +1,13 @@
 /**
  * Allows `PreToolUse` `allow` to skip confirmation only for ordinary fallback
- * prompts outside mandatory side-session confirmation.
+ * prompts outside mandatory side-session or human-only confirmation.
  */
 export function preToolHookAllowsWithoutApproval(preToolPermission, decision, sideApprovalRequired) {
-    if (sideApprovalRequired || decision.askSource === 'side_session')
+    if (sideApprovalRequired ||
+        decision.askSource === 'side_session' ||
+        decision.humanApprovalRequired === true) {
         return false;
+    }
     return preToolPermission?.behavior === 'allow' && decision.hookAutoApprovalEligible === true;
 }
 /**
@@ -12,7 +15,8 @@ export function preToolHookAllowsWithoutApproval(preToolPermission, decision, si
  *
  * Hard guards:
  * - Mandatory side-session confirmation (`sideApprovalRequired` or `askSource === 'side_session'`)
- *   can never be bypassed by any Plugin Hook, including Codex `any_prompt`.
+ *   and mandatory human confirmation (`humanApprovalRequired === true`) can never
+ *   be bypassed by any Plugin Hook, including Codex `any_prompt`.
  * - Defense-in-depth against mixed-plugin merges: `any_prompt` (Codex-only,
  *   which forbids `updatedInput`/`updatedPermissions`) is rejected whenever
  *   `updatedInput` or `updatedPermissions` is present.
@@ -20,8 +24,11 @@ export function preToolHookAllowsWithoutApproval(preToolPermission, decision, si
 export function canPluginAutoApprove(pluginDecision, productDecision, sideApprovalRequired) {
     if (pluginDecision.behavior !== 'allow')
         return false;
-    if (sideApprovalRequired || productDecision.askSource === 'side_session')
+    if (sideApprovalRequired ||
+        productDecision.askSource === 'side_session' ||
+        productDecision.humanApprovalRequired === true) {
         return false;
+    }
     if (pluginDecision.autoApproval === 'any_prompt' &&
         (pluginDecision.updatedInput !== undefined ||
             Boolean(pluginDecision.updatedPermissions?.length))) {

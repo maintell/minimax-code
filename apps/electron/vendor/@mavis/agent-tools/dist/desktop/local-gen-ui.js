@@ -21,8 +21,8 @@ export const SHOW_WIDGET_LIMITS = {
 export const ShowWidgetToolDef = {
     name: SHOW_WIDGET_TOOL_NAME,
     executionMode: 'sequential',
-    description: 'Render an interactive HTML fragment as a card inline in the conversation (charts, dashboards, diagrams, explainers, simulators, UI mockups).\n\n' +
-        '- Honor explicit requests for a diagram, text only or a file. Read the whole request. If it only asks for a definition ("What is X?", "什么是 X？"), one fact, a translation, copyable text/code or one fixed result, answer directly without visualize or show_widget. Keep safety advice in prose.\n' +
+    description: 'Render an interactive Living UI HTML fragment as a card inline in the conversation (charts, dashboards, diagrams, explainers, simulators, UI mockups).\n\n' +
+        '- Honor explicit requests for Living UI (Generative UI / interactive inline cards), a diagram, text only or a file. Read the whole request. If it only asks for a definition ("What is X?", "什么是 X？"), one fact, a translation, copyable text/code or one fixed result, answer directly without visualize or show_widget. Keep safety advice in prose.\n' +
         '- Default to a card for appearance, mechanisms, motion, paths, layouts, processes, geometric reasoning and why something happens, even for short questions. Skip decorative visuals.\n' +
         '- For multi-factor choices, ranges, thresholds, adjustable assumptions, filters and step tracking, default to a card. Show how changing the inputs changes the result. Do not call ask_user for parameters the card can switch between (assume common defaults and add controls), and do not skip a fitting card just to settle for prose or a Markdown table or save a tool round.\n' +
         '- Before your first show_widget call in a conversation, load the `visualize` skill (skill tool) and follow it (in parallel with necessary lookups). Read reference files only when needed.\n' +

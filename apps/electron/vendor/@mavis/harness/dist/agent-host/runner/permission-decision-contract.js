@@ -24,13 +24,15 @@ function isPermissionDecisionObject(decision) {
     const ruleContents = Reflect.get(decision, 'ruleContents');
     const ruleMatchers = Reflect.get(decision, 'ruleMatchers');
     const hookAutoApprovalEligible = Reflect.get(decision, 'hookAutoApprovalEligible');
+    const humanApprovalRequired = Reflect.get(decision, 'humanApprovalRequired');
     return (isPermissionBehavior(behavior) &&
         typeof reason === 'string' &&
         isOptionalRecord(executionPlan) &&
         legacyRewrite === undefined &&
         isOptionalRuleContents(ruleContents) &&
         isOptionalRuleMatchers(ruleMatchers, ruleContents) &&
-        isOptionalBoolean(hookAutoApprovalEligible));
+        isOptionalBoolean(hookAutoApprovalEligible) &&
+        isOptionalBoolean(humanApprovalRequired));
 }
 function isOptionalBoolean(value) {
     return value === undefined || typeof value === 'boolean';

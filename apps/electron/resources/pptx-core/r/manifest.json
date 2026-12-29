@@ -32,20 +32,20 @@
       "mimeType": "application/wasm"
     },
     {
-      "path": "_framework/Mavis.Pptx.Importer.Wasm.x953i5rub8.wasm",
-      "sha256": "sha256:75f3a18b51668a783fc9904c3681cf5670fba600ab9125a6b398050de2799e05",
+      "path": "_framework/Mavis.Pptx.Importer.Wasm.siddcyng2p.wasm",
+      "sha256": "sha256:4cb6f434815c1d89dc8508b0ce862ecca926e5577ed38e884d71d8ca4a39320b",
       "sizeBytes": 28949,
       "mimeType": "application/wasm"
     },
     {
-      "path": "_framework/Mavis.Pptx.Importer.x7fd740dqx.wasm",
-      "sha256": "sha256:4dc50e8723a9e5d436d2f2054d03a93f2596a807f8b95496f8d871ee099579bc",
+      "path": "_framework/Mavis.Pptx.Importer.ejbls7btv3.wasm",
+      "sha256": "sha256:56ca8ae9215ff703ba0c2a6dc30fb6f3610aad2164ec8068c890a8f26a559cb9",
       "sizeBytes": 476949,
       "mimeType": "application/wasm"
     },
     {
-      "path": "_framework/Mavis.Pptx.SafeOpc.bsu3g5hatd.wasm",
-      "sha256": "sha256:656d9ebfbe9ba2f289493bfc81f9fe4f1d4ba7bf4d6d5ae30434c1de862d91ca",
+      "path": "_framework/Mavis.Pptx.SafeOpc.8jyzs1jwsj.wasm",
+      "sha256": "sha256:940970292b9931443f5199a8ae8ed43945351bba399ab507591141d8b5cfa3fc",
       "sizeBytes": 78613,
       "mimeType": "application/wasm"
     },
@@ -1089,7 +1089,7 @@
     },
     {
       "path": "_framework/dotnet.js",
-      "sha256": "sha256:dc8038d5921a07f8f2725d54c2619cb3f093cead81e57dd2c80c084f16a1261a",
+      "sha256": "sha256:9fea3bcfc5dd9c69befbf0a024ed5dcd1807a85e54a912f244ab0e55bf8eb69a",
       "sizeBytes": 82393,
       "mimeType": "text/javascript"
     },
@@ -1352,5 +1352,5 @@
       "mimeType": "text/javascript"
     }
   ],
-  "runtimeHash": "sha256:4a6a49be809d2f99b427416c2c0e17c5a517c1a58dc6edbec52affbab1bedb43"
+  "runtimeHash": "sha256:521e9f8221274796a6eef1b2908c335cb8581b804869b7d4bc0a53aa45f36b23"
 }
