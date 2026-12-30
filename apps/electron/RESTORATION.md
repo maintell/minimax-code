@@ -9,8 +9,8 @@ a locally installed client.
 
 | | |
 | --- | --- |
-| Installed client | `MiniMax Code` 3.1.29, restored from the installed client (`%LOCALAPPDATA%\Programs\MiniMax Code`) |
-| Application | `@mmx-agent/electron` 3.1.29, Electron 42.8.0 (Chromium 148), `buildEnv=prod`, locale `zh` |
+| Installed client | `MiniMax Code` 3.1.30, restored from the installed client (`%LOCALAPPDATA%\Programs\MiniMax Code`) |
+| Application | `@mmx-agent/electron` 3.1.30, Electron 42.8.0 (Chromium 148), `buildEnv=prod`, locale `zh` |
 | Identity | appId `com.minimax.agent.cn`, runtime app name `MiniMax`, user data `%APPDATA%\MiniMax` |
 | Package | `resources/app.asar` (476 MB), `resources/app.asar.unpacked`, `resources/resources/**` |
 
@@ -18,7 +18,8 @@ Version history of this recovery:
 
 | App | Date | Notes |
 | --- | --- | --- |
-| 3.1.29 | 2026-12-23 | Current. Main process: 586 files (was 566). New modules: compute connector (`modules/compute-connector/**`, `ipc/genUiSandbox.ipc.ts`), GenUI sandbox (`modules/gen-ui-sandbox/**`, `modules/observability/gen-ui-sandbox.ts`, `modules/protocol/default-session-request-guard.ts`), `deeplink/{bunny-open,connection-settings}.ts`, `desktop-computer-use-overlay.ts`, `local-runtime/utility/ssh-peer-broker.ts`, `remote-control-bridge/net-ws.ts`, `plugin-appearance/pages/boot-window-controls.ts`, `windows/{bunny-island-dock,window-button-visibility}.ts`; `ipc/storage.ipc.ts` gains the bunny island dock state and the session-handoff / computer-use overlay settings. 49 packages vendored (`@mavis/compute-connector@0.1.0` joins; two local-runtime-v2 files removed by the restore pipeline). Direct dependencies add `@esbuild/win32-x64@0.25.12` and `yaml@2.9.0`; `@tencent-connect/qqbot-nodejs@1.1.0` stays from 3.1.26. Eight patched files were overwrites; `ipc/proxy.ipc.ts`, `ipc/storage.ipc.ts` and `windows/archonChatWindow.ts` were merged against upstream changes; `embedded-browser-manager.ts` re-imported `setTimeout` from `node:timers/promises` for the sixth release running and was aliased to `sleep` again. The shipped `app.asar.unpacked` (630 files) is covered by the existing `asarUnpack` with no change. |
+| 3.1.30 | 2026-12-30 | Current. Maintenance release: the per-file `dist/main` is byte-identical to 3.1.29 (586 files), only the prebuilt utility ESM bundle rotates its chunk hashes (10 added, 10 removed, `entry.mjs` and `module-locations.json` updated). No upstream change to any patched file, so the twelve local-patched files and the `installer-diagnostics.nsh` `MavisInstallerTrace` macro carry over verbatim; `embedded-browser-manager.ts` keeps its `setTimeout as sleep` alias. Vendor stays at 49 packages with zero manifest drift; three JS files and eleven native binaries refreshed (`show_widget` description renamed Living UI; harness permission guard adds `humanApprovalRequired`, which plugin hooks cannot override). `package.json` version 3.1.30; no dependency or lockfile change. Renderer chunk rotation, refreshed model menu and public images, a new `pptx-core` wasm hash set with updated manifests/`dotnet.js`, and refreshed session-transfer client and `abe-broker`. `app.asar.unpacked` is the same 630-file layout, covered by the existing `asarUnpack`. |
+| 3.1.29 | 2026-12-23 | Main process: 586 files (was 566). New modules: compute connector (`modules/compute-connector/**`, `ipc/genUiSandbox.ipc.ts`), GenUI sandbox (`modules/gen-ui-sandbox/**`, `modules/observability/gen-ui-sandbox.ts`, `modules/protocol/default-session-request-guard.ts`), `deeplink/{bunny-open,connection-settings}.ts`, `desktop-computer-use-overlay.ts`, `local-runtime/utility/ssh-peer-broker.ts`, `remote-control-bridge/net-ws.ts`, `plugin-appearance/pages/boot-window-controls.ts`, `windows/{bunny-island-dock,window-button-visibility}.ts`; `ipc/storage.ipc.ts` gains the bunny island dock state and the session-handoff / computer-use overlay settings. 49 packages vendored (`@mavis/compute-connector@0.1.0` joins; two local-runtime-v2 files removed by the restore pipeline). Direct dependencies add `@esbuild/win32-x64@0.25.12` and `yaml@2.9.0`; `@tencent-connect/qqbot-nodejs@1.1.0` stays from 3.1.26. Eight patched files were overwrites; `ipc/proxy.ipc.ts`, `ipc/storage.ipc.ts` and `windows/archonChatWindow.ts` were merged against upstream changes; `embedded-browser-manager.ts` re-imported `setTimeout` from `node:timers/promises` for the sixth release running and was aliased to `sleep` again. The shipped `app.asar.unpacked` (630 files) is covered by the existing `asarUnpack` with no change. |
 | 3.1.26 | 2026-12-16 | Official 3.1.26 switched the main entry to a prebuilt esbuild bundle (`dist/main/bundle/index.cjs` + `module-locations.json`) and ships a prebuilt utility ESM bundle under `dist/main/modules/local-runtime/utility/bundle/**`; the per-file `dist/main/*.js` are still complete (566 files, was 544), so the recovery keeps the tsc per-file build and `package.json main = dist/main/index.js`. New modules: session windows (`windows/sessionWindows.ts`, `sessionWindowIdentity.ts`, `sessionWindowRegistry.ts`, `ipc/sessionWindow.ipc.ts`), browser history (`modules/browser-history/**`, `browserHistory.ipc.ts`, embedded-browser history recorders), `desktop-language.ts`, `web-link-preview.ts` (+ `WEB_LINK_PREVIEW` IPC), `deeplink/plugin-marketplace.ts` + `pending-link-slot.ts`, `miniapp-permission-changes.ts`, `miniAppPopoutChecklist.ipc.ts`, `remote-control-bridge/ws-proxy.ts`, `ssh-runtime/remote-directory-create.ts`, `terminal/windows-process-probe.ts`, `observability/background-desktop.ts`, `local-runtime/utility/{bundle-entry-path,bundled-esm-imports,dev-runtime-reload}.ts`. New dependency `@tencent-connect/qqbot-nodejs@1.1.0` (QQ channel transport in `@mavis/local-runtime-v2`, not vendored — resolved from npm); 54 packages vendored. Upstream changed seven patched files, so the offline-mode and update-channel patches were merged into the new shapes; `renderer-incident-controller.ts` was reworked upstream and `logIncident()` re-inserted; `embedded-browser-manager.ts` re-imported `setTimeout` from `node:timers/promises` for the fifth release running and was aliased to `sleep` again. `asarUnpack` gained `@esbuild/win32-x64/**`, `esbuild/**` and `@mavis/local-runtime-v2/assets/mac-apps/**` to match the shipped overlay. |
 | 3.1.24 | 2026-12-07 | Ten new modules, led by bunny island hosting: `windows/archonChatWindow.ts` gained `supportsBunnyIsland`, `BUNNY_ISLAND_FRAME`, `attachBunnyIsland` and the `did-create-window` / `setWindowOpenHandler` pair that scopes the island frame to the window that created it. Workspace authority, window visibility, the utility protocol/control pair and the document-preview CDN staging path also changed. Main process: 544 files (was 534). Nine patched files were pure overwrites; `windows/archonChatWindow.ts` also changed upstream, so its console-message forwarding patch was merged into the new shape. `modules/browser/embedded-browser-manager.ts` re-imported `setTimeout` from `node:timers/promises` at module scope for the fourth release running and was aliased to `sleep` again. 215 vendor files rebuilt with **no version drift**. |
 | 3.1.22 | 2026-12-04 | One new module (`modules/document-preview/cdn-preview-staging.ts`) plus document-preview IPC, model-menu limits/popup and the IPC index. Main process: 534 files (was 533). All ten patched files were pure overwrites. Renderer chunk rotation, new `pptx-core` wasm hash set, 63 vendor files rebuilt. |
@@ -52,7 +53,8 @@ Version history of this recovery:
 
 1. **Emit equivalence.** `tools/restore/verify-main.mjs` compiles `main/**` with
    the app `tsconfig.json` and diffs every emitted file against the shipped
-   `dist/main`. Result: 566/586 identical, 20 files differing:
+   `dist/main`. Result: 566/586 identical, 20 files differing (unchanged
+   through 3.1.30, whose per-file `dist/main` equals 3.1.29):
    - nine with export-order-only differences (`config/env.js`,
      `ipc/documentPreview.ipc.js`, `modules/desktop-appearance.js`,
      `modules/document-preview/artifact-protocol.js`,
@@ -156,7 +158,7 @@ Version history of this recovery:
    repository and tag prefix live in `main/modules/updater/release-channel.json`,
    and the `Desktop release` workflow refuses to publish from any other
    repository. Release notes are published from `apps/electron/CHANGELOG.md`.
-10. **Bundled entry points since 3.1.26.** The official 3.1.26 and 3.1.29 clients set
+10. **Bundled entry points since 3.1.26.** The official 3.1.26, 3.1.29 and 3.1.30 clients set
     `package.json main` to `dist/main/bundle/index.cjs` (an esbuild bundle with
     `bundle/module-locations.json`) and ship a prebuilt utility ESM bundle
     under `dist/main/modules/local-runtime/utility/bundle/**`. Those are build
@@ -275,6 +277,7 @@ vendored — `@tencent-connect/qqbot-nodejs@1.1.0`, declared by the vendored
 `@mavis/local-runtime-v2` for its QQ channel transport and resolved from npm.
 3.1.29 adds the vendored `@mavis/compute-connector@0.1.0` (49 packages vendored)
 and two direct dependencies, `@esbuild/win32-x64@0.25.12` and `yaml@2.9.0`.
+3.1.30 keeps the same dependency set, closure and lockfile.
 
 The policy for that pinning:
 
@@ -314,7 +317,7 @@ Both trees satisfy every dependency range.
   build defines in its patched app-builder-lib template (which this
   distribution does not carry). `resources/installer-diagnostics.nsh` now
   defines the macro on top of `MavisInstallerLog`, so the stock template
-  compiles the NSIS installer.
+  compiles the NSIS installer. 3.1.30 ships the same installer scripts.
 
 ## Repository integration notes
 

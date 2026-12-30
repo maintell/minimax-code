@@ -6,6 +6,21 @@ section for the released version, so a version without a section cannot be
 released. Keep entries user-facing; internal refactors, test-only changes and
 packaging changes that do not alter behavior do not need an entry.
 
+## 3.1.30 · 2026-12-30
+
+### Changed
+
+- Client 3.1.30: refreshed renderer bundle and model menu, a new `pptx-core`
+  wasm module set with updated manifests and `dotnet.js`, an updated
+  session-transfer client and refreshed `abe-broker` and vendored native
+  binaries.
+- The inline widget tool description now refers to **Living UI** cards.
+
+### Fixed
+
+- Plugin hooks can no longer auto-approve a tool prompt that requires explicit
+  human confirmation, including Codex `any_prompt` decisions.
+
 ## 3.1.29 · 2026-12-23
 
 ### New
